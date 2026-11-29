@@ -133,6 +133,9 @@ class PhotoResponder(
         /** 单帧条目上限(iOS 200 同值:条目 ~170-200B,200 项 ≈ 40KiB)。 */
         const val LISTING_CAP: Int = 10_000  // r62 #2:计数帽(字节界见 listing 60KiB 软界)
 
+        /** r70p #3:单次相册查询有界窗(毫秒)——provider 吊死防护。 */
+        const val LIST_QUERY_TIMEOUT_MS: Long = 30_000
+
         /** 本桥消费的事件集(订阅过滤)。 */
         private val PHOTO_EVENTS = setOf(Ops.EVENT_PHOTO_LIST, Ops.EVENT_PHOTO_EXPORT)
 
@@ -203,7 +206,14 @@ class PhotoResponder(
             Ops.EVENT_PHOTO_LIST -> {
                 val path = frame.params.opt("path")?.asStringOrNull()
                     ?: return refuse(FdWire.KIND_PHOTO_LIST, requestId, "事件缺 path")
-                when (val listing = listEntries(path)) {
+                // r70p #3:查询有界(30s)——华为实测按显示名过滤的 MediaStore
+                // 查询可在 provider 内吊死 >300s(云占位/虚拟列不下推),引擎
+                // 与请求方全部空等;超时改回「相册查询超时」拒答(用户可见
+                // 可重试,不再吊死应答窗)。挂死查询线程自亡,不占通道。
+                val listing = kotlinx.coroutines.withTimeoutOrNull(LIST_QUERY_TIMEOUT_MS) {
+                    listEntries(path)
+                } ?: PhotoListing.Refused("相册查询超时(30s),系统媒体库响应缓慢,请稍后重试")
+                when (listing) {
                     is PhotoListing.Ok -> reply(
                         FdWire.KIND_PHOTO_LIST, requestId,
                         FdWire.listReplyPayload(requestId, listing.entries.map(::entryPayload), listing.truncated),
@@ -377,18 +387,70 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
         val durationMs: Long,
     )
 
-    /** 双表行扫描([albumName] null = 全量;DATE_MODIFIED DESC = 最新在前)。 */
-    private fun scanRows(albumName: String?): List<Row>? = try {
+    // ── r70p #1/#2:桶表缓存 + BUCKET_ID 索引查询 ─────────────────────────
+    // 华为实机(2026-11-29):按 BUCKET_DISPLAY_NAME(虚拟列,**无索引**)过滤
+    // 的查询在 HMS provider(云相册占位条目)内可吊死 >300s = 「安卓相册
+    // 大目录全部获取超时」根因;而 albums() 的无过滤全扫反而能走分页快路。
+    // 修:①桶表(名 → img/vid 两表的 bucket_id 集)单独两列扫描 + **15s
+    // TTL 缓存**;②albums()/photos() 都从桶表取数——相册计数免费(桶表
+    // 行数),内容查询按 bucket_id IN(...)(**索引列**)下推 provider。
+
+    /** 桶缓存(名 → (imgIds, vidIds);elapsedRealtime 时基)。 */
+    private data class BucketCache(
+        val at: Long,
+        val imgByName: Map<String, MutableList<Long>>,
+        val vidByName: Map<String, MutableList<Long>>,
+    )
+
+    private var bucketCache: BucketCache? = null
+
+    @Synchronized
+    private fun buckets(): BucketCache? {
+        val now = android.os.SystemClock.elapsedRealtime()
+        bucketCache?.takeIf { now - it.at < BUCKET_TTL_MS }?.let { return it }
+        val img = HashMap<String, MutableList<Long>>()
+        val vid = HashMap<String, MutableList<Long>>()
+        scanBuckets(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, img)
+        scanBuckets(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, vid)
+        return BucketCache(now, img, vid).also { bucketCache = it }
+    }
+
+    private fun scanBuckets(uri: Uri, out: MutableMap<String, MutableList<Long>>) {
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Images.ImageColumns.BUCKET_ID, MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(1) ?: continue
+                    out.getOrPut(name) { mutableListOf() }.add(c.getLong(0))
+                }
+            }
+        }.onFailure { Log.w(TAG, "桶表扫描失败(${it.javaClass.simpleName}: ${it.message})") }
+    }
+
+    /** 双表行扫描(按 bucket_id 集;DATE_MODIFIED DESC = 最新在前)。 */
+    private fun scanRowsByBuckets(
+        imgIds: List<Long>,
+        vidIds: List<Long>,
+    ): List<Row>? = try {
         val rows = ArrayList<Row>()
-        scanCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "img:", albumName, rows)
-        scanCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "vid:", albumName, rows)
-        rows
+        if (imgIds.isNotEmpty()) {
+            scanCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "img:", imgIds, rows)
+        }
+        if (vidIds.isNotEmpty()) {
+            scanCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "vid:", vidIds, rows)
+        }
+        rows.sortedByDescending { it.mtimeMs }
     } catch (e: Exception) {
         Log.w(TAG, "相册查询失败(${e.javaClass.simpleName}: ${e.message})")
         null
     }
 
-    private fun scanCollection(uri: Uri, prefix: String, albumName: String?, out: MutableList<Row>) {
+    private fun scanCollection(uri: Uri, prefix: String, bucketIds: List<Long>, out: MutableList<Row>) {
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
@@ -400,21 +462,20 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
             // 便宜性裁定优先)
             MediaStore.MediaColumns.DURATION,
         )
-        val selection = if (albumName != null) "${MediaStore.MediaColumns.BUCKET_DISPLAY_NAME}=?" else null
-        val args = if (albumName != null) arrayOf(albumName) else null
+        // r70p #1:bucket_id = 索引列(显示名是虚拟列不下推——华为吊死根因)
+        val selection = "${MediaStore.Images.ImageColumns.BUCKET_ID} IN (${bucketIds.joinToString(",")})"
         context.contentResolver.query(
             uri,
             projection,
             selection,
-            args,
+            null,
             "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
         )?.use { c ->
             while (c.moveToNext()) {
-                val bucket = c.getString(1) ?: continue // 无相册归属行:相册名是路由键,跳过
                 val name = c.getString(2) ?: continue
                 out += Row(
                     photoId = "$prefix${c.getLong(0)}",
-                    album = bucket,
+                    album = c.getString(1) ?: "",
                     name = name,
                     size = if (c.isNull(3)) 0L else c.getLong(3),
                     // MediaStore 的 date_modified 以秒计(DATE_MODIFIED 秒 → ms)
@@ -427,14 +488,21 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
     }
 
     override fun albums(): List<PhotoAlbum>? {
-        val rows = scanRows(null) ?: return null
-        return rows.groupBy { it.album }
-            .map { (name, list) -> PhotoAlbum(name, list.size) }
+        val b = buckets() ?: return null
+        val names = (b.imgByName.keys + b.vidByName.keys).distinct()
+        return names
+            .map { name ->
+                PhotoAlbum(name, (b.imgByName[name]?.size ?: 0) + (b.vidByName[name]?.size ?: 0))
+            }
             .sortedBy { it.name }
     }
 
-    override fun photos(albumName: String): List<PhotoAsset>? =
-        scanRows(albumName)?.map {
+    override fun photos(albumName: String): List<PhotoAsset>? {
+        val b = buckets() ?: return null
+        val imgIds = b.imgByName[albumName] ?: emptyList()
+        val vidIds = b.vidByName[albumName] ?: emptyList()
+        if (imgIds.isEmpty() && vidIds.isEmpty()) return null // 无此相册
+        return scanRowsByBuckets(imgIds, vidIds)?.map {
             PhotoAsset(
                 it.photoId,
                 it.name,
@@ -444,6 +512,7 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
                 durationSecs = it.durationMs / 1000.0,
             )
         }
+    }
 
     /** photoId → 内容 Uri(`img:<_id>`/`vid:<_id>` 双表;非法 → null)。 */
     private fun assetUri(photoId: String): Uri? {
@@ -502,5 +571,8 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
 
     private companion object {
         private const val TAG = "MediaStorePhotos"
+
+        /** r70p #2:桶表缓存窗(毫秒;iOS assets 15s TTL 同口径)。 */
+        private const val BUCKET_TTL_MS: Long = 15_000
     }
 }
