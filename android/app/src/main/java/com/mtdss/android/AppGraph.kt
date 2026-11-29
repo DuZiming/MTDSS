@@ -41,9 +41,11 @@ import com.mtdss.android.ui.tasks.TasksViewModel
 import com.mtdss.android.update.UpdateController
 import com.mtdss.android.update.UpdateInstaller
 import com.mtdss.android.update.UrlConnectionHttpStack
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -79,6 +81,15 @@ class Graph(context: Context) {
 
     /** app 级协程域(与进程对齐;屏面级 VM 用各自 remember 域,见屏面)。 */
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /// r70q:照片桥专用调度器(独立 2 线程)——此前照片事件与缩略图解码
+    /// 共享 Dispatchers.IO,大相册解码风暴(预热+远端磁贴)打满池后,相册
+    /// 列表协程在 launch 队列饿死 300s+(实机华为:30s 拒答不触发 = 协程
+    /// 没被调度;iOS 有解码闸无此患)。结构隔离:列表/导出永不被解码挤占。
+    private val photoDispatcher: CoroutineDispatcher =
+        java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+            Thread(r, "mtdss-photo-bridge").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
 
     val ipc: IpcClient = IpcClient(MtdssEngine.daemonSocketFile(context), appScope)
 
@@ -296,6 +307,7 @@ class Graph(context: Context) {
         ipc = ipc,
         scope = appScope,
         authorized = { photoPermissionGranted(context.applicationContext) },
+        ioDispatcher = photoDispatcher, // r70q:专用线程(解码风暴隔离)
     )
 
     /**

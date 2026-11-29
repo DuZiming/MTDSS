@@ -19,6 +19,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
@@ -153,7 +155,14 @@ class ThumbResponder(
         private val THUMB_EVENTS = setOf(Ops.EVENT_REQUEST_THUMB)
 
         private const val TAG = "ThumbResponder"
+
+        /** r70q:解码并发闸宽度(iOS ConcurrentGate 5 同族;安卓解码更重
+         * 取 3——老机 CPU 上界,磁贴加载略慢但列表/事件协程不再饿死)。 */
+        private const val DECODE_GATE_PERMITS = 3
     }
+
+    /** r70q:解码并发闸(类级共享;见 handle 注记)。 */
+    private val decodeGate = Semaphore(DECODE_GATE_PERMITS)
 
     init {
         scope.launch {
@@ -198,8 +207,16 @@ class ThumbResponder(
             onSuccess = { it },
             onFailure = { e -> return refuse(requestId, e.message ?: "App 无法生成缩略图") },
         )
+        // r70q:**解码并发闸**(iOS r26f ConcurrentGate(5) 同构对齐)——此前
+        // 每请求独立 launch 到共享 Dispatchers.IO,BitmapFactory/Retriever
+        // CPU 密集解码无界并发,大相册(预热+远端磁贴拉取)把 IO 池打满 →
+        // 照片列表等事件协程在 launch 队列饿死 300s+(实机:华为大相册首开
+        // 必超时、30s 拒答不触发=协程没跑起来;iOS 有闸没事的分野)。
+        // 闸只罩解码段;SAF/MediaStore 打开仍在闸外(轻)。
         val bytes = try {
-            encoder.jpeg(src.opened, src.displayName, w)
+            decodeGate.withPermit {
+                encoder.jpeg(src.opened, src.displayName, w)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "缩略图生成异常 ${src.displayName}: ${e.message}")
             null
