@@ -567,6 +567,15 @@ impl Daemon {
         #[cfg(unix)]
         let fdpass_task = {
             let state = state.clone();
+            // r70s #2:暂存发布对账环——App IPC 连接恢复(0→1)+ 60s 周期 +
+            // 启动 3s 首跑,驱动 [crate::jobs::staging_reconcile](断连丢失
+            // 发布事件后的统一自愈;876 件相册滞留暂存实锤)。
+            {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    staging_reconcile_loop(state).await;
+                });
+            }
             let home = home.to_path_buf();
             tokio::spawn(async move {
                 let handler = Arc::new(crate::jobs::FdBridgeHandler::new(
@@ -1269,5 +1278,27 @@ mod supervise_tests {
             3,
             "失败两次后第三次应进入 make_serve(且不再退出)"
         );
+    }
+}
+
+
+/// r70s #2:对账环(daemon 侧常驻)——启动 3s 首跑;此后 2s 轮询:
+/// - IPC 连接数 0→1 翻转(App 回来)→ 立即对账;
+/// - 每 60s 兜底一轮(崩溃遗留 + App 常驻时的周期自愈)。
+async fn staging_reconcile_loop(state: Arc<DaemonState>) {
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    crate::jobs::staging_reconcile(state.clone()).await;
+    let mut last_connected = mtdss_ipc::connected_clients() > 0;
+    let mut since_periodic = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let connected = mtdss_ipc::connected_clients() > 0;
+        let recovered = !last_connected && connected;
+        last_connected = connected;
+        let periodic = since_periodic.elapsed() >= std::time::Duration::from_secs(60);
+        if recovered || periodic {
+            since_periodic = std::time::Instant::now();
+            crate::jobs::staging_reconcile(state.clone()).await;
+        }
     }
 }

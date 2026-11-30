@@ -25,7 +25,7 @@
 //!
 //! - **事件契约**:`event.transfer {id,kind,name,state,files_done,files_total,
 //!   bytes_done,bytes_total,speed_bps,error?}`——状态翻转即发;进度节流
-//!   ≥400ms(首条进度即发,保证快传也有最早反馈;终态帧恒即发,不受节流
+//!   ≥1s(首条进度即发,保证快传也有最早反馈;终态帧恒即发,不受节流
 //!   约束)。transfer.wait 长轮询由 Notify 唤醒(enable-先于-查 的登记序
 //!   防漏唤醒)。name 为任务代表名(V3-1 §6):发起端建卡算好并经
 //!   ConnectRequest/OrchestrateRequest `display_name` 下发,接收端会话行
@@ -194,11 +194,11 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-/// 事件方法名:作业状态翻转(立即)与节流进度(≥400ms)。
+/// 事件方法名:作业状态翻转(立即)与节流进度(≥1s;r70s:400ms→1s,App 事件消费压垮→断连→发布事件丢失的洪峰减半)。
 pub(crate) const EV_TRANSFER: &str = "event.transfer";
 /// 进度事件最小间隔(节流):进度帧两两间隔不得小于它;状态翻转帧不受限。
 /// jobs 的 transfer 进度与 update.rs 的下载进度共用同一口径。
-pub(crate) const PROGRESS_EVENT_MIN_GAP: Duration = Duration::from_millis(400);
+pub(crate) const PROGRESS_EVENT_MIN_GAP: Duration = Duration::from_millis(1000);
 /// 速度 EMA 采样窗口(毫秒)。
 const SPEED_WINDOW_MS: u64 = 5_000;
 /// 速度采样保留上限(窗口过滤之外的无界硬帽,防长跑作业样本无界增长)。
@@ -392,7 +392,7 @@ fn publish_timeout_override() -> Option<Duration> {
 }
 /// 持久层进度回写最小间隔(节流,spec §4.1):进度两两落盘间隔不得小于它;
 /// 状态翻转与 FileDone 不受限(即时落盘)。窗口内崩溃至多回退到上个检查点
-/// 的进度,续传由对账兜底,无数据损坏。与 400ms 事件节流分开:落盘成本
+/// 的进度,续传由对账兜底,无数据损坏。与 1s 事件节流分开:落盘成本
 /// (临时件+fsync+rename)高一个量级,5s 足够中断面新鲜。
 const STORE_WRITE_MIN_GAP: Duration = Duration::from_secs(5);
 
@@ -969,7 +969,7 @@ impl JobCore {
 
     /// 进度聚合共用体:done 集合 + per-rel 字节(done 跨轮取最大,与
     /// SendTracker 同口径)+ 速度采样(单调时刻 + 累计字节,窗口/容量双重
-    /// 裁剪)+ 节流事件(首条即发,其后 ≥400ms;终态帧不在此路径)。
+    /// 裁剪)+ 节流事件(首条即发,其后 ≥1s;终态帧不在此路径)。
     fn track_common(&self, file_done: Option<&str>, bytes: Option<(&str, u64, u64)>) {
         let mut m = lock_ok(&self.m);
         if is_terminal_state(&m.state) {
@@ -1013,7 +1013,7 @@ impl JobCore {
             let drop_n = m.samples.len() - SPEED_SAMPLE_CAP;
             m.samples.drain(..drop_n);
         }
-        // 节流:首条即发(快传也有最早反馈),其后 ≥400ms;终态帧不在此路径
+        // 节流:首条即发(快传也有最早反馈),其后 ≥1s;终态帧不在此路径
         let due = m
             .last_progress_emit
             .map(|t| t.elapsed() >= PROGRESS_EVENT_MIN_GAP)
@@ -4481,6 +4481,61 @@ impl FdMsgHandler for FdBridgeHandler {
 /// 取消竞速:起步即终态(取消先到)不发布——暂存保留;发布途中的取消不
 /// 中断本协调器(收尾面的终态翻转对已终态卡自然无操作,已发布件照常
 /// 清理,语义与「其余文件照常发布保留」一致)。
+/// r70s #2:暂存发布对账(无作业面兜底)——扫**全量** done-未published
+/// 且超龄(≥3min,避开在途协调器)的暂存件,逐件 fs.publish + 落定收尾。
+/// 触发面 = daemon 启动 + App IPC 连接恢复(0→1)+ 60s 周期(见 lib.rs
+/// [staging_reconcile_loop])。**实机动因**:传输进度事件把 App 事件消费
+/// 压垮时,引擎按慢消费者断开其 IPC 连接——断开瞬间在飞的发布事件随之
+/// 丢失,文件滞留私有暂存区(收件箱不可见;876 件相册转发实锤,用户
+/// 侧只见「任务成功」收件箱空)。对账 = 断连/崩溃后的统一自愈面(此前
+/// 仅重启也无人扫,纯死信)。串行逐件(轻 App);失败留待下轮(记录
+/// 未打 published,幂等重入)。
+pub(crate) async fn staging_reconcile(state: Arc<DaemonState>) {
+    /// 单飞闸:周期触发与连接恢复触发可能并发,重入直接弃权。
+    static RECONCILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RECONCILING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return; // 已在对账中
+    }
+    let result = staging_reconcile_inner(state).await;
+    RECONCILING.store(false, std::sync::atomic::Ordering::SeqCst);
+    result
+}
+
+async fn staging_reconcile_inner(state: Arc<DaemonState>) {
+    let staging = state.inbox_staging();
+    let scan = staging.clone();
+    let items = match tokio::task::spawn_blocking(move || {
+        crate::inbox_dest::unpublished_backlog(&scan, std::time::Duration::from_secs(180))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(%e, "暂存对账扫描任务收尾失败");
+            return;
+        }
+    };
+    if items.is_empty() {
+        return;
+    }
+    tracing::info!(n = items.len(), "暂存对账:补发布 {} 件(断连/崩溃遗留)", items.len());
+    let queries = state.jobs().dest_queries().clone();
+    for it in items {
+        match queries.publish(&it.final_rel, &it.path, it.size).await {
+            Ok(()) => {
+                let staging = staging.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::inbox_dest::settle_published(&staging, &it);
+                })
+                .await;
+            }
+            Err(e) => {
+                tracing::warn!(rel = %it.final_rel, %e, "对账发布失败(留待下轮)");
+            }
+        }
+    }
+}
+
 async fn publish_coordinator(
     state: Arc<DaemonState>,
     core: Arc<JobCore>,

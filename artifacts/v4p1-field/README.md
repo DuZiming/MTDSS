@@ -473,3 +473,25 @@ Semaphore(5)),大相册(引擎预热+远端磁贴拉取)的 BitmapFactory/Retrie
 r70p 的 BUCKET_ID/TTL/30s 有界保留(查询层正确性)。
 **部署**:APK `Synshu-1.5.0-r70q-debug.apk`(**6ede47c1**…;Kotlin 全测
 绿;MIX3 已装)。**验:华为装 r70q 后首开大相册(Camera 2263)应秒级**。
+
+## r70s 暂存滞留自愈 + 进度事件减洪(2026-11-30;APK Synshu-1.5.0-r70s-debug)
+
+用户报:iOS 转发华为相册(WeiXin,876 件 mp4/jpg)到小米,任务成功但
+收件箱不见目录。**取证(小米 run-as + logcat)**:876 件全数滞留引擎私有
+暂存区;接收完成瞬间 `ipc 事件通道滞后,断开该连接 skipped=621`——4 分钟
+传输的 ≥400ms 节流进度流(~621 帧)把 App(MIUI 后台限流)的事件消费压垮,
+引擎按慢消费者断开其 IPC 连接,**在飞发布事件随连接丢失**,发布协调器
+无事件即无发布;重启也无人扫暂存(纯死信)。此机制同族于相册列表偶发
+挂死(断连窗内广播丢失)。
+**修(用户批准 1+2)**:
+1. **进度事件节流 400ms→1s**(PROGRESS_EVENT_MIN_GAP;洪峰减半);
+2. **暂存发布对账自愈**:`inbox_dest::unpublished_backlog`(全量
+   done-未published 且记录龄 ≥3min,龄门避开在途协调器)+
+   `jobs::staging_reconcile`(单飞闸;逐件 fs.publish+settle,失败留待
+   下轮)+ lib.rs 对账环(**启动 3s 首跑 + IPC 连接 0→1 恢复触发 +
+   60s 周期兜底**)。
+**实机验证**:r70s 装机启动后对账自动开跑,WeiXin 876 件从暂存区逐件
+补发至公开收件箱(实测 25s 内 84 件,SAF 拷贝 ~3.4 件/s)。
+**部署**:APK `Synshu-1.5.0-r70s-debug.apk`(**2b29c8a0**…;daemon lib
+345/345;MIX3 已装)。**待装**:华为(r70s 引擎+对账)与 Win/iOS 随下轮
+滚动(对账在接收端 = 安卓面;进度节流在发送端 daemon = 全端引擎随包)。
