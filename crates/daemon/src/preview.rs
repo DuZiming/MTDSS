@@ -168,6 +168,7 @@ pub(crate) async fn read_range_reply(
 /// **既有导出件回退**(serve.export 导轨复用,轨 T3 已备,勿重写——桌面
 /// daemon 无 fd 通道占位恒 Err,行为与泛化前逐字节一致)。pub(crate):
 /// rendition open 应答臂(T12)同轨复用(单快照路由同缝)。
+#[allow(clippy::result_large_err)] // T10:proto 字段 10/11 增量把 CtrlResponse 推过 128B 阈;Box 化=perf 重构出波外
 pub(crate) async fn route_bridge(
     state: &DaemonState,
     path: &str,
@@ -203,6 +204,7 @@ async fn seek_source(state: &DaemonState, path: &str) -> Result<Arc<dyn FileSour
 /// vpath 导出回退同形;回传路径越界 fail-closed)。photo 桥缺席/单查失
 /// 败/导出失败 = source_offline(对齐服务桥回退词面口径)。pub(crate):
 /// rendition open 应答臂(T12)同轨复用(单快照路由同缝)。
+#[allow(clippy::result_large_err)] // T10 同注
 pub(crate) async fn route_photo(state: &DaemonState, path: &str) -> Result<Arc<dyn FileSource>, CtrlResponse> {
     if let Ok(src) = seek_source(state, path).await {
         return Ok(src);
@@ -248,6 +250,7 @@ pub(crate) async fn route_photo(state: &DaemonState, path: &str) -> Result<Arc<d
 /// 服务桥导出的「临时件路径 + 可 seek 源」双面(T3 读面与 T7 缩略图面
 /// 共用):读面只要源;缩略图面(Shell 后端按**路径**开文件)两样都要
 /// ——临时件路径喂后端,源手柄活到生成终了(Drop 清理临时件)。
+#[allow(clippy::result_large_err)] // T10 同注
 async fn route_bridge_export(
     state: &DaemonState,
     root: &str,

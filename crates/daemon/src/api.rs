@@ -2318,7 +2318,6 @@ mod tests {
     /// dir_entry_json 的 duration_secs 投影(V4-1 T21):媒体条目时长在场
     /// 携浮点键;未知(0/桌面扫描)**整键缺省**——UI 角标有则显无则不显,
     /// 与 children 同一 optional 语义。
-    #[test]
     /// V4-1b T10:像素宽/高可选面——>0 才携双键;未知整键缺省(UI 不显
     /// 分辨率行);旧对端恒缺。
     #[test]
@@ -2369,6 +2368,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn dir_entry_json_duration_secs_optional_key() {
         let video = mtdss_core::fs::DirEntryData {
             name: "契约 视频.mp4".into(),
