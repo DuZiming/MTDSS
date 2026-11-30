@@ -30,6 +30,7 @@
 //! 单测可直构。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -352,6 +353,51 @@ pub(crate) fn publish_backlog(staging: &Path, landed: &[PathBuf]) -> Vec<Publish
         }
         let (Some(rel), Some(size)) = (v["rel"].as_str(), v["size"].as_u64()) else {
             continue; // 身份/尺寸面不完整
+        };
+        out.push(PublishItem {
+            rel: rel.to_string(),
+            final_rel: final_rel.to_string(),
+            path: staging.join(final_rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            size,
+        });
+    }
+    out
+}
+
+/// r70s #2:全量未发布积压(暂存对账面,无落定集过滤)——扫暂存记录,
+/// **done 未 published 且记录龄 ≥ [min_age]** 的全部入集。龄以记录文件
+/// mtime 计(≈ done 落定时刻):避开与在途发布协调器的同件竞速(正常
+/// 协调器秒级落定;超龄未发布 = 协调器已亡/事件丢失,归对账)。守恒方向
+/// 与 [publish_backlog] 同:读失败/畸形/已发布静默跳过。阻塞 fs 面。
+pub(crate) fn unpublished_backlog(staging: &Path, min_age: Duration) -> Vec<PublishItem> {
+    let records = staging.join(INTAKE_DIR);
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(min_age)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut out: Vec<PublishItem> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(&records).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".json") || name.ends_with(".json.tmp") {
+            continue;
+        }
+        // 龄门:记录 mtime 未超龄 = 疑似在途协调器所有,不对账
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if modified >= cutoff {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+        let Some(final_rel) = v["final_rel"].as_str() else { continue };
+        if !seen.insert(final_rel.to_string()) {
+            continue;
+        }
+        if v["done"].as_bool() != Some(true) || v[PUBLISHED_FIELD].as_bool() == Some(true) {
+            continue;
+        }
+        let (Some(rel), Some(size)) = (v["rel"].as_str(), v["size"].as_u64()) else {
+            continue;
         };
         out.push(PublishItem {
             rel: rel.to_string(),
