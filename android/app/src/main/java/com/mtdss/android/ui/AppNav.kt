@@ -48,14 +48,19 @@ fun MtdssApp(graph: Graph) {
     val sessionState by graph.session.state.collectAsState()
 
     // V4-1b T12(r60 挂票):edge-to-edge 正路——根级 safeDrawing 单一缝
-    // (全 app 零 Scaffold 的清单实相下,逐面避让 = 专波面;根级垫即系统
-    // 条之下内容避让,背景色仍绘入系统条后方;安卓 16 opt-out 移除前置齐)。
+    // (全 app 零 Scaffold 的清单实相下,逐面避让 = 专波面)。垫在 Surface
+    // **内容面**(终审#2:Surface 背景绘于 caller modifier 后 = 条区露窗底;
+    // 内容面垫 = 背景铺满含系统条后方,内容避让)。安卓 16 opt-out 移除前
+    // 置齐;实机矩阵四屏见交付说明(条区底色/双垫回归面)。
     Surface(
-        modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+        modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background,
     ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
         when (sessionState.loggedIn) {
             null -> ConnectingSplash(sessionState.conn)
 
@@ -77,6 +82,7 @@ fun MtdssApp(graph: Graph) {
                     onSelectionActive = { selectionActive = it },
                 )
             }
+        }
         }
     }
 }

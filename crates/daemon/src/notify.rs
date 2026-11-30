@@ -41,7 +41,12 @@ fn notify_channel() -> &'static std::sync::mpsc::Sender<NoteMsg> {
             .name("mtdss-notify".into())
             .spawn(move || {
                 while let Ok((title, body)) = rx.recv() {
-                    deliver_note(&title, &body);
+                    // 终审#8:单枚 toast panic 不得打死 worker(旧每通知一线程
+                    // 形的逐枚隔离在此恢复;catch_unwind 后通道继续消费,
+                    // 进程级通知面不因一枚异常终身失效)
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        deliver_note(&title, &body);
+                    }));
                 }
             });
         if let Err(e) = spawned {

@@ -489,14 +489,15 @@ internal fun PreviewScreen(
 
     // ── 面(mockup Android 列:黑底沉浸 + 顶栏 + 画面 + 底部操作条)─────────
 
-    // V4-1b T12:根级 safeDrawing 单一缝(edge-to-edge 正路;黑底绘入系统
-    // 条后方,内容避让;沉浸隐藏系统条时 insets 归零自动回落满屏)。
-    androidx.compose.material3.Surface(
-        Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing),
-        color = PreviewBlack,
-    ) {
+    // V4-1b T12:根级 safeDrawing 单一缝(edge-to-edge 正路)——垫在
+    // Surface 内容面(终审#2:背景铺满含系统条后方,黑底不露窗底);
+    // 沉浸隐藏系统条时 insets 归零自动回落满屏。
+    androidx.compose.material3.Surface(Modifier.fillMaxSize(), color = PreviewBlack) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
         // r67 #1:chrome 覆盖层化(iOS r48 同象)——内容恒满屏,顶/底栏
         // 浮于其上,显隐/进出沉浸不参与布局 = 图片大小位置纹丝不动。
         // 非图片容器的内容自垫 chrome 空间(顶栏高 + 底栏高)。
@@ -716,6 +717,7 @@ internal fun PreviewScreen(
                 )
             }
         }
+        } // safeDrawing 垫盒收口(V4-1b T12;内容面垫,Surface 背景铺满条后方)
     }
 
     // ── 弹层群(信息/转发/动作失败)────────────────────────────────────────
@@ -726,6 +728,13 @@ internal fun PreviewScreen(
         Box(
             Modifier
                 .fillMaxSize()
+                // 终审#5:拦截触摸(不透传下层菜单/操作——在飞期取数不可重入)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            .changes.forEach { it.consume() }
+                    }
+                }
                 .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f)),
             contentAlignment = androidx.compose.ui.Alignment.Center,
         ) {
@@ -805,17 +814,21 @@ internal fun PreviewScreen(
 internal const val OPEN_AS_BUSY_NOTE = "正在取数…"
 
 /** open-as 在飞态(r62 挂账「open-as 进度面」):取数期全屏 scrim+spinner,
- *  取毕 finally 落定。最小 holder 便于纯单测(composable 内 remember 持有)。 */
+ *  取毕 finally 落定。**引用计数**(终审#5:并发双 doOpenAs 单布尔旗 =
+ *  先完成者 finally 摘走在飞覆盖层;计数归零才落定)。最小 holder 便于
+ *  纯单测(composable 内 remember 持有)。 */
 internal class OpenAsBusy {
-    var active: Boolean by androidx.compose.runtime.mutableStateOf(false)
-        private set
+    private var count: Int by androidx.compose.runtime.mutableIntStateOf(0)
+
+    val active: Boolean
+        get() = count > 0
 
     fun begin() {
-        active = true
+        count += 1
     }
 
     fun end() {
-        active = false
+        count = (count - 1).coerceAtLeast(0)
     }
 }
 

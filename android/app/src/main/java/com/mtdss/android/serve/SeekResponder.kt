@@ -67,30 +67,15 @@ class SeekResponder(
 ) {
     private val subscribed = CompletableDeferred<Unit>()
 
-    /** SAF 开链受限调度器(V4-1b T13:2 并发,r70q 照片调度器同款——挂死
-     *  线程泄漏上界 2 枚,阻塞面不膨胀)。 */
-    private val safLimiter: CoroutineDispatcher by lazy {
-        // Unconfined(测试注入)不支持 limitedParallelism → 退原调度器
-        // (限流是生产泄漏帽面,测试面不消费)
-        runCatching { ioDispatcher.limitedParallelism(2) }.getOrDefault(kotlinx.coroutines.Dispatchers.IO)
-    }
-
     companion object {
         /** 本桥消费的事件集(订阅过滤)。 */
         private val SEEK_EVENTS = setOf(Ops.EVENT_REQUEST_SEEK)
 
-        /** SAF 开链逐调用界(V4-1b T13;r70h 根修票):30s,daemon ctrl
-         *  面预算内(照片族 300s/交互族 5-15s——本词面收口即可走回退)。 */
-        internal const val SAF_CALL_TIMEOUT_MS: Long = 30_000L
-
-        /** 超界稳定词(daemon 透传客户端错误面)。 */
-        internal const val SAF_CALL_TIMEOUT_WORD =
-            "SAF 取件超时(30s),系统提供方响应缓慢,请稍后重试"
-
         private const val TAG = "SeekResponder"
     }
 
-    /** 超时注入缝(测试面;生产恒常量)。 */
+    /** 超时注入缝(测试面;生产恒常量——界/词面/调度器缝归
+     *  [SafBounded.kt] 共享,V4-1b 终审#1 三桥同面)。 */
     internal var timeoutMsOverride: Long? = null
 
     private fun safCallTimeoutMs(): Long = timeoutMsOverride ?: SAF_CALL_TIMEOUT_MS
@@ -133,10 +118,8 @@ class SeekResponder(
         }
         val path = frame.params.opt("path")?.asStringOrNull()
             ?: return refuse(channel, requestId, "事件缺 path")
-        val work = scope.async(safLimiter) { openSeek(path) }
-        val opened = kotlinx.coroutines.withTimeoutOrNull(safCallTimeoutMs()) { work.await() }
+        val opened = boundedSafCall(scope, safPool("seek"), safCallTimeoutMs()) { openSeek(path) }
             ?: run {
-                work.cancel()
                 refuse(channel, requestId, SAF_CALL_TIMEOUT_WORD)
                 return
             }

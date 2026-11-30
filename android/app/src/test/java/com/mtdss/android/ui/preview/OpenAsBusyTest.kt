@@ -25,9 +25,10 @@ class OpenAsBusyTest {
         val busy = OpenAsBusy()
         busy.begin()
         busy.begin()
-        assertTrue(busy.active)
         busy.end()
-        assertFalse("双 begin 单 end 即落定(引用计数收敛面)", busy.active)
+        assertTrue("双 begin 单 end 仍有一路在飞(计数面)", busy.active)
+        busy.end()
+        assertFalse("双 begin 双 end 才落定", busy.active)
     }
 
     @Test
