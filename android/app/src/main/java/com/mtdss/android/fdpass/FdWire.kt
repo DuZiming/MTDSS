@@ -147,8 +147,13 @@ object FdWire {
     /** 帧头长度:`kind u8 | len u32 BE`。 */
     const val HEADER_LEN: Int = 5
 
-    /** 单帧 payload(JSON)字节上限:64 KiB(镜像 fdpass.rs MAX_PAYLOAD_BYTES)。 */
-    const val MAX_PAYLOAD_BYTES: Int = 64 * 1024
+    /** 单帧 payload(JSON)字节上限:8 MiB(镜像 fdpass.rs MAX_PAYLOAD_BYTES)。
+     * r70r:华为实机日志实锤——大相册应答 106442B 在 64KiB 旧帽上编帧即抛
+     * (「photo 事件处置异常 fs.photo_list: fdpass payload … 超 65536 上限」
+     * = 大相册 300s 超时真凶;查询早已成功,回执发不出且异常被 runCatching
+     * 吞 = 30s 拒答也不触发)。r65 只抬了引擎侧 8MB 与列表 6MB 预算,本帽
+     * 漏改。 */
+    const val MAX_PAYLOAD_BYTES: Int = 8 * 1024 * 1024
 
     /** 整帧编码:帧头(kind + payload 长度大端)+ payload。payload 超 64 KiB 即拒(镜像 write 前置校验)。 */
     fun encodeFrame(kind: Int, payload: JVal): ByteArray {

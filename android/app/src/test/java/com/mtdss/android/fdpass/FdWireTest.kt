@@ -82,18 +82,25 @@ class FdWireTest {
     }
 
     @Test
-    fun `帧头解析 BE 长度与 64KiB 上限`() {
+    fun `帧头解析 BE 长度与 8MiB 上限`() {
         // 0x05 | len=0x00000100(256):BE 解析成功样本(勿用超限长度)
         val (kind, len) = FdWire.parseHeader(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0x00))
         assertEquals(0x05, kind)
         assertEquals(0x00000100, len)
 
-        // 恰上限:65536(0x00010000)合法
-        FdWire.parseHeader(byteArrayOf(0x81.toByte(), 0x00, 0x01, 0x00, 0x00))
+        // r70r:大相册应答实测 106442B——旧 64KiB 帽在编帧即抛 = 大相册
+        // 300s 超时真凶;帽随引擎侧(fdpass.rs)对齐 8MiB。恰上限合法:
+        FdWire.parseHeader(
+            byteArrayOf(0x81.toByte(), 0x00, 0x80.toByte(), 0x00, 0x00),
+        )
+        // 大相册量级(0x1A000 = 106496)合法:
+        FdWire.parseHeader(byteArrayOf(0x06, 0x00, 0x01, 0xA0.toByte(), 0x00))
 
-        // 超上限:65537 → 拒(镜像 read_frame 的超限断连判定)
+        // 超上限:8MiB+1 → 拒(镜像 read_frame 的超限断连判定)
         assertThrows(FdWireException::class.java) {
-            FdWire.parseHeader(byteArrayOf(0x81.toByte(), 0x00, 0x01, 0x00, 0x01))
+            FdWire.parseHeader(
+                byteArrayOf(0x81.toByte(), 0x00, 0x80.toByte(), 0x00, 0x01),
+            )
         }
     }
 
