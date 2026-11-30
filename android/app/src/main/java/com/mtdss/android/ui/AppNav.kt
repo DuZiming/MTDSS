@@ -2,7 +2,10 @@ package com.mtdss.android.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -44,8 +47,13 @@ import com.mtdss.android.ui.tabs.AppTabView
 fun MtdssApp(graph: Graph) {
     val sessionState by graph.session.state.collectAsState()
 
+    // V4-1b T12(r60 挂票):edge-to-edge 正路——根级 safeDrawing 单一缝
+    // (全 app 零 Scaffold 的清单实相下,逐面避让 = 专波面;根级垫即系统
+    // 条之下内容避让,背景色仍绘入系统条后方;安卓 16 opt-out 移除前置齐)。
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
         color = MaterialTheme.colorScheme.background,
     ) {
         when (sessionState.loggedIn) {

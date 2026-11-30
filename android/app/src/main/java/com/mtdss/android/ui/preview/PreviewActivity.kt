@@ -36,7 +36,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -486,7 +489,14 @@ internal fun PreviewScreen(
 
     // ── 面(mockup Android 列:黑底沉浸 + 顶栏 + 画面 + 底部操作条)─────────
 
-    androidx.compose.material3.Surface(Modifier.fillMaxSize(), color = PreviewBlack) {
+    // V4-1b T12:根级 safeDrawing 单一缝(edge-to-edge 正路;黑底绘入系统
+    // 条后方,内容避让;沉浸隐藏系统条时 insets 归零自动回落满屏)。
+    androidx.compose.material3.Surface(
+        Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        color = PreviewBlack,
+    ) {
         // r67 #1:chrome 覆盖层化(iOS r48 同象)——内容恒满屏,顶/底栏
         // 浮于其上,显隐/进出沉浸不参与布局 = 图片大小位置纹丝不动。
         // 非图片容器的内容自垫 chrome 空间(顶栏高 + 底栏高)。
