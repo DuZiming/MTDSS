@@ -1287,7 +1287,10 @@ mod supervise_tests {
 
 /// r70s #2:对账环(daemon 侧常驻)——启动 3s 首跑;此后 2s 轮询:
 /// - IPC 连接数 0→1 翻转(App 回来)→ 立即对账;
-/// - 每 60s 兜底一轮(崩溃遗留 + App 常驻时的周期自愈)。
+/// - 每 60s 兜底一轮(**须有已连客户端**——r70v:无客户端时空转扫描在
+///   CI 慢机(2 核分时,全套件并行)上与重哈希长任务抢阻塞线程池,
+///   把 e2e 重发种子测试的 180s 预算推过线,四连红;门后无 App 的
+///   测试/无头环境零干扰,生产语义不变——对账的消费面就是已连 App)。
 async fn staging_reconcile_loop(state: Arc<DaemonState>) {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     crate::jobs::staging_reconcile(state.clone()).await;
@@ -1298,7 +1301,7 @@ async fn staging_reconcile_loop(state: Arc<DaemonState>) {
         let connected = mtdss_ipc::connected_clients() > 0;
         let recovered = !last_connected && connected;
         last_connected = connected;
-        let periodic = since_periodic.elapsed() >= std::time::Duration::from_secs(60);
+        let periodic = connected && since_periodic.elapsed() >= std::time::Duration::from_secs(60);
         if recovered || periodic {
             since_periodic = std::time::Instant::now();
             crate::jobs::staging_reconcile(state.clone()).await;
