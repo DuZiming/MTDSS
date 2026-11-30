@@ -1,4 +1,5 @@
 import java.io.File
+import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.android.application)
@@ -259,13 +260,33 @@ val previewerCssAsset: File = File(previewerAssetDir, "previewer.css")
 
 tasks.register("checkPreviewerAsset") {
     group = "mtdss"
-    description = "校验预览 bundle 资产在位(js+css,缺失即 fail-visible)"
+    description = "校验预览 bundle 资产在位(js+css,缺失即 fail-visible)+ 与 dist 漂移守卫(V4-1b T4)"
     doLast {
         for (asset in listOf(previewerAsset, previewerCssAsset)) {
             if (!asset.isFile) {
                 throw GradleException(
                     "previewer bundle 资产缺失: ${asset.absolutePath} " +
                         "刷新面:npm -C ui/previewer run build && gradlew :app:syncPreviewerBundle",
+                )
+            }
+        }
+        // 漂移守卫(V4-1b T4,建票#3):dist 在场时逐件 sha256 比对提交位
+        // ——源 dist 更新后忘跑 syncPreviewerBundle 的陈旧提交位在此拦下
+        // (r70e 陈旧件坑的守卫面)。CI gradle 无 node 步(dist 缺席)= 只
+        // 跑存在性校验;ui job 的 vitest bundle-sync.test.ts 恒有 dist 补位。
+        fun sha256Hex(f: File): String =
+            MessageDigest.getInstance("SHA-256").digest(f.readBytes())
+                .joinToString("") { b -> "%02x".format(b) }
+        val distDir = File(repoRoot, "ui/previewer/dist")
+        val pairs = listOf(
+            previewerAsset to File(distDir, "previewer.js"),
+            previewerCssAsset to File(distDir, "previewer.css"),
+        )
+        for ((asset, dist) in pairs) {
+            if (asset.isFile && dist.isFile && sha256Hex(asset) != sha256Hex(dist)) {
+                throw GradleException(
+                    "previewer bundle 提交位与 dist 漂移: ${asset.name} " +
+                        "(刷新面:npm -C ui/previewer run build && gradlew :app:syncPreviewerBundle)",
                 )
             }
         }
