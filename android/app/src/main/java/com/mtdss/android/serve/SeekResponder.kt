@@ -17,6 +17,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 
@@ -66,12 +67,33 @@ class SeekResponder(
 ) {
     private val subscribed = CompletableDeferred<Unit>()
 
+    /** SAF 开链受限调度器(V4-1b T13:2 并发,r70q 照片调度器同款——挂死
+     *  线程泄漏上界 2 枚,阻塞面不膨胀)。 */
+    private val safLimiter: CoroutineDispatcher by lazy {
+        // Unconfined(测试注入)不支持 limitedParallelism → 退原调度器
+        // (限流是生产泄漏帽面,测试面不消费)
+        runCatching { ioDispatcher.limitedParallelism(2) }.getOrDefault(kotlinx.coroutines.Dispatchers.IO)
+    }
+
     companion object {
         /** 本桥消费的事件集(订阅过滤)。 */
         private val SEEK_EVENTS = setOf(Ops.EVENT_REQUEST_SEEK)
 
+        /** SAF 开链逐调用界(V4-1b T13;r70h 根修票):30s,daemon ctrl
+         *  面预算内(照片族 300s/交互族 5-15s——本词面收口即可走回退)。 */
+        internal const val SAF_CALL_TIMEOUT_MS: Long = 30_000L
+
+        /** 超界稳定词(daemon 透传客户端错误面)。 */
+        internal const val SAF_CALL_TIMEOUT_WORD =
+            "SAF 取件超时(30s),系统提供方响应缓慢,请稍后重试"
+
         private const val TAG = "SeekResponder"
     }
+
+    /** 超时注入缝(测试面;生产恒常量)。 */
+    internal var timeoutMsOverride: Long? = null
+
+    private fun safCallTimeoutMs(): Long = timeoutMsOverride ?: SAF_CALL_TIMEOUT_MS
 
     init {
         scope.launch {
@@ -91,7 +113,14 @@ class SeekResponder(
     /** 订阅落位闸(测试/复用方显式同步;运行时构造序已保证)。 */
     suspend fun awaitSubscribed() = subscribed.await()
 
-    /** 单事件处置(测试直驱面;阻塞 SAF/MediaStore 面在调用方线程)。 */
+    /** 单事件处置(测试直驱面;阻塞 SAF/MediaStore 面在调用方线程)。
+     *  **逐调用界(V4-1b T13,r70h 根修票)**:SAF/MediaStore 开链是不可
+     *  取消的阻塞面(ContentResolver 交叉点无 suspension/中断缝)——
+     *  withTimeoutOrNull 直包无效(超时只挂起不动阻塞体)。真界 = 竞面:
+     *  open 落受限调度器(r70q 照片调度器同款 2 并发),应答协程
+     *  withTimeoutOrNull(注入缝)竞;超时 = refuse 稳定词收口(挂死
+     *  工作线程自亡泄漏上界 2 枚,与通道饱和互斥;daemon 侧 300s 前
+     *  得词面可走导出回退,不再死等)。 */
     suspend fun handle(frame: EventFrame) {
         val requestId = try {
             frame.params.opt("request_id")?.asLongOrNull()
@@ -104,11 +133,17 @@ class SeekResponder(
         }
         val path = frame.params.opt("path")?.asStringOrNull()
             ?: return refuse(channel, requestId, "事件缺 path")
-        val opened = openSeek(path).fold(
-            onSuccess = { it },
-            onFailure = { e -> return refuse(channel, requestId, e.message ?: "App 拒开 seek 源") },
+        val work = scope.async(safLimiter) { openSeek(path) }
+        val opened = kotlinx.coroutines.withTimeoutOrNull(safCallTimeoutMs()) { work.await() }
+            ?: run {
+                work.cancel()
+                refuse(channel, requestId, SAF_CALL_TIMEOUT_WORD)
+                return
+            }
+        opened.fold(
+            onSuccess = { deliver(channel, requestId, it) },
+            onFailure = { e -> refuse(channel, requestId, e.message ?: "App 拒开 seek 源") },
         )
-        deliver(channel, requestId, opened)
     }
 
     /**

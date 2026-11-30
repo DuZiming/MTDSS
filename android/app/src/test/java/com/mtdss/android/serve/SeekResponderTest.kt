@@ -121,6 +121,45 @@ class SeekResponderTest {
 
     private fun env(): Env = Env().also { givenInboxTree(it.saf) }
 
+    /// V4-1b T13(r70h 根修票):SAF 开链挂死 → 逐调用界(注入 150ms)内
+    /// refuse 稳定词收口——daemon 300s 前得词面可走导出回退,不再死等。
+    @Test
+    fun `SAF 挂死开链超界 refuse 稳定词`() = runTest {
+        val hangSaf = object : FakeSafFace() {
+            override fun openRead(uri: String): com.mtdss.android.send.OpenedSource {
+                java.util.concurrent.CountDownLatch(1).await() // 永挂(注入缝面)
+                throw java.io.IOException("unreachable")
+            }
+        }
+        val hangEnv = Env().also { givenInboxTree(hangSaf) }
+        try {
+            ackAll(hangEnv.server)
+            val resp = SeekResponder(
+                saf = hangSaf,
+                inboxGrant = hangEnv.inboxGrant,
+                roots = hangEnv.roots,
+                photos = hangEnv.photos,
+                channel = hangEnv.channel,
+                ipc = hangEnv.ipc,
+                scope = hangEnv.scope,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            resp.timeoutMsOverride = 150
+            val t0 = System.nanoTime()
+            resp.handle(event("fs.request_seek", """{"request_id":9,"path":"/收件箱/子目录/图.png"}"""))
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000
+            val frame = hangEnv.server.connections[0].frames.single()
+            assertEquals(FdWire.KIND_SEEK_FD, frame.kind)
+            assertTrue(
+                "稳定词: ${frame.payload.toCanonicalJson()}",
+                frame.payload.toCanonicalJson().contains("SAF 取件超时"),
+            )
+            assertTrue("有界收口: ${elapsedMs}ms", elapsedMs < 10_000)
+        } finally {
+            hangEnv.close()
+        }
+    }
+
     private fun runTest(body: suspend CoroutineScope.() -> Unit) =
         runBlocking { withTimeout(30_000) { body() } }
 
