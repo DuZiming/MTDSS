@@ -327,6 +327,7 @@ internal fun PreviewScreen(
     var showForward by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
+    val openAsBusy = remember { OpenAsBusy() }
     LaunchedEffect(toast) {
         toast?.let {
             delay(2200)
@@ -363,8 +364,11 @@ internal fun PreviewScreen(
 
     fun doOpenAs() {
         // r64 #7:全类型常开(iOS r54 同象)——句柄自足:在场句柄直用;
-        // 不支持类型现开临时句柄,取毕即关
+        // 不支持类型现开临时句柄,取毕即关。V4-1b T11:全程挂 busy 面
+        // (r62 挂账「open-as 进度面」——取数期零反馈,大件无从感知)。
         scope.launch {
+            openAsBusy.begin()
+            try {
             val present = (handleUi as? HandleUi.Open)?.result
             val tempResult = if (present == null) {
                 graph.repo.previewOpen(
@@ -415,6 +419,9 @@ internal fun PreviewScreen(
                 },
                 onFailure = { actionError = "打开失败:" + BrowseViewModel.userErrorText(it) },
             )
+            } finally {
+                openAsBusy.end()
+            }
         }
     }
 
@@ -703,6 +710,29 @@ internal fun PreviewScreen(
 
     // ── 弹层群(信息/转发/动作失败)────────────────────────────────────────
 
+    // open-as 在飞覆盖层(V4-1b T11):全屏 scrim+spinner+「正在取数…」,
+    // 取毕 finally 摘除(与 info 弹层互斥不叠——busy 在飞时 info 菜单不触发)。
+    if (openAsBusy.active) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f)),
+            contentAlignment = androidx.compose.ui.Alignment.Center,
+        ) {
+            Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier.padding(bottom = 10.dp),
+                    color = androidx.compose.ui.graphics.Color.White,
+                )
+                Text(
+                    OPEN_AS_BUSY_NOTE,
+                    fontSize = 13.sp,
+                    color = androidx.compose.ui.graphics.Color.White,
+                )
+            }
+        }
+    }
+
     if (showInfo) {
         // r62 #6:实底 surface(黑底 Activity 上缺省容器色透明 = 可读性差
         // 根因)+ 内容补全(iOS PreviewInfoSheet 口径:格式/三时间;
@@ -761,6 +791,24 @@ internal fun PreviewScreen(
 }
 
 /** 打开失败裸条目取数(用其他应用打开前无在场句柄时的兜底;恒 false 面)。 */
+/** open-as 在飞文案(V4-1b T11;holder 测试钉面,覆盖层同源)。 */
+internal const val OPEN_AS_BUSY_NOTE = "正在取数…"
+
+/** open-as 在飞态(r62 挂账「open-as 进度面」):取数期全屏 scrim+spinner,
+ *  取毕 finally 落定。最小 holder 便于纯单测(composable 内 remember 持有)。 */
+internal class OpenAsBusy {
+    var active: Boolean by androidx.compose.runtime.mutableStateOf(false)
+        private set
+
+    fun begin() {
+        active = true
+    }
+
+    fun end() {
+        active = false
+    }
+}
+
 private suspend fun fetchToOpenAsFile(
     entry: DirEntry,
     handle: PreviewOpenResult,
