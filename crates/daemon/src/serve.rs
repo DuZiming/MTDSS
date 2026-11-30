@@ -378,6 +378,8 @@ impl ServeBridge {
                     is_dir: true,
                     children: None,
                     duration_secs: 0.0,
+                    width: 0,
+                    height: 0,
                 })
                 .map_err(unavailable);
         }
@@ -397,6 +399,8 @@ impl ServeBridge {
                 is_dir: e.is_dir,
                 children: e.children,
                 duration_secs: 0.0,
+                width: 0,
+                height: 0,
             })
             .ok_or_else(|| mtdss_core::fs::FsError::NotFound(format!("{root}/{sub}")))
     }

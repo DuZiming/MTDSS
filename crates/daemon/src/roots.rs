@@ -233,6 +233,8 @@ impl RootGuard {
                         is_dir: true,
                         children: None,
                         duration_secs: 0.0,
+                        width: 0,
+                        height: 0,
                     };
                 }
                 match mtdss_core::fs::stat_path(&path) {
@@ -257,6 +259,8 @@ impl RootGuard {
                         is_dir: true,
                         children: None,
                         duration_secs: 0.0,
+                        width: 0,
+                        height: 0,
                     },
                 }
             })

@@ -209,6 +209,27 @@ class PhotoResponderTest {
         }
     }
 
+    /// V4-1b T10:像素双键(>0 才携;未知/缺省整键缺省)。
+    @Test
+    fun `照片行携 width_height 在册双键而未知整键缺省`() = runTest {
+        val env = Env()
+        try {
+            ackAll(env.server)
+            env.photos.photoRows["相机"] = listOf(
+                PhotoAsset("img:1", "IMG.png", 100, 111, width = 4032, height = 3024),
+                PhotoAsset("img:2", "IMG.png", 200, 222),
+            )
+            env.responder.handle(event("fs.photo_list", """{"request_id":7,"path":"相机"}"""))
+            val frame = env.server.connections[0].frames.single()
+            val entries = frame.payload.opt("entries")!!.asArray()
+            assertEquals("双键在册", 4032, entries[0].opt("width")!!.asLong().toInt())
+            assertEquals("双键在册", 3024, entries[0].opt("height")!!.asLong().toInt())
+            assertNull("未知整键缺省", entries[1].opt("width"))
+        } finally {
+            env.close()
+        }
+    }
+
     @Test
     fun `相册列表——视频行携 duration_secs 在册时长而图片行整键缺省`() = runTest {
         val env = Env()

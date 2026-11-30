@@ -192,6 +192,9 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
                 // 媒体时长秒(V4-1 T21 机会主义:PHAsset.duration 在册元数据,
                 // 零额外资源拉取;图片恒 0,照片根视频化时视频行即携时长)
                 durationSecs: asset.duration,
+                // 像素宽/高(V4-1b T10 机会主义:PHAsset 在册元数据,零额外拉取)
+                width: asset.pixelWidth,
+                height: asset.pixelHeight,
             ))
         }
         return result

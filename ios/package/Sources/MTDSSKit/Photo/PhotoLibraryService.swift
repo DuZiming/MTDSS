@@ -57,16 +57,23 @@ public struct PhotoAsset: Equatable, Sendable, Identifiable, Hashable {
     public let resourceSize: Int64?
     /// 媒体时长秒(V4-1 T21;PHAsset.duration 在册元数据,图片/未知 0)。
     public let durationSecs: Double
+    /// 媒体像素宽/高(V4-1b T10;PHAsset.pixelWidth/Height 在册元数据,
+    /// 未知 0 —— 0x06 文件项 width/height 数据源,信息面板分辨率行)。
+    public let width: Int
+    public let height: Int
 
     public init(
         id: String, filename: String?, creationDateMs: Int64,
-        resourceSize: Int64? = nil, durationSecs: Double = 0
+        resourceSize: Int64? = nil, durationSecs: Double = 0,
+        width: Int = 0, height: Int = 0
     ) {
         self.id = id
         self.filename = filename
         self.creationDateMs = creationDateMs
         self.resourceSize = resourceSize
         self.durationSecs = durationSecs
+        self.width = width
+        self.height = height
     }
 }
 

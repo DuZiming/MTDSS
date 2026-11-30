@@ -35,7 +35,7 @@ public enum PhotoServeEntry: Equatable, Sendable {
     /// ` (n)` 顺延),size = 资源字节数,mtimeMs = 拍摄时间(0 = 未知),
     /// photoId = 0x07 导出凭据,durationSecs = 媒体时长秒(V4-1 T21;在册
     /// 元数据可得才填,未知 0 = 整键缺省)。
-    case photo(name: String, size: Int64, mtimeMs: Int64, photoId: String, durationSecs: Double = 0)
+    case photo(name: String, size: Int64, mtimeMs: Int64, photoId: String, durationSecs: Double = 0, width: Int = 0, height: Int = 0)
 
     var name: String {
         switch self {
@@ -55,7 +55,7 @@ public enum PhotoServeEntry: Equatable, Sendable {
                 "name": name,
                 "size": 0,
             ]
-        case .photo(let name, let size, let mtimeMs, let photoId, let durationSecs):
+        case .photo(let name, let size, let mtimeMs, let photoId, let durationSecs, let width, let height):
             var json: [String: Any] = [
                 "is_dir": false,
                 "mtime_ms": Int(clamping: mtimeMs),
@@ -66,6 +66,11 @@ public enum PhotoServeEntry: Equatable, Sendable {
             // 时长仅在场携(>0);未知整键缺省 = daemon photo.rs 缺省 0 同语义
             if durationSecs > 0 {
                 json["duration_secs"] = durationSecs
+            }
+            // 像素宽/高仅在场携(V4-1b T10;>0 双键,未知整键缺省)
+            if width > 0 && height > 0 {
+                json["width"] = width
+                json["height"] = height
             }
             return json
         }
@@ -82,7 +87,9 @@ public enum PhotoServeEntry: Equatable, Sendable {
         let size = (json["size"] as? NSNumber)?.int64Value ?? 0
         let mtime = (json["mtime_ms"] as? NSNumber)?.int64Value ?? 0
         let duration = (json["duration_secs"] as? NSNumber)?.doubleValue ?? 0
-        return .photo(name: name, size: size, mtimeMs: mtime, photoId: photoId, durationSecs: duration)
+        let width = (json["width"] as? NSNumber)?.intValue ?? 0
+        let height = (json["height"] as? NSNumber)?.intValue ?? 0
+        return .photo(name: name, size: size, mtimeMs: mtime, photoId: photoId, durationSecs: duration, width: width, height: height)
     }
 }
 
@@ -216,6 +223,8 @@ public struct PhotoResponder: Sendable {
                         mtimeMs: asset.creationDateMs,
                         photoId: asset.id,
                         durationSecs: asset.durationSecs,
+                        width: asset.width,
+                        height: asset.height,
                     )
                 }
             }

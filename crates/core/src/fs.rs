@@ -107,6 +107,10 @@ pub struct DirEntryData {
     pub is_dir: bool,
     pub children: Option<u32>,
     pub duration_secs: f64,
+    /// 媒体像素宽/高(V4-1b T10,机会主义填充;0 = 未知,同 duration_secs
+    /// 口径——照片桥在册即填,桌面扫描恒 0)。
+    pub width: u32,
+    pub height: u32,
 }
 
 /// 列表结果:`entries` 已排序(目录优先、组内字节升序);`truncated`
@@ -235,6 +239,8 @@ pub fn stat_path(path: &str) -> Result<DirEntryData, FsError> {
         children: None,
         // 桌面扫描不读 shell 属性防大目录卡顿:T21 机会主义裁定的「不填」面
         duration_secs: 0.0,
+        width: 0,
+        height: 0,
     })
 }
 
@@ -885,6 +891,8 @@ fn root_listing(cap: usize) -> Result<ListOut, FsError> {
                 is_dir: true,
                 children: None,
                 duration_secs: 0.0,
+                width: 0,
+                height: 0,
             });
         }
         Ok(ListOut { entries, truncated })
@@ -903,6 +911,8 @@ fn root_listing(cap: usize) -> Result<ListOut, FsError> {
                 is_dir: true,
                 children: None,
                 duration_secs: 0.0,
+                width: 0,
+                height: 0,
             }],
             truncated: false,
         })
@@ -942,6 +952,8 @@ fn entry_data(entry: &std::fs::DirEntry, parent: &str, count_children: bool) -> 
             None
         },
         duration_secs: 0.0,
+        width: 0,
+        height: 0,
     }
 }
 

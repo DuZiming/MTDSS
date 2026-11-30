@@ -724,6 +724,10 @@ internal fun PreviewScreen(
                     InfoRow("修改时间", Format.mtime(current.mtimeMs))
                     if (current.ctimeMs > 0) InfoRow("创建时间", Format.mtime(current.ctimeMs))
                     if (current.atimeMs > 0) InfoRow("访问时间", Format.mtime(current.atimeMs))
+                    // 分辨率行(V4-1b T10;双维在册才显,桌面/旧对端不显)
+                    val w = current.width ?: 0
+                    val h = current.height ?: 0
+                    if (w > 0 && h > 0) InfoRow("分辨率", "$w×$h")
                 }
             },
             confirmButton = {

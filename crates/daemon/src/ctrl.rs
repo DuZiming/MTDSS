@@ -2004,6 +2004,9 @@ fn proto_dir_entry(e: &mtdss_proto::ctrl::DirEntry) -> mtdss_core::fs::DirEntryD
         is_dir: e.is_dir,
         children: e.children.map(|c| c.count),
         duration_secs: e.duration_secs,
+        // V4-1b T10:缺省 0 = 未知(旧对端不带,机会主义面)
+        width: e.width,
+        height: e.height,
     }
 }
 
@@ -2722,6 +2725,8 @@ pub(crate) async fn handle_ctrl_request(state: Arc<DaemonState>, req: CtrlReques
                                 children: e.children,
                                 // SAF 树无在册时长元数据:T21 机会主义裁定的不填面
                                 duration_secs: 0.0,
+                                width: 0,
+                                height: 0,
                             })
                             .collect();
                         // 目录优先 + 名称字节升序(fs sort_entries 同口径)
@@ -3009,6 +3014,8 @@ fn entry_proto(d: &mtdss_core::fs::DirEntryData) -> mtdss_proto::ctrl::DirEntry 
         is_dir: d.is_dir,
         children: d.children.map(|count| mtdss_proto::ctrl::DirChildren { count }),
         duration_secs: d.duration_secs,
+        width: d.width,
+        height: d.height,
     }
 }
 
