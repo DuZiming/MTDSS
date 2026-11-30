@@ -28,6 +28,9 @@ pub(crate) mod heic;
 pub(crate) mod handles;
 pub(crate) mod limiter;
 pub(crate) mod loopback;
+/// 键控单飞(V4-1b T1):同键并发去重(thumb 本地生成/远端转发两臂)。
+/// 语义见 [`singleflight`]。
+pub(crate) mod singleflight;
 /// 转码会话引擎面(V4-1 T12):源端会话管理(空闲 60s 回收)+ Transcoder
 /// 后端 trait(v1 桌面缺席 → open 回 unsupported)+ 查看端装配骨架
 /// (拉段入 T5 缓存 + HLS playlist 合成);rendition 三 op 的 ctrl 应答臂

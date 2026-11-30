@@ -901,6 +901,84 @@ async fn raw(
 /// `/f/{h}/thumb?w=` 默认宽(spec §2 路由示例 256;缺省/非法值同归此)。
 const THUMB_DEFAULT_WIDTH: u32 = 256;
 
+/// 远端转发单飞(V4-1b T1,建票#4):进程级一份,键 = `remote:{device}:{cache_key}`
+/// ——网格突发同键并发收敛为一枚 ctrl 转发(重复网络往返消除)。
+static REMOTE_THUMB_FLIGHT: std::sync::OnceLock<super::singleflight::KeyedFlight<String, Vec<u8>>> =
+    std::sync::OnceLock::new();
+
+fn remote_thumb_flight() -> &'static super::singleflight::KeyedFlight<String, Vec<u8>> {
+    REMOTE_THUMB_FLIGHT.get_or_init(super::singleflight::KeyedFlight::new)
+}
+
+/// 远端臂取数(V4-1b T1 抽出缝):查看端缓存查 → **单飞收敛**(同键并发
+/// 恰一次转发,键 = `remote:{device}:{cache_key}`)→ ctrl 转发(`forward`
+/// 闭包注入——路由臂喂真 ctrl 调用,单测喂计数假件)→ 非空入查看端缓存
+/// (键 = 与本地同口径 hash(path|mtime|size|w));空字节不入缓存(T7)。
+/// r50 #2 单发抖动有界重试(1s 退避恰一次)原样保留。
+pub(crate) async fn thumb_remote_cached<F, Fut>(
+    cache: &super::thumb::ThumbCache,
+    device: &str,
+    path: String,
+    mtime: i64,
+    size: u64,
+    w: u32,
+    forward: F,
+) -> Vec<u8>
+where
+    F: Fn(mtdss_proto::ctrl::ThumbRequest) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<mtdss_proto::ctrl::ThumbResponse, crate::ctrl::CtrlErr>,
+    >,
+{
+    let w = w.clamp(1, super::thumb::THUMB_MAX_WIDTH);
+    let key = super::thumb::cache_key(&path, mtime, size, w);
+    if let Some(hit) = cache.load(&key) {
+        return hit; // 缓存命中:零网络零 ctrl 往返
+    }
+    let dev2 = device.to_string();
+    let key2 = key.clone();
+    let path2 = path.clone();
+    let jpeg = remote_thumb_flight()
+        .run(format!("remote:{device}:{key}"), || async {
+            // 在飞重查:等待窗内他程已 store 即命中(单飞等待面,非首查)
+            if let Some(hit) = cache.load(&key2) {
+                return Ok(hit);
+            }
+            let req = mtdss_proto::ctrl::ThumbRequest {
+                path: path2,
+                mtime,
+                size: size as i64,
+                width: w,
+            };
+            let mut attempt = 0u8;
+            loop {
+                match forward(req.clone()).await {
+                    Ok(r) => {
+                        if !r.jpeg.is_empty() {
+                            cache.store(&key2, &r.jpeg);
+                        }
+                        return Ok(r.jpeg);
+                    }
+                    Err(e) if attempt == 0 => {
+                        attempt += 1;
+                        tracing::debug!(
+                            device = %dev2, err = e.rpc().1,
+                            "远端缩略图首败(抖动?),1s 后重试恰一次"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    Err(e) => {
+                        tracing::debug!(device = %dev2, err = e.rpc().1, "远端缩略图不可得,空字节回退");
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_default();
+    jpeg
+}
+
 /// `GET /f/{h}/thumb?w=`:缩略图透传(V4-1 T7)。语义(brief 钉死):
 /// 响应 = jpeg bytes 或**空 200**(失败/无后端恒 200 空体,客户端回退
 /// 类型图标;不回 4xx/5xx——缩略图缺位只是降级面);handle 未知/过期 =
@@ -945,45 +1023,16 @@ async fn thumb(
                 // 收到即入 preview_thumb_cache(键=与本地同口径
                 // hash(path|mtime|size|w));二次进视口零网络零 ctrl 往返
                 // (源端缓存只省源端生成,网络往返躲不掉的是此面)。空字节
-                // 不入缓存(T7 语义)。
-                let key = super::thumb::cache_key(&path, mtime, size, w);
+                // 不入缓存(T7 语义)。单飞缝 = [`thumb_remote_cached`]。
                 let cache = state.preview_thumb_cache();
-                if let Some(hit) = cache.load(&key) {
-                    hit // 缓存命中:零网络零 ctrl 往返
-                } else {
-                    let req = mtdss_proto::ctrl::ThumbRequest {
-                        path,
-                        mtime,
-                        size: size as i64,
-                        width: w,
-                    };
-                    // r50 #2:远端 thumb 单发抖动有界重试(1s 退避恰一次)。
-                    // 仅传输面错误进重试——空 jpeg 是「源端无缩略图」的成
-                    // 功应答,不烧重试;仍败 = 空字节回退图标(降级面不变)。
-                    let mut attempt = 0u8;
-                    loop {
-                        match state.ctrl().preview_thumb(&state, &device, req.clone()).await {
-                            Ok(r) => {
-                                if !r.jpeg.is_empty() {
-                                    cache.store(&key, &r.jpeg);
-                                }
-                                break r.jpeg;
-                            }
-                            Err(e) if attempt == 0 => {
-                                attempt += 1;
-                                tracing::debug!(
-                                    device = %device, err = e.rpc().1,
-                                    "远端缩略图首败(抖动?),1s 后重试恰一次"
-                                );
-                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            }
-                            Err(e) => {
-                                tracing::debug!(device = %device, err = e.rpc().1, "远端缩略图不可得,空字节回退");
-                                break Vec::new();
-                            }
-                        }
-                    }
-                }
+                let st = Arc::clone(&state);
+                let dev = device.clone();
+                thumb_remote_cached(&cache, &device, path, mtime, size, w, move |req| {
+                    let st = Arc::clone(&st);
+                    let dev = dev.clone();
+                    async move { st.ctrl().preview_thumb(&st, &dev, req).await }
+                })
+                .await
             }
         }
     };
@@ -1349,6 +1398,39 @@ mod tests {
     use crate::preview::source::FsFileSource;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::time::Duration;
+
+    /// 远端臂单飞(T1,建票#4):8 路并发同键 thumb_remote_cached → 转发
+    /// 闭包恰调一次(无单飞现状 = 8);各路共享同一字节。
+    #[tokio::test]
+    async fn thumb_remote_cached_concurrent_same_key_single_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::preview::thumb::ThumbCache::new(dir.path()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut futs = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let calls = Arc::clone(&calls);
+            let cache = Arc::clone(&cache);
+            futs.push(async move {
+                b.wait().await;
+                thumb_remote_cached(&cache, "dev", "/远/图.jpg".into(), 7, 123, 64, |_req| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Ok(mtdss_proto::ctrl::ThumbResponse { jpeg: vec![1, 2, 3] })
+                    }
+                })
+                .await
+            });
+        }
+        let outs = futures_util::future::join_all(futs).await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1, "同键并发恰一次转发(单飞)");
+        for o in &outs {
+            assert_eq!(o, &vec![1u8, 2, 3], "各路共享同一结果");
+        }
+    }
 
     /// 图样(ctrl_e2e 同款,逐字节可复算)。
     fn pattern(i: u64) -> u8 {
