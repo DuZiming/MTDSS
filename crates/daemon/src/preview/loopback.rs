@@ -3232,6 +3232,187 @@ mod tests {
         assert_eq!(origin, Some(1), "重开锚未被毒化(origin=1)");
     }
 
+    /// T15b-M1 自愈(建票#2):死会话(背会话拆台)内容段读 = NOT_FOUND
+    /// 稳定词 → 每请求恰一次自愈重开(start_at = 目标段×段长,origin =
+    /// 目标段)→ 字节到手(现状 = 503 诚实面无自愈,红)。自愈 cancel 对
+    /// 已拆台会话幂等(不再计数)。
+    #[tokio::test]
+    async fn video_route_dead_session_self_heals_on_content_seg() {
+        let (_gate, srv, reg, state, _home) = video_test_server().await;
+        let (factory, made, starts) =
+            crate::preview::rendition::test_factory_start_at(|_| FakeTranscoder::standard());
+        state.rendition_sessions().install_factory(factory);
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = reqwest::header::HeaderValue::from_str(&bearer(&srv)).unwrap();
+        let client = reqwest::Client::new();
+        let (_dir, _path, _size, h) = video_file_and_handle(&reg);
+
+        // 建会话:seg/1 到手(200)
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/1.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "首取建会话");
+        assert_eq!(starts.lock().unwrap().as_slice(), [0], "唯一一次 open");
+
+        // 背会话拆台(60s 空闲回收/源端崩溃的测试同形)
+        let sid = state
+            .rendition_sessions()
+            .only_session()
+            .expect("会话在场");
+        assert!(state.rendition_sessions().cancel(sid), "拆台取消成功");
+        assert_eq!(made.lock().unwrap()[0].cancels(), 1, "拆台 cancel 恰一次");
+
+        // 死会话段读:seg/2 → NOT_FOUND → 自愈重开(start_at = 2×4000)→ 200
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/2.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "死会话自愈后目标段到手");
+        assert_eq!(
+            r.bytes().await.unwrap(),
+            &PseudoTranscoder::segment_bytes(1)[..],
+            "重开会话段 1 = 查看端段 2(索引空间沿用)"
+        );
+        assert_eq!(
+            starts.lock().unwrap().as_slice(),
+            [0, 8_000],
+            "自愈恰一次重开(start_at = 目标段×段长)"
+        );
+        assert_eq!(
+            made.lock().unwrap()[0].cancels(),
+            1,
+            "自愈 cancel 对已拆台会话幂等(不再计数)"
+        );
+    }
+
+    /// T15b-M1 自愈 init 臂:死会话 init(0)读 → 自愈 target=1/start_at=0
+    /// (**origin 毒化不变量**:origin 恒 ≥1——init 臂若携 target=0 即毒化
+    /// 三映射不变量,永久空播);origin 直读 + seg/2 行为双证。
+    #[tokio::test]
+    async fn video_route_dead_init_session_self_heals_origin_safe() {
+        let (_gate, srv, reg, state, _home) = video_test_server().await;
+        let (factory, _made, starts) =
+            crate::preview::rendition::test_factory_start_at(|_| FakeTranscoder::standard());
+        state.rendition_sessions().install_factory(factory);
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = reqwest::header::HeaderValue::from_str(&bearer(&srv)).unwrap();
+        let client = reqwest::Client::new();
+        let (_dir, _path, _size, h) = video_file_and_handle(&reg);
+
+        // seg/1 到手(会话在场;init 未拉——vseg0 不入缓存)
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/1.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 背会话拆台
+        let sid = state
+            .rendition_sessions()
+            .only_session()
+            .expect("会话在场");
+        state.rendition_sessions().cancel(sid);
+
+        // 死会话 init 读:seg/0 → NOT_FOUND → 自愈(start_at=0)→ 200
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/0.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "死会话 init 自愈后到手");
+        assert_eq!(
+            r.bytes().await.unwrap(),
+            &PseudoTranscoder::init_bytes()[..],
+            "init = 新会话 MAP 面"
+        );
+        assert_eq!(
+            starts.lock().unwrap().as_slice(),
+            [0, 0],
+            "init 臂重开 start_at = 0(target=1,非 0——毒化即 [0,0] 且 origin=0)"
+        );
+
+        // origin 未毒化(行为证):seg/2 = 会话段 2(origin=1 正常映射;
+        // origin=0 毒化面 = map(2)→(sid,3)=段越界 → 404)
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/2.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "origin=1 行为证");
+        assert_eq!(r.bytes().await.unwrap(), &PseudoTranscoder::segment_bytes(2)[..]);
+
+        // 装配面直读:重开锚仍 1
+        let origin = _gate
+            .video_sessions()
+            .lock()
+            .unwrap()
+            .get(&h)
+            .map(|v| v.origin());
+        assert_eq!(origin, Some(1), "origin 毒化不变量保持");
+    }
+
+    /// T15b-M1 自愈风暴收敛:死会话下并发 3 路同段 → 代次判重收敛恰一枚
+    /// 新会话(三路各自尝试自愈,输者见代次已翻即让+按新会话重取),
+    /// 三路全 200 字节一致。
+    #[tokio::test]
+    async fn video_route_dead_session_concurrent_heal_converges() {
+        let (_gate, srv, reg, state, _home) = video_test_server().await;
+        let (factory, _made, starts) =
+            crate::preview::rendition::test_factory_start_at(|_| FakeTranscoder::standard());
+        state.rendition_sessions().install_factory(factory);
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = reqwest::header::HeaderValue::from_str(&bearer(&srv)).unwrap();
+        let client = reqwest::Client::new();
+        let (_dir, _path, _size, h) = video_file_and_handle(&reg);
+
+        // 建会话 + 拆台
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/1.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let sid = state
+            .rendition_sessions()
+            .only_session()
+            .expect("会话在场");
+        state.rendition_sessions().cancel(sid);
+
+        // 并发 3 路 seg/2(barrier 同刻放行;缓存空+死会话,全走自愈面)
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+        let mut futs = Vec::new();
+        for _ in 0..3 {
+            let b = std::sync::Arc::clone(&barrier);
+            let url = format!("{base}/f/{h}/video/seg/2.m4s");
+            let client = client.clone();
+            let tok = tok.clone();
+            futs.push(async move {
+                b.wait().await;
+                client.get(url).header("Authorization", &tok).send().await.unwrap()
+            });
+        }
+        let rs = futures_util::future::join_all(futs).await;
+        assert_eq!(starts.lock().unwrap().as_slice(), [0, 8_000], "并发自愈收敛恰一枚新会话");
+        for (i, r) in rs.into_iter().enumerate() {
+            assert_eq!(r.status(), StatusCode::OK, "第 {i} 路自愈后到手");
+            assert_eq!(
+                r.bytes().await.unwrap(),
+                &PseudoTranscoder::segment_bytes(1)[..],
+                "第 {i} 路字节一致"
+            );
+        }
+    }
+
     /// T15-M2 一行修(MIME 毒值不崩):段 Content-Type 装配对非法 header
     /// 字节(远端毒值)fallback fMP4 稳定 MIME——旧形 expect 毒值即
     /// panic(远端可控输入打崩查看端单请求面);合法值原样透传(http
