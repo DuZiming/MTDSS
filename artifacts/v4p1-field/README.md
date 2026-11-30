@@ -510,3 +510,17 @@ tauri build 只重编 UI,daemon 需先 `cargo build -p mtdss-daemon --release`
 **教训:**「 Finished 1 bundle」只代表 UI fresh;daemon sidecar 必须独立
 先编+字面量验——两轮 Win 包都曾带陈旧 daemon(r70n 已装到用户 PC 的也
 是,需用 r70u 覆装)。
+
+## r70u 五端收齐:Linux/macOS tar(2026-11-30)
+
+用户追加要求 Linux(x86_64)与 macOS(aarch64)同步出包。
+- **macOS** `mtdss-1.5.0-r70u-aarch64-macos.tar.gz`(**3b5cbd77**…,9.1MB):
+  Mac 原生 cargo build(protoc 须 /opt/homebrew/bin 显式 PATH)→package-tar.sh
+  (脚本 $0 相对锚在 /tmp 调用时失效,repo_root 钉绝对路径);daemon 对账
+  消息+信令 URL 双验 ✓
+- **Linux** `mtdss-1.5.0-r70u-x86_64-linux.tar.gz`(**0b81b011**…,10.8MB):
+  WSL 原生(脚本落 /root——/tmp 在 systemd-private 下跨调用不保;cargo
+  PATH 须显式);双二进制信令 URL 各 1 命中 ✓ + daemon 对账消息在 ✓
+- 烤入口径 = 仅 MTDSS_SIGNALING_URL,更新面 fail-closed(CI tar 同裁定)。
+**五端齐**:Win setup r70u / APK r70s / iOS TF 20261130.1 / linux tar /
+macos tar——r70b~r70u 全部修复随包。
