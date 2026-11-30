@@ -564,18 +564,21 @@ impl Daemon {
         // EMFILE——fd 压力下恰是 bridge 场景),监督循环 1s 重拉自愈
         // (supervise_serve 同款口径;重拉重建监听,残留 socket 文件由
         // serve_fdpass bind 前自清)。
+        // r70s #2:暂存发布对账环——App IPC 连接恢复(0→1)+ 60s 周期 +
+        // 启动 3s 首跑,驱动 [crate::jobs::staging_reconcile](断连丢失
+        // 发布事件后的统一自愈;876 件相册滞留暂存实锤)。
+        // r70u:**cfg(unix) 块外**——初版误插进仅 unix 的 fdpass 块内,
+        // Windows 构建整段死代码被剥(marker 实验:连 marker 常量都不在
+        // 二进制里);对账面在所有平台生效(Win 作接收端同样有暂存)。
+        {
+            let state = state.clone();
+            tokio::spawn(async move {
+                staging_reconcile_loop(state).await;
+            });
+        }
         #[cfg(unix)]
         let fdpass_task = {
             let state = state.clone();
-            // r70s #2:暂存发布对账环——App IPC 连接恢复(0→1)+ 60s 周期 +
-            // 启动 3s 首跑,驱动 [crate::jobs::staging_reconcile](断连丢失
-            // 发布事件后的统一自愈;876 件相册滞留暂存实锤)。
-            {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    staging_reconcile_loop(state).await;
-                });
-            }
             let home = home.to_path_buf();
             tokio::spawn(async move {
                 let handler = Arc::new(crate::jobs::FdBridgeHandler::new(

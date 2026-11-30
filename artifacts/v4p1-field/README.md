@@ -495,3 +495,18 @@ r70p 的 BUCKET_ID/TTL/30s 有界保留(查询层正确性)。
 **部署**:APK `Synshu-1.5.0-r70s-debug.apk`(**2b29c8a0**…;daemon lib
 345/345;MIX3 已装)。**待装**:华为(r70s 引擎+对账)与 Win/iOS 随下轮
 滚动(对账在接收端 = 安卓面;进度节流在发送端 daemon = 全端引擎随包)。
+
+## r70u Windows 包重出(daemon 陈旧件陷阱现行)+ 对账环跨平台修正(2026-11-30)
+
+**iOS/Win 出包链两改**:①Win 安装包重出——**r70n/r70s 包携带的 daemon 是
+11-27 陈旧件**(r11 教训「tauri bundle 捞陈旧 target/release 件」现行:
+tauri build 只重编 UI,daemon 需先 `cargo build -p mtdss-daemon --release`
+再打包;本次先编后验「对账消息」字面量在包 ✓);②对账环
+`staging_reconcile_loop` 的 spawn 初版误插进 `#[cfg(unix)]` 的 fdpass 块内
+——Windows 构建整段死代码(marker 实验:连常量都不在二进制);移出 cfg 块,
+**对账面在所有平台生效**(Win 作接收端同样有暂存)。
+**交付**:`Synshu-1.5.0-r70u-x64-setup.exe`(**6d195abb**…;mtdssd 双 env +
+对账消息三验 ✓)。**iOS 归档中**(Mac GUI 域,构建号 20261130.1)。
+**教训:**「 Finished 1 bundle」只代表 UI fresh;daemon sidecar 必须独立
+先编+字面量验——两轮 Win 包都曾带陈旧 daemon(r70n 已装到用户 PC 的也
+是,需用 r70u 覆装)。
