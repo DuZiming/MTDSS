@@ -8,11 +8,12 @@
 //!
 //! **单例 worker(V4-1b T7,建票票池新增①)**:通知经进程级一条
 //! 'mtdss-notify' 线程串行发出(mpsc 队列;线程 COM 初始化恰一次)——
-//! V4-1 T3 前形为「每通知一线程」:windows-core 0.62 的 WinRT toast 在
-//! 全量 ctrl_e2e 负载(测试进程内多 daemon 并发拓扑 = 多 notify 线程
-//! 同进程并存)上原生崩(misaligned pointer deref → non-unwinding panic
-//! → abort 0xc0000409);单线程化收敛 COM 组面(topology 消除)。生产
-//! 面语义不变(一发即忘;队列极浅——通知频率以接收轮计)。
+//! V4-1 T3 前形为「每通知一线程」。**假说证伪记录(2026-11-30)**:单
+//! 线程化并未消除崩溃——全量 ctrl_e2e toast 真跑(env 门本地摘除复现
+//! T3 条件)仍 0xc0000005 崩(多测通过后跑程中段);「多 notify 线程
+//! 并发拓扑」假说不成立,根因在 windows-core 0.62 的 WinRT toast 链
+//! 本体(升级/深查留根因余员票)。单例 worker 仍落地:结构更简(一线程
+//! 串行)、WinRT 面暴露面最小化,生产语义不变(一发即忘;队列极浅)。
 //!
 //! **测试构建门**(cfg(test) 空体,先例 = lib 的 sweep_legacy_
 //! autostart_registry 测试构建门):测试进程本就不该弹系统 toast(桌面
