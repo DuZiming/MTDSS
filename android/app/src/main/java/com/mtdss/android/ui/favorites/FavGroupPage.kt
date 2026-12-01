@@ -142,12 +142,19 @@ internal fun FavGroupPage(
         }
     }
 
-    // 条目落位后恢复(当前在顶而记忆不在顶;groupStates 非空集 = 列表有内容)
+    // 条目落位后恢复——等首帧布局(条目未铺 scrollToItem 无效,field
+    // 二修实证:LaunchedEffect 在组合帧即跑,LazyColumn 项未渲染 total
+    // ItemsCount=0,scrollToItem 空转)
     LaunchedEffect(favId, state.groupStates.isNotEmpty()) {
-        if (state.groupStates.isNotEmpty() && savedScrollIndex > 0 &&
-            groupListState.firstVisibleItemIndex == 0
-        ) {
-            groupListState.scrollToItem(savedScrollIndex)
+        if (state.groupStates.isNotEmpty() && savedScrollIndex > 0) {
+            // 等条目真正铺进 LazyColumn(totalItemsCount > 0 且稳定)
+            while (groupListState.layoutInfo.totalItemsCount == 0) {
+                kotlinx.coroutines.delay(16) // 等一帧(60fps)
+            }
+            kotlinx.coroutines.delay(16) // 等一帧(60fps) // 再等一帧,布局稳定
+            if (groupListState.firstVisibleItemIndex == 0) {
+                groupListState.scrollToItem(savedScrollIndex)
+            }
         }
     }
     // 快捷被删(他端解除链接随 store 整单跟线)→ 弹回根页(iOS 同构)。

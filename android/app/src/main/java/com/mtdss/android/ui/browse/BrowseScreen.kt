@@ -262,11 +262,12 @@ fun BrowseScreen(
     val browseGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
     val scrollMemory = vm.scrollMemory
 
-    // 持续记录(两形态各自监听,谁有值记谁;条目在场才记)
+    // 持续记录(field 三修:index=0 也记——用户滚回顶时旧非零记忆不清洗
+    // = 返回后滚到陈旧位=「偏移」根因;条目在场即记,含 0)
     LaunchedEffect(Unit) {
         androidx.compose.runtime.snapshotFlow { browseListState.firstVisibleItemIndex }
             .collect { index ->
-                if (state.entries.isNotEmpty() && index > 0) {
+                if (state.entries.isNotEmpty() && index >= 0) {
                     scrollMemory[state.path] = index
                 }
             }
@@ -274,21 +275,28 @@ fun BrowseScreen(
     LaunchedEffect(Unit) {
         androidx.compose.runtime.snapshotFlow { browseGridState.firstVisibleItemIndex }
             .collect { index ->
-                if (state.entries.isNotEmpty() && index > 0) {
+                if (state.entries.isNotEmpty() && index >= 0) {
                     scrollMemory[state.path] = index
                 }
             }
     }
 
-    // 条目落位后恢复(当前在顶而记忆不在顶——用户已手滚则不抢)
+    // 条目落位后恢复——等首帧布局(条目未铺 scrollToItem 空转,field
+    // 三修:多钻几层后偏移 = 恢复在 LazyColumn 未铺满时执行)
     LaunchedEffect(state.path, state.entries.isNotEmpty()) {
         if (state.entries.isNotEmpty()) {
             val saved = scrollMemory[state.path] ?: 0
             if (saved > 0) {
+                while (browseListState.layoutInfo.totalItemsCount == 0) {
+                    kotlinx.coroutines.delay(16) // 等一帧(60fps)
+                }
+                kotlinx.coroutines.delay(16) // 等一帧(60fps)
                 if (browseListState.firstVisibleItemIndex == 0) {
                     browseListState.scrollToItem(saved)
                 }
-                if (browseGridState.firstVisibleItemIndex == 0) {
+                if (browseGridState.layoutInfo.totalItemsCount > 0 &&
+                    browseGridState.firstVisibleItemIndex == 0
+                ) {
                     browseGridState.scrollToItem(saved)
                 }
             }
