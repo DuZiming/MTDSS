@@ -60,7 +60,8 @@ HEIC/HEVC 实机、B 帧设备矩阵、旧对端矩阵、性能温控。全部�
 | iOS 平铺+列表默认+缩略图(NSCache;ATS 回环豁免进包) | ✅ T24 |
 | iOS 预览屏(四容器;WKURLSchemeHandler 自管 scheme 同源面;AVPlayer;Range 转发出站单点;open-as 流式落盘) | ✅ T25 |
 | 1.5.0 版本 bump 联动(四处版本文件+lock×2+golden REGEN 零漂+Kotlin×5/Swift×3 断言+android vc7)+CI 全矩阵核对+测试包 | ✅ T26(本任务) |
-| Linux/macOS 源缩略图、桌面 MF 转码 | ⏸ V4-3/后票(类型图标降级/原流回退即设计态) |
+| Linux/macOS 源缩略图、桌面 MF 转码 | ⏸ V4-3/后票
+| office 族预览(doc/docx/xls/xlsx/csv/ppt/pptx) | ❌ 2026-12-01 裁定移除:三端掐掉,落类型页+下载引导;安卓 WebView 容器整层退役(老设备白屏根因面消失) |(类型图标降级/原流回退即设计态) |
 
 ## 1. 环境与准备
 
