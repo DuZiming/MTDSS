@@ -489,11 +489,13 @@ fun BrowseScreen(
         )
     }
 
-    // 删除完成(部分失败明细;全成静默)
+    // 删除完成(部分失败明细;全成静默)——标题按结果翻面(field 实证
+    // 2026-12-01:全数失败时标题仍「删除完成」= 误导)
     state.deleteNotice?.let { notice ->
+        val allFailed = notice.startsWith("已删除 0 项")
         AlertDialog(
             onDismissRequest = { vm.clearFeedback() },
-            title = { Text("删除完成") },
+            title = { Text(if (allFailed) "删除失败" else "删除完成") },
             text = { Text(notice) },
             confirmButton = {
                 TextButton(onClick = { vm.clearFeedback() }) { Text("好") }

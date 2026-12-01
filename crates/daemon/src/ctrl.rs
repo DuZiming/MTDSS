@@ -553,11 +553,57 @@ impl CtrlPool {
         use mtdss_proto::ctrl::ctrl_request::Body as Req;
         use mtdss_proto::ctrl::ctrl_response::Body as Resp;
         if is_self(state, device) {
-            let paths = paths.to_vec();
-            let (deleted, recycled, failed) =
-                blocking_fs(move || mtdss_core::fs::delete_paths(&paths, force))
-                    .await
-                    .map_err(local_fs_err)?;
+            // 桥 vpath 分流(field 实证 2026-12-01:本机删除收件箱文件全数
+            // "No such file or directory" 根因 = 本机分支绕桥直打 fs,而
+            // 收件箱真身在 SAF 树;远端臂 handle_ctrl_request 有正确分流,
+            // 本机臂漏了同款——修 = 分流 bridge/fs 两路,桥路走 serve 桥
+            // 删(fs.serve_delete → App SAF),fs 路照旧)。
+            let mut bridge: Vec<(String, crate::roots::BridgeHit)> = Vec::new();
+            let mut fs_paths: Vec<String> = Vec::new();
+            {
+                let guard = state.guard();
+                for p in paths {
+                    match guard.bridge_route(p) {
+                        Some(hit) => bridge.push((p.clone(), hit)),
+                        None => fs_paths.push(p.clone()),
+                    }
+                }
+            }
+            let mut deleted: usize = 0;
+            let mut recycled = false;
+            let mut failed: Vec<mtdss_core::fs::PathOpFailure> = Vec::new();
+            if !bridge.is_empty() {
+                let Some(serve) = state.serve() else {
+                    return Err(CtrlErr::Internal(
+                        "服务桥未启用(无 bridge 根注册)".into(),
+                    ));
+                };
+                for (raw, hit) in &bridge {
+                    match serve.delete(&hit.root, &hit.sub).await {
+                        Ok(true) => deleted += 1,
+                        Ok(false) => failed.push(mtdss_core::fs::PathOpFailure {
+                            path: raw.clone(),
+                            code: "NOT_FOUND".into(),
+                            message: "文件不存在(可能已被删除)".into(),
+                        }),
+                        Err(e) => failed.push(mtdss_core::fs::PathOpFailure {
+                            path: raw.clone(),
+                            code: "INTERNAL".into(),
+                            message: format!("桥删失败: {e}"),
+                        }),
+                    }
+                }
+            }
+            if !fs_paths.is_empty() {
+                let (d, r, f) = blocking_fs(move || {
+                    mtdss_core::fs::delete_paths(&fs_paths, force)
+                })
+                .await
+                .map_err(local_fs_err)?;
+                deleted += d;
+                recycled = recycled || r;
+                failed.extend(f);
+            }
             return Ok(proto_delete_response(deleted, recycled, &failed));
         }
         let req = CtrlRequest {
