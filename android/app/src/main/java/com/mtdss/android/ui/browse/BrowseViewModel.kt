@@ -119,10 +119,8 @@ class BrowseViewModel(
     private var history = listOf(rootPath)
     private var historyIndex = 0
 
-    /** 滚动位置记忆(field 2026-12-01 二修:VM 级生存——remember 随组合树
-     * 销毁,浏览页退回设备列表再重进全丢;挂 VM 与 history 同生存期,
-     * 路径 → 首可见条目序号)。 */
-    val scrollMemory = mutableMapOf<String, Int>()
+    /** 滚动位置记忆(field 终版:已移 ScrollMemory 单例——VM 也在 when
+     * 块类型变更时销毁,三修败因之二。)*/
 
     init {
         if (initialHistory.isNotEmpty() && initialHistoryIndex in initialHistory.indices) {

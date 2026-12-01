@@ -256,19 +256,20 @@ fun BrowseScreen(
     var viewMode by rememberSaveable { mutableStateOf(graph.browseViewMode.load()) }
 
     // ── 滚动位置记忆(field 2026-12-01:进目录再返回,列表回顶)────────────
-    // 列表/平铺各持 state(类型不同);scrollMemory 挂 VM(2026-12-01 二修:
-    // remember 随组合树销毁,浏览页退出再重进全丢;VM 与 history 同生存期)。
+    // ── 滚动位置记忆(field 终版:进程级 ScrollMemory 单例)───────────────
+    // 前三修败因:remember/rememberSaveable/VM 全在组合树内或组合树键上,
+    // when 块换分支 = 同位换组件类型 → 全灭。ScrollMemory 生存期 = App
+    // 进程,跨一切导航稳态。screenId 含 device+rootPath(各浏览会话各记)。
     val browseListState = androidx.compose.foundation.lazy.rememberLazyListState()
     val browseGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
-    val scrollMemory = vm.scrollMemory
+    val scrollScreenId = "browse:${'$'}{device.deviceId}:${'$'}{rootPath}"
 
-    // 持续记录(field 三修:index=0 也记——用户滚回顶时旧非零记忆不清洗
-    // = 返回后滚到陈旧位=「偏移」根因;条目在场即记,含 0)
+    // 持续记录(两形态各自;index ≥ 0 全记——滚回顶也覆写)
     LaunchedEffect(Unit) {
         androidx.compose.runtime.snapshotFlow { browseListState.firstVisibleItemIndex }
             .collect { index ->
                 if (state.entries.isNotEmpty() && index >= 0) {
-                    scrollMemory[state.path] = index
+                    com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, state.path, index)
                 }
             }
     }
@@ -276,21 +277,20 @@ fun BrowseScreen(
         androidx.compose.runtime.snapshotFlow { browseGridState.firstVisibleItemIndex }
             .collect { index ->
                 if (state.entries.isNotEmpty() && index >= 0) {
-                    scrollMemory[state.path] = index
+                    com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, state.path, index)
                 }
             }
     }
 
-    // 条目落位后恢复——等首帧布局(条目未铺 scrollToItem 空转,field
-    // 三修:多钻几层后偏移 = 恢复在 LazyColumn 未铺满时执行)
+    // 条目落位后恢复——等首帧布局(条目未铺 scrollToItem 空转)
     LaunchedEffect(state.path, state.entries.isNotEmpty()) {
         if (state.entries.isNotEmpty()) {
-            val saved = scrollMemory[state.path] ?: 0
+            val saved = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, state.path)
             if (saved > 0) {
                 while (browseListState.layoutInfo.totalItemsCount == 0) {
-                    kotlinx.coroutines.delay(16) // 等一帧(60fps)
+                    kotlinx.coroutines.delay(16)
                 }
-                kotlinx.coroutines.delay(16) // 等一帧(60fps)
+                kotlinx.coroutines.delay(16)
                 if (browseListState.firstVisibleItemIndex == 0) {
                     browseListState.scrollToItem(saved)
                 }

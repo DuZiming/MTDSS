@@ -130,30 +130,34 @@ internal fun FavGroupPage(
     }
 
     // ── 滚动位置记忆(field 2026-12-01:分组页被钻取顶掉→重入必回顶)─────
-    // 分组页在 when 块中被 BrowseScreen 整页替换,remember 全灭;用
-    // rememberSaveable(Bundle 级)存首可见序号,重入后条目落位恢复。
+    // ── 滚动位置记忆(field 终版:进程级 ScrollMemory 单例)───────────────
+    // rememberSaveable 不跨 when 块类型变更存活(同位换组件 = 全灭)。
+    // ScrollMemory 生存期 = App 进程,跨一切导航稳态。
     val groupListState = rememberLazyListState()
-    var savedScrollIndex by rememberSaveable(favId) { mutableIntStateOf(0) }
+    val scrollScreenId = "favgroup:$favId"
 
-    // 离页保存(onDispose 在钻取/返回两条路都走)
-    DisposableEffect(favId) {
-        onDispose {
-            savedScrollIndex = groupListState.firstVisibleItemIndex
-        }
+    // 持续记录
+    LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { groupListState.firstVisibleItemIndex }
+            .collect { index ->
+                if (state.groupStates.isNotEmpty() && index >= 0) {
+                    com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, "group", index)
+                }
+            }
     }
 
-    // 条目落位后恢复——等首帧布局(条目未铺 scrollToItem 无效,field
-    // 二修实证:LaunchedEffect 在组合帧即跑,LazyColumn 项未渲染 total
-    // ItemsCount=0,scrollToItem 空转)
+    // 条目落位后恢复——等首帧布局
     LaunchedEffect(favId, state.groupStates.isNotEmpty()) {
-        if (state.groupStates.isNotEmpty() && savedScrollIndex > 0) {
-            // 等条目真正铺进 LazyColumn(totalItemsCount > 0 且稳定)
-            while (groupListState.layoutInfo.totalItemsCount == 0) {
-                kotlinx.coroutines.delay(16) // 等一帧(60fps)
-            }
-            kotlinx.coroutines.delay(16) // 等一帧(60fps) // 再等一帧,布局稳定
-            if (groupListState.firstVisibleItemIndex == 0) {
-                groupListState.scrollToItem(savedScrollIndex)
+        if (state.groupStates.isNotEmpty()) {
+            val saved = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, "group")
+            if (saved > 0) {
+                while (groupListState.layoutInfo.totalItemsCount == 0) {
+                    kotlinx.coroutines.delay(16)
+                }
+                kotlinx.coroutines.delay(16)
+                if (groupListState.firstVisibleItemIndex == 0) {
+                    groupListState.scrollToItem(saved)
+                }
             }
         }
     }
