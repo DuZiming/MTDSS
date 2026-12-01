@@ -29866,7 +29866,7 @@ var xI = {
 	pdfLoadFailed: "PDF 加载失败",
 	textLoadMore: "加载更多",
 	textLoadFailed: "文本加载失败",
-	videoPreparing: "视频加载中…",
+	videoPreparing: "正在取数…",
 	videoLoadFailed: "视频加载失败",
 	videoGuide: "无法播放?桌面可安装 HEVC 视频扩展,手机建议改用兼容编码,或下载后打开",
 	audioLoadFailed: "音频加载失败",

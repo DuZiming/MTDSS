@@ -351,7 +351,7 @@ export default function PreviewPanel({
             </div>
           </>
         ) : phase === "loading" ? (
-          <div className="preview-details-loading" role="status">{t("preview.loading")}</div>
+          <div className="preview-details-loading" role="status"><span className="spinner" aria-hidden="true" />{t("preview.loading")}</div>
         ) : (
           <div className="preview-failed" role="status">{t("preview.loadFailed")}</div>
         )}

@@ -26,7 +26,7 @@ export default function DirStates({
   if (!loading && error == null && !emptyVisible && !truncated) return null;
   return (
     <div className="dir-states">
-      {loading && <div className="dir-state">{t("files.loading")}</div>}
+      {loading && <div className="dir-state"><span className="spinner" aria-hidden="true" />{t("files.loading")}</div>}
       {!loading && error != null && (
         <div className="dir-state">
           {t("files.error")}:{error}
