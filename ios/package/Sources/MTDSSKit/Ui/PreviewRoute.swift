@@ -35,10 +35,11 @@ public enum PreviewRoute {
         "mp3", "flac", "wav", "aac", "ogg", "m4a", "wma", "opus",
     ]
 
-    /// 文档扩展名词表(pdf/office/md/文本;preview.ts text 高亮语言域同源)。
+    /// 文档扩展名词表(pdf/md/文本;preview.ts text 高亮语言域同源)。office
+    /// 族(doc/docx/xls/xlsx/csv/ppt/pptx)2026-12-01 裁定移除预览——不在
+    /// doc 表即落 unsupported 类型页;MIME 表保留 open-as 面。
     static let docExts: Set<String> = [
         "pdf",
-        "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx",
         "md", "txt", "log",
         "rs", "ts", "tsx", "js", "mjs", "cjs", "jsx", "py", "go", "java", "kt", "kts",
         "swift", "c", "h", "cpp", "cc", "cxx", "hpp", "cs", "rb", "php", "sh", "bash",
@@ -46,19 +47,14 @@ public enum PreviewRoute {
         "conf", "xml", "html", "css", "sql",
     ]
 
-    /// doc 扩展名 → previewer kind 词面(preview.ts KIND_BY_EXT office/md/
-    /// text 段同源;非 doc 容器/未知扩展无键)。
+    /// doc 扩展名 → previewer kind 词面(preview.ts KIND_BY_EXT md/text 段
+    /// 同源;office 族移除后 doc 容器内只剩 pdf/md/text)。
     static let docKindByExt: [String: String] = {
         var map: [String: String] = [
             "pdf": "pdf",
-            "doc": "docx", "docx": "docx",
-            "xls": "xlsx", "xlsx": "xlsx", "csv": "xlsx",
-            "ppt": "pptx", "pptx": "pptx",
             "md": "md",
         ]
-        let textOnly = docExts.subtracting([
-            "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "md",
-        ])
+        let textOnly = docExts.subtracting(["pdf", "md"])
         for ext in textOnly { map[ext] = "text" }
         return map
     }()

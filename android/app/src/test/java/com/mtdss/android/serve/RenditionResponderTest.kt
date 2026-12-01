@@ -205,7 +205,7 @@ class RenditionResponderTest {
             )
             resp.timeoutMsOverride = 150
             val t0 = System.nanoTime()
-            resp.handle(event("fs.rendition_open", """{"request_id":9,"path":"/收件箱/子目录/图.png","start_at":0}"""))
+            resp.handle(event("fs.rendition_open", """{"request_id":9,"path":"/收件箱/子目录/视频.mp4","start_at":0}"""))
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000
             val frame = hangEnv.server.connections[0].frames.single()
             assertEquals(FdWire.KIND_RENDITION_DATA, frame.kind)

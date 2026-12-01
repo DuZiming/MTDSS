@@ -5,18 +5,14 @@
 /// 只渲一页);docx/xlsx/pptx=完整挂载的裁剪静态呈现(尺寸门 ≤25MiB,
 /// 超门/失败=文件图标)。零事件零回调,destroy 摘净。
 ///
-/// 与 mountPreview 的分工:预览主体=⧉ 弹窗(交互查看器);面板=静态封面
+/// (office 裁剪挂载臂 2026-12-01 移除后,本模块不再消费 mountPreview)
 /// +元数据(本模块)。CSP 同族纪律:图标内联 SVG 零外联。
 import { renderMarkdownHtml } from "./text";
-import { mountPreview } from "./router";
 import { coverGet, coverPut } from "./cover-cache";
 import { pdfWorkerSrc } from "./pdf-worker";
 import { pdfWasmParams } from "./pdf-wasm";
 import type { PreviewRequest } from "./types";
 
-/// office 封面尺寸门(裁剪呈现需整文件下载;超门落图标,大文件面板
-/// 一瞥不付整档流量——office 流式票在池,落地后此门可撤)。
-export const COVER_OFFICE_MAX_BYTES = 25 * 1024 * 1024;
 
 /// 文本封面取头字节窗(Range: bytes=0-4095)。
 const TEXT_SNIPPET_BYTES = 4096;
@@ -193,24 +189,10 @@ export function mountCover(el: HTMLElement, req: PreviewRequest): CoverHandle {
     case "docx":
     case "xlsx":
     case "pptx": {
-      // 裁剪静态呈现:完整挂载装进不可交互裁剪壳(首页面板顶视);
-      // 尺寸门内才做(整文件下载),超门/失败=文件图标
-      if (req.meta.size > COVER_OFFICE_MAX_BYTES || req.urls.raw === undefined) {
-        root.appendChild(iconEl("file"));
-        break;
-      }
-      const clip = document.createElement("div");
-      clip.className = "mtdss-cover__clip";
-      root.appendChild(clip);
-      const inner = mountPreview(clip, req, () => {});
-      return {
-        destroy: () => {
-          if (destroyed) return;
-          destroyed = true;
-          inner.destroy();
-          root.remove();
-        },
-      };
+      // 2026-12-01 裁定:office 预览整体移除——封面落文件图标(裁剪静态
+      // 呈现随 office.ts 族退役;尺寸门常量随之停用)
+      root.appendChild(iconEl("file"));
+      break;
     }
     // eslint-disable-next-line no-fall-through
     default:

@@ -1,6 +1,5 @@
 import { mountAudio } from "./audio";
 import { mountImage } from "./image";
-import { mountDocx, mountPptx, mountXlsx } from "./office";
 import { mountPdf } from "./pdf";
 import { mountText } from "./text";
 import { mountUnsupported } from "./unsupported";
@@ -9,7 +8,8 @@ import { resolvePreviewStrings } from "./strings";
 import type { PreviewStrings } from "./strings";
 import type { PreviewEvent, PreviewHandle, PreviewRequest } from "./types";
 
-/// 类型路由:kind → 查看器。image/pdf/md/text/docx/xlsx/pptx/video/audio
+/// 类型路由:kind → 查看器。image/pdf/md/text/video/audio(docx/xlsx/pptx
+/// 等 office 族 2026-12-01 裁定移除:落 default 占位面「暂不支持预览」)。
 /// 已实现(T21 媒体接线);其余 kind 出占位面板(「该格式暂未支持」+下载
 /// 引导文案位)。
 ///
@@ -31,12 +31,6 @@ export function mountPreview(
     case "md":
     case "text":
       return mountText(el, req, onEvent, strings);
-    case "docx":
-      return mountDocx(el, req, onEvent, strings);
-    case "xlsx":
-      return mountXlsx(el, req, onEvent, strings);
-    case "pptx":
-      return mountPptx(el, req, onEvent, strings);
     case "video":
       return mountVideo(el, req, onEvent, strings);
     case "audio":

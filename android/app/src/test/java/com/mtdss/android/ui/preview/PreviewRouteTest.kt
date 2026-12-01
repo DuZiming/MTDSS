@@ -48,9 +48,17 @@ class PreviewRouteTest {
     }
 
     @Test
-    fun `文档词表路由到 DOC 容器(pdf office md 文本)`() {
+    fun `文档词表路由到 DOC 容器(pdf md 文本)——office 族移除落 UNSUPPORTED`() {
+        // office 七扩展先钉 UNSUPPORTED(移除裁定),其余钉 DOC
+        for (name in listOf("a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx")) {
+            assertEquals(
+                "name=[$name] → UNSUPPORTED(office 移除)",
+                PreviewContainer.UNSUPPORTED,
+                PreviewRoute.containerOf(name),
+            )
+        }
         for (name in listOf(
-            "a.pdf", "a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx",
+            "a.pdf",
             "a.md", "a.txt", "a.log", "a.rs", "a.ts", "a.tsx", "a.js", "a.py", "a.go",
             "a.java", "a.kt", "a.swift", "a.c", "a.h", "a.cpp", "a.cs", "a.sh", "a.ps1",
             "a.json", "a.yml", "a.yaml", "a.toml", "a.ini", "a.xml", "a.html", "a.css", "a.sql",
@@ -108,15 +116,11 @@ class PreviewRouteTest {
     }
 
     @Test
-    fun `doc kind 词面(pdf office md text)`() {
+    fun `doc kind 词面(pdf md text)——office 族移除后无 kind`() {
         assertEquals("pdf", PreviewRoute.docKindOf("a.pdf"))
-        assertEquals("docx", PreviewRoute.docKindOf("a.doc"))
-        assertEquals("docx", PreviewRoute.docKindOf("a.docx"))
-        assertEquals("xlsx", PreviewRoute.docKindOf("a.xls"))
-        assertEquals("xlsx", PreviewRoute.docKindOf("a.xlsx"))
-        assertEquals("xlsx", PreviewRoute.docKindOf("a.csv"))
-        assertEquals("pptx", PreviewRoute.docKindOf("a.ppt"))
-        assertEquals("pptx", PreviewRoute.docKindOf("a.pptx"))
+        for (n in listOf("a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx")) {
+            assertNull("office 移除后无 kind(UNSUPPORTED 容器): $n", PreviewRoute.docKindOf(n))
+        }
         assertEquals("md", PreviewRoute.docKindOf("a.md"))
         assertEquals("text", PreviewRoute.docKindOf("a.txt"))
         assertEquals("text", PreviewRoute.docKindOf("a.rs"))

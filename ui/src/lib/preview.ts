@@ -17,15 +17,15 @@
 ///   词表同源;T21 起真消费:hls 转码面 + 海报帧);
 /// - audio: mp3 flac wav aac ogg m4a wma opus(filetype 词表;T21 起真消费:
 ///   HTML5 raw 直连);
-/// - docx: doc docx;xlsx: xls xlsx csv;pptx: ppt pptx;
 /// - md: md;
 /// - text: txt log + 常见代码/数据扩展(text.ts 高亮语言表同域);
 /// - 其余(无扩展名/点文件/压缩包/可执行等)→ unsupported(previewer
 ///   占位面板,raw 在场出「下载后查看」链接)。
 ///
-/// raw 恒装配:全 kind 的占位降级面/下载引导都走它(office 帽面由
-/// previewer 内部按 meta.size 自门,T18)。运行时零 import(仅类型引用),
-/// 测试直驱纯函数。
+/// raw 恒装配:全 kind 的占位降级面/下载引导都走它(office 族
+/// doc/docx/xls/xlsx/csv/ppt/pptx 2026-12-01 裁定移除预览,落
+/// unsupported 占位面+下载引导;kind 表保留分类供图标与 open-as)。
+/// 运行时零 import(仅类型引用),测试直驱纯函数。
 
 import type { PreviewKind, PreviewRequest } from "@mtdss/previewer";
 import type { FsEntry } from "./browse";
@@ -71,14 +71,15 @@ const KIND_BY_EXT: Readonly<Record<string, PreviewKind>> = {
   m4a: "audio",
   wma: "audio",
   opus: "audio",
-  // office
-  doc: "docx",
-  docx: "docx",
-  xls: "xlsx",
-  xlsx: "xlsx",
-  csv: "xlsx",
-  ppt: "pptx",
-  pptx: "pptx",
+  // office(2026-12-01 裁定移除预览:kind 归 unsupported——表保留映射
+  // 仅为 open-as/图标/类型页分类面;previewer router 无对应 case 落占位)
+  doc: "unsupported",
+  docx: "unsupported",
+  xls: "unsupported",
+  xlsx: "unsupported",
+  csv: "unsupported",
+  ppt: "unsupported",
+  pptx: "unsupported",
   md: "md",
   // text(txt/log + 常见代码/数据扩展)
   txt: "text",

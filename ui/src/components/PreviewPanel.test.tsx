@@ -293,7 +293,7 @@ describe("图标类封面预门(field r14 #3:主界面同款 EntryIcon 对齐)",
     expect(mountCoverMock).toHaveBeenCalledTimes(1); // jpg 走 cover
   });
 
-  it("超门 office(>25MiB)走图标;同型小文件走 cover 裁剪呈现", async () => {
+  it("office(2026-12-01 移除预览)大小件一律走图标,零 cover 挂载", async () => {
     await mountPanel({
       ...baseProps(),
       source: source({
@@ -304,8 +304,9 @@ describe("图标类封面预门(field r14 #3:主界面同款 EntryIcon 对齐)",
     expect(host!.querySelector(".preview-details-appicon svg")).not.toBeNull();
     await mountPanel({
       ...baseProps(),
-      source: source({ entry: entry({ name: "小.pptx", path: "C:\小.pptx", size: 4096 }) }),
+      source: source({ entry: entry({ name: "小.docx", path: "C:\小.docx", size: 4096 }) }),
     });
-    expect(mountCoverMock).toHaveBeenCalledTimes(1);
+    expect(mountCoverMock).not.toHaveBeenCalled(); // 小件也不再走 cover(移除)
+    expect(host!.querySelector(".preview-details-appicon svg")).not.toBeNull();
   });
 });

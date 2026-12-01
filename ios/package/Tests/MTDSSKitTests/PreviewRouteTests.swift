@@ -104,17 +104,14 @@ final class PreviewRouteTests: XCTestCase {
         )
     }
 
-    // MARK: doc kind 词面(preview.ts KIND_BY_EXT office/md/text 段同源)
+    // MARK: doc kind 词面(preview.ts KIND_BY_EXT md/text 段同源;office 族
+    // 2026-12-01 移除预览——containerOf 落 unsupported,docKindOf 无键)
 
     func testDocKindOf() {
         XCTAssertEqual(PreviewRoute.docKindOf(name: "a.pdf"), "pdf")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.doc"), "docx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.docx"), "docx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.xls"), "xlsx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.xlsx"), "xlsx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.csv"), "xlsx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.ppt"), "pptx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.pptx"), "pptx")
+        for n in ["a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx"] {
+            XCTAssertNil(PreviewRoute.docKindOf(name: n), "\(n) office 移除后无 kind(unsupported 容器)")
+        }
         XCTAssertEqual(PreviewRoute.docKindOf(name: "a.md"), "md")
         XCTAssertEqual(PreviewRoute.docKindOf(name: "a.txt"), "text")
         XCTAssertEqual(PreviewRoute.docKindOf(name: "a.rs"), "text")

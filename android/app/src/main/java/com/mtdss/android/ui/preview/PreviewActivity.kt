@@ -118,8 +118,9 @@ import java.net.URL
  *   页点(mockup);
  * - 视频/音频 = Media3 ExoPlayer 原流直连(raw?t=;移动端原生解码不经
  *   转码——spec 裁定,标准控制器);
- * - 文档(pdf/office/md/文本)= WebView 宿主页 + previewer bundle(boot
- *   经 JS 注入,[PreviewBoot] 单点);
+ * - 文档(pdf/md/文本)= 原生渲染(r70i:NativePdfViewer/NativeTextViewer
+ *   ——老 WebView 物理屏不上屏根修);office 族 2026-12-01 裁定移除预览
+ *   (doc/docx/xls/xlsx/csv/ppt/pptx 落类型页);
  * - 不支持格式 = 类型页 + 下载引导(previewer unsupported 同词面)。
  *
  * 「···」菜单(全容器):下载 / 转发 / 用其他应用打开(在场句柄 raw 拷
@@ -610,37 +611,28 @@ internal fun PreviewScreen(
                         val h = handleUi
                         when {
                             h is HandleUi.Open -> {
+                                // r70i:文本族/pdf 原生渲染(WebView 在
+                                // Chromium 83 级老 WebView 设备上物理屏不
+                                // 上屏,详见 NativeDocViewers.kt 注记)。
+                                // office 族 2026-12-01 裁定移除预览——
+                                // containerOf 已落 UNSUPPORTED,DOC 容器内
+                                // 只剩 text/md/pdf 三 kind(词表兜底 text)。
                                 val kind = PreviewRoute.docKindOf(current.name) ?: "text"
                                 val rawUrl = PreviewRoute.rawUrl(h.result.port, h.result.handle, h.result.token)
                                 when (kind) {
-                                    // r70i:文本族/pdf 原生渲染(WebView 在
-                                    // Chromium 83 级老 WebView 设备上物理屏不
-                                    // 上屏,详见 NativeDocViewers.kt 注记);
-                                    // office 族仍走 WebView(现代设备正常)
-                                    "text", "md" -> key(rawUrl) {
+                                    "md" -> key(rawUrl) {
                                         NativeTextViewer(
                                             rawUrl,
                                             current.size,
                                             Modifier.fillMaxSize(),
-                                            md = kind == "md",
+                                            md = true,
                                         )
                                     }
                                     "pdf" -> key(rawUrl) {
                                         NativePdfViewer(rawUrl, context.cacheDir, Modifier.fillMaxSize())
                                     }
-                                    else -> {
-                                        val js = PreviewBoot.injectionJs(
-                                            PreviewBoot.bootJson(
-                                                PreviewBoot.requestJson(
-                                                    kind = kind,
-                                                    rawUrl = rawUrl,
-                                                    name = current.name,
-                                                    size = current.size,
-                                                ),
-                                                h.result.handle,
-                                            ),
-                                        )
-                                        key(js) { PreviewDocViewer(js, Modifier.fillMaxSize()) }
+                                    else -> key(rawUrl) {
+                                        NativeTextViewer(rawUrl, current.size, Modifier.fillMaxSize())
                                     }
                                 }
                             }
