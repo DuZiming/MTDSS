@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -192,6 +193,7 @@ fun BrowseScreen(
         savedHistory = h
         savedIndex = i
     }
+
     // 选择模式 → 壳藏胶囊(T5 selectionHidden 消费面)
     LaunchedEffect(state.isSelecting) { onSelectionChange(state.isSelecting) }
 
@@ -252,6 +254,47 @@ fun BrowseScreen(
     // 种子经 load() 现查档(档值不冻结在 Graph 构造,fix round 1 #1——
     // 本屏推入前他屏切换过形态也立即同形)。
     var viewMode by rememberSaveable { mutableStateOf(graph.browseViewMode.load()) }
+
+    // ── 滚动位置记忆(field 2026-12-01:进目录再返回,列表回顶)────────────
+    // 列表/平铺各持 state(类型不同),scrollMemory 按路径记 first visible
+    // index;条目落位后恢复到当前活跃形态。remember 生存期 = 组合会话。
+    val browseListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val browseGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val scrollMemory = remember { mutableMapOf<String, Int>() }
+
+    // 持续记录(两形态各自监听,谁有值记谁;条目在场才记)
+    LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { browseListState.firstVisibleItemIndex }
+            .collect { index ->
+                if (state.entries.isNotEmpty() && index > 0) {
+                    scrollMemory[state.path] = index
+                }
+            }
+    }
+    LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { browseGridState.firstVisibleItemIndex }
+            .collect { index ->
+                if (state.entries.isNotEmpty() && index > 0) {
+                    scrollMemory[state.path] = index
+                }
+            }
+    }
+
+    // 条目落位后恢复(当前在顶而记忆不在顶——用户已手滚则不抢)
+    LaunchedEffect(state.path, state.entries.isNotEmpty()) {
+        if (state.entries.isNotEmpty()) {
+            val saved = scrollMemory[state.path] ?: 0
+            if (saved > 0) {
+                if (browseListState.firstVisibleItemIndex == 0) {
+                    browseListState.scrollToItem(saved)
+                }
+                if (browseGridState.firstVisibleItemIndex == 0) {
+                    browseGridState.scrollToItem(saved)
+                }
+            }
+        }
+    }
+
 
     // 缩略图句柄池(V4-1 T22):行/磁贴逐条目 preview_open(在场)+ close
     // (离场),池随屏面 device 级 remember;卸载全量收口。远端浏览 = 对端
@@ -340,6 +383,7 @@ fun BrowseScreen(
                         // 投影含展开子级、排序/搜索/隐藏过滤全同,仅形态换)
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(BrowseThumbs.GRID_COLUMNS),
+                            state = browseGridState,
                             contentPadding = PaddingValues(
                                 start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp,
                             ),
@@ -363,7 +407,7 @@ fun BrowseScreen(
                             }
                         }
                     } else {
-                        LazyColumn(Modifier.fillMaxSize()) {
+                        LazyColumn(Modifier.fillMaxSize(), state = browseListState) {
                             items(rows, key = { it.id }) { row ->
                                 BrowseRowItem(
                                     row = row,
