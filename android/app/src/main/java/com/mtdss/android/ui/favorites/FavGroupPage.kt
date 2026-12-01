@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -31,6 +32,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -125,6 +127,28 @@ internal fun FavGroupPage(
         // r70d:进页同步全局视图形态(设备浏览页可能在 VM 常驻期已切)
         vm.syncGroupViewModeFromStore()
         onDispose { vm.closeGroup() }
+    }
+
+    // ── 滚动位置记忆(field 2026-12-01:分组页被钻取顶掉→重入必回顶)─────
+    // 分组页在 when 块中被 BrowseScreen 整页替换,remember 全灭;用
+    // rememberSaveable(Bundle 级)存首可见序号,重入后条目落位恢复。
+    val groupListState = rememberLazyListState()
+    var savedScrollIndex by rememberSaveable(favId) { mutableIntStateOf(0) }
+
+    // 离页保存(onDispose 在钻取/返回两条路都走)
+    DisposableEffect(favId) {
+        onDispose {
+            savedScrollIndex = groupListState.firstVisibleItemIndex
+        }
+    }
+
+    // 条目落位后恢复(当前在顶而记忆不在顶;groupStates 非空集 = 列表有内容)
+    LaunchedEffect(favId, state.groupStates.isNotEmpty()) {
+        if (state.groupStates.isNotEmpty() && savedScrollIndex > 0 &&
+            groupListState.firstVisibleItemIndex == 0
+        ) {
+            groupListState.scrollToItem(savedScrollIndex)
+        }
     }
     // 快捷被删(他端解除链接随 store 整单跟线)→ 弹回根页(iOS 同构)。
     // 见过才算:VM 壳级新造/进程恢复窗内清单未及(空单)不弹也不空转——
@@ -285,7 +309,7 @@ internal fun FavGroupPage(
                     onRefresh = { vm.refreshGroup(favId) },
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
-                    LazyColumn(Modifier.fillMaxSize()) {
+                    LazyColumn(Modifier.fillMaxSize(), state = groupListState) {
                         sections.forEach { section ->
                             val member = section.state.member
                             val deviceLabel = FavoritesTree.deviceName(state.devices, member.device)

@@ -256,11 +256,11 @@ fun BrowseScreen(
     var viewMode by rememberSaveable { mutableStateOf(graph.browseViewMode.load()) }
 
     // ── 滚动位置记忆(field 2026-12-01:进目录再返回,列表回顶)────────────
-    // 列表/平铺各持 state(类型不同),scrollMemory 按路径记 first visible
-    // index;条目落位后恢复到当前活跃形态。remember 生存期 = 组合会话。
+    // 列表/平铺各持 state(类型不同);scrollMemory 挂 VM(2026-12-01 二修:
+    // remember 随组合树销毁,浏览页退出再重进全丢;VM 与 history 同生存期)。
     val browseListState = androidx.compose.foundation.lazy.rememberLazyListState()
     val browseGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
-    val scrollMemory = remember { mutableMapOf<String, Int>() }
+    val scrollMemory = vm.scrollMemory
 
     // 持续记录(两形态各自监听,谁有值记谁;条目在场才记)
     LaunchedEffect(Unit) {
