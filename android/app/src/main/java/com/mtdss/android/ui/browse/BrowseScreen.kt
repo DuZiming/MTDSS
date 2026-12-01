@@ -256,50 +256,40 @@ fun BrowseScreen(
     var viewMode by rememberSaveable { mutableStateOf(graph.browseViewMode.load()) }
 
     // ── 滚动位置记忆(field 2026-12-01:进目录再返回,列表回顶)────────────
-    // ── 滚动位置记忆(field 终版:进程级 ScrollMemory 单例)───────────────
-    // 前三修败因:remember/rememberSaveable/VM 全在组合树内或组合树键上,
-    // when 块换分支 = 同位换组件类型 → 全灭。ScrollMemory 生存期 = App
-    // 进程,跨一切导航稳态。screenId 含 device+rootPath(各浏览会话各记)。
-    val browseListState = androidx.compose.foundation.lazy.rememberLazyListState()
-    val browseGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
-    val scrollScreenId = "browse:${'$'}{device.deviceId}:${'$'}{rootPath}"
+    // ── 滚动位置记忆(field 终版:initial-position 出生 + key(path))──────
+    // iOS NavigationStack push/pop 保证列表从不离开视图层级(位置天然
+    // 保留);安卓 when 块替换 = 前页销毁 → 需要「从正确位置出生」而非
+    // 「渲染到 0 再 scrollToItem 闪跳」(用户可见闪烁根因)。
+    // rememberLazyListState(initialFirstVisibleItemIndex) = 首帧即定位;
+    // key(path) = 路径变更新建 state(钻入=0 出生,返回=记忆位出生)。
+    val scrollScreenId = "browse:${device.deviceId}:${rootPath}"
+    val browseListState = androidx.compose.runtime.key(state.path) {
+        androidx.compose.foundation.lazy.rememberLazyListState(
+            initialFirstVisibleItemIndex = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, state.path),
+        )
+    }
+    val browseGridState = androidx.compose.runtime.key(state.path) {
+        androidx.compose.foundation.lazy.grid.rememberLazyGridState(
+            initialFirstVisibleItemIndex = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, state.path),
+        )
+    }
 
     // 持续记录(两形态各自;index ≥ 0 全记——滚回顶也覆写)
-    LaunchedEffect(Unit) {
-        androidx.compose.runtime.snapshotFlow { browseListState.firstVisibleItemIndex }
-            .collect { index ->
-                if (state.entries.isNotEmpty() && index >= 0) {
-                    com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, state.path, index)
+    LaunchedEffect(state.path) {
+        if (viewMode == BrowseViewMode.TILES) {
+            androidx.compose.runtime.snapshotFlow { browseGridState.firstVisibleItemIndex }
+                .collect { index ->
+                    if (state.entries.isNotEmpty() && index >= 0) {
+                        com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, state.path, index)
+                    }
                 }
-            }
-    }
-    LaunchedEffect(Unit) {
-        androidx.compose.runtime.snapshotFlow { browseGridState.firstVisibleItemIndex }
-            .collect { index ->
-                if (state.entries.isNotEmpty() && index >= 0) {
-                    com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, state.path, index)
+        } else {
+            androidx.compose.runtime.snapshotFlow { browseListState.firstVisibleItemIndex }
+                .collect { index ->
+                    if (state.entries.isNotEmpty() && index >= 0) {
+                        com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, state.path, index)
+                    }
                 }
-            }
-    }
-
-    // 条目落位后恢复——等首帧布局(条目未铺 scrollToItem 空转)
-    LaunchedEffect(state.path, state.entries.isNotEmpty()) {
-        if (state.entries.isNotEmpty()) {
-            val saved = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, state.path)
-            if (saved > 0) {
-                while (browseListState.layoutInfo.totalItemsCount == 0) {
-                    kotlinx.coroutines.delay(16)
-                }
-                kotlinx.coroutines.delay(16)
-                if (browseListState.firstVisibleItemIndex == 0) {
-                    browseListState.scrollToItem(saved)
-                }
-                if (browseGridState.layoutInfo.totalItemsCount > 0 &&
-                    browseGridState.firstVisibleItemIndex == 0
-                ) {
-                    browseGridState.scrollToItem(saved)
-                }
-            }
         }
     }
 

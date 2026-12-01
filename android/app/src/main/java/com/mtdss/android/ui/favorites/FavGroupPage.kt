@@ -129,12 +129,15 @@ internal fun FavGroupPage(
         onDispose { vm.closeGroup() }
     }
 
-    // ── 滚动位置记忆(field 2026-12-01:分组页被钻取顶掉→重入必回顶)─────
-    // ── 滚动位置记忆(field 终版:进程级 ScrollMemory 单例)───────────────
-    // rememberSaveable 不跨 when 块类型变更存活(同位换组件 = 全灭)。
-    // ScrollMemory 生存期 = App 进程,跨一切导航稳态。
-    val groupListState = rememberLazyListState()
+    // ── 滚动位置记忆(field 终版:initial-position 出生)──────────────────
+    // iOS NavigationStack push/pop 保证列表从不离开视图层级(位置天然
+    // 保留);安卓 when 块替换 = 前页销毁 → 需要「从正确位置出生」。
+    // rememberLazyListState(initialFirstVisibleItemIndex) = 首帧即定位,
+    // 零闪烁(不是先渲染到 0 再 scrollToItem)。
     val scrollScreenId = "favgroup:$favId"
+    val groupListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, "group"),
+    )
 
     // 持续记录
     LaunchedEffect(Unit) {
@@ -144,22 +147,6 @@ internal fun FavGroupPage(
                     com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, "group", index)
                 }
             }
-    }
-
-    // 条目落位后恢复——等首帧布局
-    LaunchedEffect(favId, state.groupStates.isNotEmpty()) {
-        if (state.groupStates.isNotEmpty()) {
-            val saved = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, "group")
-            if (saved > 0) {
-                while (groupListState.layoutInfo.totalItemsCount == 0) {
-                    kotlinx.coroutines.delay(16)
-                }
-                kotlinx.coroutines.delay(16)
-                if (groupListState.firstVisibleItemIndex == 0) {
-                    groupListState.scrollToItem(saved)
-                }
-            }
-        }
     }
     // 快捷被删(他端解除链接随 store 整单跟线)→ 弹回根页(iOS 同构)。
     // 见过才算:VM 壳级新造/进程恢复窗内清单未及(空单)不弹也不空转——
