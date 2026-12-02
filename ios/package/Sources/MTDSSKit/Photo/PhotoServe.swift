@@ -40,7 +40,7 @@ public enum PhotoServeEntry: Equatable, Sendable {
     var name: String {
         switch self {
         case .album(let name, count: _): name
-        case .photo(let name, size: _, mtimeMs: _, photoId: _, durationSecs: _): name
+        case .photo(let name, size: _, mtimeMs: _, photoId: _, durationSecs: _, width: _, height: _): name
         }
     }
 
