@@ -412,12 +412,18 @@ struct PreviewErrorFace: View {
 }
 
 /// 加载面(句柄开启在途;dark = 黑观看面白转圈,文档容器浅底传 false)。
+/// 2026-12-02 加载面统一:阻塞级 = spinner + 「正在取数…」三端同形。
 struct PreviewLoadingFace: View {
     var dark: Bool = true
 
     var body: some View {
-        ProgressView()
-            .tint(dark ? .white.opacity(0.7) : Color(uiColor: .systemGray))
+        VStack(spacing: 10) {
+            ProgressView()
+                .tint(dark ? .white.opacity(0.7) : Color(uiColor: .systemGray))
+            Text("正在取数…")
+                .font(.system(size: 13))
+                .foregroundColor(dark ? .white.opacity(0.7) : Color(uiColor: .systemGray))
+        }
     }
 }
 

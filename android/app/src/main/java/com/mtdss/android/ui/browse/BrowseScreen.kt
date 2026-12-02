@@ -368,7 +368,19 @@ fun BrowseScreen(
                 state.loading && state.entries.isEmpty() -> Box(
                     Modifier.weight(1f).fillMaxWidth(),
                     contentAlignment = Alignment.Center,
-                ) { CircularProgressIndicator() }
+                ) {
+                    // 加载面统一(2026-12-02):阻塞级 = spinner + 「正在取数…」
+                    // 三端同形(桌面/iOS 同款文案+位置)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator()
+                        Text(
+                            "正在取数…",
+                            modifier = Modifier.padding(top = 10.dp),
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
 
                 else -> PullToRefreshBox(
                     isRefreshing = state.loading && state.entries.isNotEmpty(),
