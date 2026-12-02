@@ -620,16 +620,3 @@
   font-size: 13px;
   color: var(--_fg, #333333);
 }
-
-/* HTML 查看器(V4-1c HTML 查看器波):sandbox iframe 满屏。 */
-.mtdss-preview--html {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  background: var(--_bg, #ffffff);
-}
-.mtdss-preview__html-frame {
-  width: 100%;
-  height: 100%;
-  border: none;
-}

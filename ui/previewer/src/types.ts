@@ -12,7 +12,6 @@ export type PreviewKind =
   | "docx"
   | "xlsx"
   | "pptx"
-  | "html"
   | "md"
   | "text"
   | "unsupported";

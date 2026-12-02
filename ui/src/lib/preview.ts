@@ -120,7 +120,7 @@ const KIND_BY_EXT: Readonly<Record<string, PreviewKind>> = {
   cfg: "text",
   conf: "text",
   xml: "text",
-  html: "html", // sandbox iframe 渲染(2026-12-02 HTML 查看器波;此前走 text 源码)
+  html: "text",
   css: "text",
   sql: "text",
 };

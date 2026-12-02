@@ -33,15 +33,13 @@ object PreviewRoute {
             "conf", "xml", "html", "css", "sql",
         )
 
-    /** doc 扩展名 → previewer kind 词面(preview.ts KIND_BY_EXT html/md/text 段
+    /** doc 扩展名 → previewer kind 词面(preview.ts KIND_BY_EXT md/text 段
      *  同源;office 族移除后不再入表——containerOf 已将其落 UNSUPPORTED,
-     *  本表仅对 DOC 容器内扩展生效。html 2026-12-02 加入:bundle sandbox
-     *  iframe 渲染——安卓通过 iOS 同款 previewer bundle 消费面)。 */
+     *  本表仅对 DOC 容器内扩展生效)。 */
     private val DOC_KIND_BY_EXT: Map<String, String> = buildMap {
         put("pdf", "pdf")
-        put("html", "html")
         put("md", "md")
-        for (ext in DOC_EXTS - setOf("pdf", "html", "md")) {
+        for (ext in DOC_EXTS - setOf("pdf", "md")) {
             put(ext, "text")
         }
     }
