@@ -43,8 +43,17 @@ final class PreviewRouteTests: XCTestCase {
     }
 
     func testDocExtsRouteToDoc() {
+        // office 七扩展 2026-12-01 裁定移除预览 → unsupported(先钉)
+        for name in ["a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx"] {
+            XCTAssertEqual(
+                PreviewRoute.containerOf(name: name),
+                .unsupported,
+                "name=[\(name)] → unsupported(office 移除)",
+            )
+        }
+        // 其余文档扩展照旧 doc 容器
         for name in [
-            "a.pdf", "a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx",
+            "a.pdf",
             "a.md", "a.txt", "a.log",
             "a.rs", "a.ts", "a.tsx", "a.js", "a.mjs", "a.cjs", "a.jsx", "a.py", "a.go",
             "a.java", "a.kt", "a.kts", "a.swift", "a.c", "a.h", "a.cpp", "a.cc", "a.cxx",
