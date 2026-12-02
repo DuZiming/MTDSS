@@ -1422,6 +1422,7 @@ fn job_json(j: &crate::jobs::JobSnap) -> Value {
         "bytes_done": j.bytes_done,
         "bytes_total": j.bytes_total,
         "speed_bps": j.speed_bps,
+        "transferring": j.transferring,
         "skipped": j.skipped,
         // 中继兜底标记(v2-P1c):与 event.transfer 同面,UI 角标数据源。
         "relay": j.relay,
@@ -1467,6 +1468,9 @@ fn task_rec_json(r: &crate::taskstore::TaskRec) -> Value {
         "bytes_done": r.bytes_done,
         "bytes_total": r.bytes_total,
         "speed_bps": 0,
+        // 传输相位(2026-12-03 field B;持久层无实时相位——live 快照
+        // 覆盖时由 snap 注入真值,持久行 false 兜底)
+        "transferring": r.first_byte_ms.is_some(),
         "speed_avg_bps": avg,
         "skipped": 0,
         "relay": false,
