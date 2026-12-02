@@ -31,6 +31,8 @@ export interface PreviewStrings {
   textLoadMore: string;
   /// 文本(md/text):加载失败覆盖层/事件词。
   textLoadFailed: string;
+  /// HTML 查看器:取数/解析失败词(2026-12-02 HTML 查看器波)。
+  htmlLoadFailed: string;
   /// 视频:boot/零段轮询(M7)/段退避重试共用的等待面词(spinner 旁)。
   videoPreparing: string;
   /// 视频:致命态/源离线/轮询超时的覆盖层与 retry_needed 事件词。
@@ -58,6 +60,7 @@ export const defaultPreviewStrings: PreviewStrings = {
   pdfLoadFailed: "PDF 加载失败",
   textLoadMore: "加载更多",
   textLoadFailed: "文本加载失败",
+  htmlLoadFailed: "页面加载失败",
   videoPreparing: "正在取数…", // 统一阻塞级文案(2026-12-01 加载面统一)
   videoLoadFailed: "视频加载失败",
   videoGuide: "无法播放?桌面可安装 HEVC 视频扩展,手机建议改用兼容编码,或下载后打开",
