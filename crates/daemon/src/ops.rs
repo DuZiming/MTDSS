@@ -170,8 +170,9 @@ pub fn ema_speed(samples: &[(u64, u64)], window_ms: u64) -> u64 {
         let (ms0, b0) = pair[0];
         let (ms1, b1) = pair[1];
         let dt = ms1.saturating_sub(ms0);
-        if dt == 0 {
-            continue; // 并排采样(同毫秒多回调):无时间差即无速率
+        if dt < EMA_MIN_DT_MS {
+            continue; // 微秒级采样对不含可靠速率信息(field:1ms 差 + 1MB
+                      // 增量 = 虚构 1GB/s;TCP 缓冲灌入毛刺的根修)
         }
         let rate = b1.saturating_sub(b0) as f64 * 1000.0 / dt as f64;
         ema = Some(match ema {
@@ -182,3 +183,8 @@ pub fn ema_speed(samples: &[(u64, u64)], window_ms: u64) -> u64 {
     }
     ema.map(|v| v.round() as u64).unwrap_or(0)
 }
+
+/// EMA 最小采样时间差(field 2026-12-03:微秒级对 + 大字节增量 =
+/// 瞬时速率远超物理带宽,TCP 缓冲灌入时尤为严重——1ms 差 1MB 增量
+/// 即虚构 ~1GB/s)。50ms 以下的差不承载可靠速率信号,跳过。
+pub const EMA_MIN_DT_MS: u64 = 50;
