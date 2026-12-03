@@ -405,7 +405,18 @@ const STORE_WRITE_MIN_GAP: Duration = Duration::from_secs(5);
 pub(crate) fn rec_avg_bps(r: &TaskRec) -> Option<u64> {
     let finished = r.finished_ms?;
     let start = r.first_byte_ms.unwrap_or(r.created_ms);
-    (finished > start).then(|| r.bytes_done * 1000 / (finished - start))
+    let bps = (finished > start).then(|| r.bytes_done * 1000 / (finished - start));
+    // 诊断(field:均速口径验证——首次字节/建卡/终态三时刻 + 结果)
+    tracing::debug!(
+        id = %r.id,
+        bytes = r.bytes_done,
+        created_ms = r.created_ms,
+        first_byte_ms = ?r.first_byte_ms,
+        finished_ms = finished,
+        avg_bps = ?bps,
+        "终态均速诊断"
+    );
+    bps
 }
 
 fn is_terminal_state(s: &str) -> bool {

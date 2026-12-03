@@ -184,6 +184,7 @@
       "other": "其他"
     },
     "state": {
+      "preparing": "准备中",
       "running": "进行中",
       "paused": "已暂停",
       "interrupted": "中断",
