@@ -10,11 +10,11 @@
 //!   再截 [`FILES_PER_ENTRY_CAP`] 帽(id 稳定面,store 边界同口径);截断
 //!   时 `truncated_total = Some(post-filter 真实总数)`;前 ≤
 //!   [`THUMBS_PER_ENTRY`] 张图片类文件(扩展名表)生缩略图。
-//! - [`remote_thumbs`]:in-Synshu 远端复制(Task 10 接线)的对端缩略图拉
-//!   取——镜像 preview 的 ThumbRequest 发起缝
+//! - [`remote_thumbs`]:in-Synshu 远端复制(Task 10 note_copy 接线)的对
+//!   端缩略图拉取——镜像 preview 的 ThumbRequest 发起缝
 //!   ([`CtrlPool::preview_thumb`](crate::ctrl::CtrlPool::preview_thumb)),
-//!   至多 4 路径,错误/空字节跳过该张(少于 4 张合法);纯传输面,零
-//!   store 写。
+//!   图片类扩展名过滤后至多 4 路径,错误/空字节跳过该张(少于 4 张合法);
+//!   纯传输面,零 store 写。
 //!
 //! ## 缩略图预算(by construction,不靠运气)
 //!
@@ -170,15 +170,18 @@ pub(crate) fn build_files_entry_with_thumbs(
     }
 }
 
-/// 远端缩略图拉取(Task 10 接线;见模块注):前 [`THUMBS_PER_ENTRY`] 路
-/// 径逐张走 ThumbRequest;错误/空字节跳过。预算不在此(核心收口)。
+/// 远端缩略图拉取(Task 10 note_copy 臂接线;见模块注):**图片类扩展
+/// 名过滤后**取输入序前 [`THUMBS_PER_ENTRY`] 路(本机臂 [`pick_thumb_paths`]
+/// 同一来源同语义——T8 评审携带修复,T10 落地:此前无过滤直取前 4,文本
+/// 等非图路径会占满请求名额)逐张走 ThumbRequest;错误/空字节跳过。预算
+/// 不在此(核心收口)。
 pub(crate) async fn remote_thumbs(
     state: &Arc<DaemonState>,
     device: &str,
     paths: &[PathBuf],
 ) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    for p in paths.iter().take(THUMBS_PER_ENTRY) {
+    for p in pick_thumb_paths(paths) {
         // mtime/size 恒 0 =「不可得」proto 口径(路径表入参无元数据;源端
         // thumb 应答不做声明 size 核对,键面一致性归 0 值稳定键)。
         let req = mtdss_proto::ctrl::ThumbRequest {

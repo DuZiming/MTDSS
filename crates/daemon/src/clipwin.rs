@@ -1,5 +1,6 @@
-//! Windows 剪切板消息窗(V4-2 T9):WM_CLIPBOARDUPDATE 自动捕获 + seq 防
-//! 回声 + Alt+Shift+V 热键 + CF_HDROP 延迟渲染壳挂载点。
+//! Windows 剪切板消息窗(V4-2 T9 消息窗本体 + T10 延迟渲染真体):
+//! WM_CLIPBOARDUPDATE 自动捕获 + seq 防回声 + Alt+Shift+V 热键 +
+//! CF_HDROP 延迟渲染(WM_RENDERFORMAT 决策/拉取/HDROP 装配)。
 //!
 //! ## 线程模型(tray.rs 同款形态)
 //!
@@ -65,19 +66,25 @@
 //! (记事本 Ctrl+V 见文字);②SetDeferredFiles 后 Explorer Ctrl+V 触发
 //! 本窗 WM_RENDERFORMAT(断点/日志证投递面——本不变量成立的直接证据)。
 //!
-//! ## 延迟渲染壳(Task 10 的挂载点)
+//! ## 延迟渲染壳(Task 10 已挂真渲染体)
 //!
 //! SetDeferredFiles:OpenClipboard(本窗 owner,见所有权不变量节)→
 //! EmptyClipboard → `SetClipboardData(CF_HDROP, null)` = **延迟渲染声明**
 //! (本窗成剪贴板属主,不携任何字节),entry_id 收进 `pending_deferred`
 //! 单槽(重复声明整槽置换,陈旧 id 不滞留)。他进程 GetClipboardData(
-//! CF_HDROP)时系统对本窗发 WM_RENDERFORMAT——Task 9 恒回 0(渲染失败,
-//! 对端得空表),真实渲染体(按 entry_id 拉下载/读本机路径 → DROPFILES
-//! 宽表 GlobalAlloc)归 Task 10,挂载点见 wndproc 内 TODO。SET 后的 seq
-//! 同样入自写表(声明式写也触发回声事件)。写入前若是文件壳在场又被
-//! SetText 清场(EmptyClipboard),pending 槽同步清空——壳没了 id 不滞留
-//! (WM_RENDERFORMAT 对幽灵 id 渲染空表的口径本就是 Task 9 允许面,但
-//! 槽记账保持诚实)。
+//! CF_HDROP)时系统对本窗发 WM_RENDERFORMAT → [`render_deferred_files`]:
+//! 按 entry_id 读 store 条目走 clipboard::render 决策核心——本机条目直读
+//! 路径装配,远端条目向 origin_device 经下载引擎拉到 `{home}/clip-cache/`
+//! (看门狗 10 分钟内收口,泵线程 block_on 桥接 daemon 运行时),成功装
+//! DROPFILES 宽表 GlobalAlloc 投递;失败/超时渲染空 HDROP + `notify_one`
+//! toast(条目缺席/拉取失败/超时,用户可感知)。**槽不消费**:同壳多次
+//! 渲染请求经缓存快路径幂等(重复粘贴零重拉),槽生命周期归写臂。两消
+//! 息开合纪律不同:WM_RENDERFORMAT 剪贴板已隐式打开直 Set;
+//! WM_RENDERALLFORMATS(窗销毁前补渲染)须自行 Open/Close,纪律面归
+//! [`set_hdrop_on_clipboard`]。SET 后的 seq 同样入自写表(声明式写也触发
+//! 回声事件)。写入前若是文件壳在场又被 SetText 清场(EmptyClipboard),
+//! pending 槽同步清空——壳没了 id 不滞留(渲染臂对缺席条目的空表 + toast
+//! 口径兜住幽灵 id)。
 //!
 //! ## 启动门(与托盘同门)
 //!
@@ -134,7 +141,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use crate::clipboard::capture::{build_files_entry, build_text_entry};
 use crate::clipboard::cmd::{emit_changed, ClipCmd};
-use crate::clipboard::ClipEntry;
+use crate::clipboard::render;
+use crate::clipboard::{build_hdrop_bytes, render_plan, ClipEntry, CLIP_CACHE_DIRNAME};
 use crate::state::DaemonState;
 
 /// 自写 seq 记录容量:最近 16 次写(人手速确认事件,16 深度远超任何
@@ -887,17 +895,123 @@ fn handle_message(ctx: &mut PumpCtx, msg: u32, wparam: WPARAM) -> Option<LRESULT
     if msg == WM_RENDERALLFORMATS
         || (msg == WM_RENDERFORMAT && wparam == u32::from(CF_HDROP) as usize)
     {
-        // 延迟渲染壳挂载点(Task 9 范围):恒回 0 = 渲染失败,对端应用
-        // 得空 CF_HDROP(粘贴无内容,不炸不挂)——壳在场但体未实现是本
-        // 任务钉死的过渡态。
-        // TODO(V4-2 Task 10):按 ctx.pending_deferred 的 entry_id 读
-        // store 条目 → 远端条目走下载(或本地直读)装配 DROPFILES + 宽
-        // 路径表 GlobalAlloc(GMEM_MOVEABLE)→ 返回句柄(所有权移交
-        // 系统);条目缺席/下载失败回 0。WM_RENDERALLFORMATS 臂同体
-        // (窗销毁前的全格式补渲染)。
-        return Some(0);
+        // 延迟渲染真体(Task 10):按 pending_deferred 的 entry_id 走
+        // render.rs 决策/执行核心(本机直读 / 远端下载 + 看门狗),成功
+        // 装 HDROP 投递;失败渲染空表 + toast,恒回 0(win32 约定:处理
+        // 即回 0,成败以 SetClipboardData 是否发生为准)。两消息的剪贴板
+        // 开合纪律不同(WM_RENDERFORMAT 剪贴板已隐式打开,**不得**再
+        // OpenClipboard;WM_RENDERALLFORMATS 须自行 Open/Close),纪律面
+        // 归 [`set_hdrop_on_clipboard`] 的 open_first 参。
+        return Some(render_deferred_files(ctx, msg == WM_RENDERALLFORMATS));
     }
     None
+}
+
+/// 延迟渲染体(Task 10):壳条目定位 → render.rs 决策 → 看门狗内执行 →
+/// HDROP 投递。**剪贴板线程亲和**:本函数只在泵线程被 wndproc 回调到达
+/// (渲染应答必须在属主窗线程 SetClipboardData,T9 所有权不变量的投递
+/// 面);异步拉取经 PumpCtx 的 daemon 运行时句柄 block_on 桥接(render
+/// 模块注,多线程运行时句柄可自外部线程 block_on)。
+///
+/// 失败口径(全部渲染**空 HDROP**——对端粘贴得零文件而非悬挂/坏句柄,
+/// 恒回 0):
+/// - 槽空(无可渲染壳):静默空表(T9 过渡态口径延续,无用户动作在途
+///   不 toast);
+/// - 条目已不在(store 缺失):空表 + toast「条目已不在」;
+/// - 决策 Fail / 执行失败 / 超看门狗:空表 + toast「粘贴拉取失败:<原因>」。
+///
+/// **槽不消费**:渲染成功后保留 pending_deferred——同一次壳声明可多次
+/// 触发 WM_RENDERFORMAT(Explorer 逐格式查询),重渲染经缓存快路径
+/// (render::cache_hit)幂等;槽的生命周期归写臂(SetText/SetDeferred
+/// 清场置换,Task 9 记账语义)。
+fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
+    let Some(entry_id) = ctx.pending_deferred.clone() else {
+        return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
+    };
+    let Some(entry) = ctx.state.clipboard().get(&entry_id) else {
+        tracing::warn!(id = %entry_id, "延迟渲染:条目已不在,渲染空表");
+        crate::notify::notify_one("超级剪切板", "粘贴拉取失败:条目已不在");
+        return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
+    };
+    let self_device = ctx.state.self_device_id().unwrap_or_default();
+    let cache_root = ctx.state.home().join(CLIP_CACHE_DIRNAME);
+    let plan = render_plan(&entry, &self_device, &cache_root);
+    // 执行(异步桥接,看门狗在 execute_pull 的 Pull 臂内收口,泵线程最坏
+    // 10 分钟解锁)。catch_unwind 吞执行面 panic(运行时收尾瞬窗 timer
+    // panic 等,notify_changed 同款纪律):泵线程不带 panic 溅 stderr,
+    // 失败照走空表 + toast。
+    let state = Arc::clone(&ctx.state);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.rt.block_on(render::execute_pull(&state, &plan))
+    }));
+    let paths = match outcome {
+        Ok(Ok(paths)) => paths,
+        Ok(Err(reason)) => {
+            tracing::warn!(id = %entry_id, reason = %reason, "延迟渲染失败,渲染空表");
+            crate::notify::notify_one("超级剪切板", &format!("粘贴拉取失败:{reason}"));
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!(id = %entry_id, "延迟渲染执行 panic(运行时收尾瞬窗?),渲染空表");
+            crate::notify::notify_one("超级剪切板", "粘贴拉取失败:渲染异常");
+            Vec::new()
+        }
+    };
+    if !paths.is_empty() {
+        tracing::info!(
+            id = %entry_id,
+            n = paths.len(),
+            "延迟渲染完成,HDROP 已投递(粘贴端从本机路径取件)"
+        );
+    }
+    unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&paths)) }
+}
+
+/// 把 CF_HDROP 字节块挂上剪贴板(渲染应答的收口 FFI;返回值恒 0——
+/// win32 约定 WM_RENDERFORMAT 处理即回 0,成败以 SetClipboardData 是否
+/// 发生为准,系统据此删除/保留格式)。分配/锁定/Set 失败路径 GlobalFree
+/// 回收;Set 成功句柄移交系统(write_clipboard_text 同款所有权纪律)。
+///
+/// 开合纪律(win32 延迟渲染语义,两消息不同):
+/// - `open_first = false`(WM_RENDERFORMAT):剪贴板已随渲染请求**隐式
+///   打开**,不得 OpenClipboard/EmptyClipboard(MSDN WM_RENDERFORMAT
+///   remarks),SetClipboardData 直调;
+/// - `open_first = true`(WM_RENDERALLFORMATS,窗销毁前全格式补渲染):
+///   须以属主窗 OpenClipboard → Set → CloseClipboard 配对。
+///
+/// # Safety
+/// win32 剪贴板 FFI;仅泵线程调用(`hwnd` = 泵窗句柄)。
+unsafe fn set_hdrop_on_clipboard(hwnd: HWND, open_first: bool, bytes: &[u8]) -> LRESULT {
+    let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if h.is_null() {
+        return 0;
+    }
+    let p = GlobalLock(h);
+    if p.is_null() {
+        GlobalFree(h);
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+    GlobalUnlock(h);
+    let mut opened = false;
+    if open_first {
+        if OpenClipboard(hwnd) == 0 {
+            GlobalFree(h);
+            return 0;
+        }
+        opened = true;
+    }
+    if SetClipboardData(CF_HDROP as u32, h).is_null() {
+        GlobalFree(h);
+        if opened {
+            CloseClipboard();
+        }
+        return 0;
+    }
+    if opened {
+        CloseClipboard();
+    }
+    0
 }
 
 #[cfg(all(test, windows))]

@@ -37,7 +37,8 @@
 //! 增量推 + event.clipboard_changed;粘贴动作沿 clipwin 命令缝
 //! clipboard::cmd,Task 9 消费)/delete(墓碑+广播)/import(pending 形态,
 //! 真读取 Task 9 接线)/capture_get|set(自动捕获开关,settings 默认关,
-//! 开关沿命令缝通知 clipwin);
+//! 开关沿命令缝通知 clipwin)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式
+//! 记条 + 挂延迟渲染壳,origin_device=坐标设备);
 //! 未知方法回
 //! -32601。错误码约定:-32602 参数缺失/
 //! 非法;1 业务失败(验证码错误、服务器拒绝、传输失败报告、远端浏览/操作
@@ -53,7 +54,7 @@
 use mtdss_ipc::{Dispatcher, EventFrame, RpcError};
 use serde_json::{json, Value};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -182,6 +183,7 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.import" => clipboard_import(&state).await,
                 "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
                 "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
+                "clipboard.note_copy" => clipboard_note_copy(&state, params).await,
                 other => Err(RpcError {
                     code: ERR_METHOD_NOT_FOUND,
                     message: format!("method not found: {other}"),
@@ -2429,6 +2431,71 @@ async fn clipboard_import(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
 /// 默认关)。
 fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
     json!({ "enabled": state.clipboard_capture() })
+}
+
+/// `clipboard.note_copy {device, paths}` → `{ok:true}`(V4-2 T10,in-Synshu
+/// Ctrl+C 的显式记条面;spec §3 的「同时记一条文件条目(显式插入,不走
+/// 捕获)且写延迟渲染壳」——与超级剪切板共用同一条延迟渲染+下载链)。
+/// 本臂也是 e2e 造远端 origin 条目的注入面(不经 Explorer)。
+///
+/// - **origin_device = device(路径坐标系设备,spec §1#10 不可变)**:
+///   paths 是 device 盘上的绝对路径,条目的拉取链永远指回该坐标系;
+/// - 本机源(device == 自己):`build_files_entry`——存在性过滤(缺席/
+///   目录剔除)+ 本机缩略图;剔空(全缺席)→ ERR_BUSINESS;
+/// - 远端源:`remote_thumbs` 尽力拉对端缩略图(离线/源端提不出 = 空表,
+///   合法降级不拦记条)+ 合成文件 meta(size/mtime 恒 0 =「不可得」
+///   proto 口径;拉取坐标以 path 为准,字节面在下载时核对)→ 纯核心
+///   `build_files_entry_with_thumbs`,时刻面由本臂补(核心拆分裁定,
+///   capture.rs 注);
+/// - 入库 + 变更三连(note_dirty→broadcast→emit,confirm 臂同形)+
+///   `SetDeferredFiles` 挂壳(壳即时可粘:in-Synshu 复制 → Explorer
+///   粘贴转正面,spec §1#4;无 clipwin 在场时命令缓冲/满弃,无害)。
+async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let device = need_str(&params, "device")?;
+    let paths = need_str_array(&params, "paths")?;
+    let store = state.clipboard();
+    let now = clipboard_now_ms();
+    let self_device = state.self_device_id().unwrap_or_default();
+    let pathbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let entry = if device == self_device {
+        crate::clipboard::capture::build_files_entry(&store, &device, &pathbufs, now)
+    } else {
+        let thumbs = crate::clipboard::capture::remote_thumbs(state, &device, &pathbufs).await;
+        let files_meta: Vec<crate::clipboard::ClipFile> = paths
+            .iter()
+            .map(|p| crate::clipboard::ClipFile {
+                path: p.clone(),
+                name: Path::new(p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                // 远端无 stat 面:恒 0 =「不可得」proto 口径(capture.rs
+                // remote_thumbs 注同源);total_size 随之为 0。
+                size: 0,
+                mtime: 0,
+            })
+            .collect();
+        let mut e =
+            crate::clipboard::capture::build_files_entry_with_thumbs(&store, &device, files_meta, thumbs);
+        // 时刻面归调用方(核心拆分裁定,capture.rs 注);last_device = 本机
+        // (复制动作发生地,confirm 臂同口径——origin 保持坐标系设备不动,
+        // spec §1#10;id 不含 last_*,同集合跨端折叠仍单条,max-wins 记
+        // 「谁最近复制」)。
+        e.last_copied_ms = now;
+        e.origin_ms = now;
+        e.last_device = self_device;
+        Some(e)
+    };
+    let entry = entry.ok_or_else(|| RpcError {
+        code: ERR_BUSINESS,
+        message: "无可收录文件(路径全部缺席或为目录,或为空表)".to_string(),
+        data: None,
+    })?;
+    let id = entry.id.clone();
+    store.upsert(&entry);
+    clip_notify_changed(state, &id);
+    state.clip_cmd_send(ClipCmd::SetDeferredFiles { entry_id: id });
+    Ok(json!({ "ok": true }))
 }
 
 /// `clipboard.capture_set {enabled}` → `{ok:true}`(落 settings 持久化,
