@@ -2620,6 +2620,9 @@ pub(crate) fn guard_local_paths(
         Req::RenditionOpen(r) if serve_path(&r.path) => Ok(()),
         Req::RenditionOpen(r) => guard.check(Path::new(&r.path)),
         Req::RenditionSegment(_) | Req::RenditionCancel(_) => Ok(()),
+        // 剪切板三组(V4-2,Task 1 落 proto):无本机路径面,授权守卫
+        // 直通;同步语义在后续任务的分发处收口。
+        Req::ClipboardDigest(_) | Req::ClipboardFetch(_) | Req::ClipboardPush(_) => Ok(()),
     }
 }
 
@@ -3017,6 +3020,15 @@ pub(crate) async fn handle_ctrl_request(state: Arc<DaemonState>, req: CtrlReques
         | Some(Req::RenditionSegment(_))
         | Some(Req::RenditionCancel(_)) => {
             Err(mtdss_core::fs::FsError::Internal("预览数据面未接线".into()))
+        }
+        // 剪切板三组(V4-2,Task 1 落 proto):同步处理归后续任务(本
+        // 臂占位明示未接线,沿上方预览组先例——真变体仍列出,匹配穷尽性
+        // 与「未接线即显形」双保留);旧端/直驱面收到即 INTERNAL,互通
+        // 降级语义同 plan Review#5。
+        Some(Req::ClipboardDigest(_))
+        | Some(Req::ClipboardFetch(_))
+        | Some(Req::ClipboardPush(_)) => {
+            Err(mtdss_core::fs::FsError::Internal("剪切板同步未接线".into()))
         }
         None => Err(mtdss_core::fs::FsError::Internal("ctrl 请求缺 body".into())),
     };

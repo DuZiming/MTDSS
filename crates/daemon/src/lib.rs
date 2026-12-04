@@ -34,6 +34,9 @@
 
 mod account;
 mod api;
+// 超级剪切板(V4-2):条目模型与常量(model,纯数据无 IO)汇出面;
+// 存储落盘与同步编排归后续任务逐文件挂入本模块。
+mod clipboard;
 mod ctrl;
 // 收件私有暂存目的地(P4a):InboxDestIo(FsDestIo 薄包装)+ 发布协调器
 // 的暂存面(发布集/打标/清扫/清除)。v2-P3 的 bridge_dest(fd 桥)已退役。
