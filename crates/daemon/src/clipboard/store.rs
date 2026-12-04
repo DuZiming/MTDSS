@@ -1,0 +1,944 @@
+//! clipboard.json 本地存储(V4-2 T3):内存权威 + 去抖原子写 + 轮换/保险丝 + blob。
+//!
+//! **形态拆分**(spec §2):条目元数据+文字内容 = `{home}/clipboard.json`
+//! (`{"entries":[…],"tombstones":[…]}`);缩略图 = blob 目录
+//! `{home}/clipboard-thumbs/`(条目持 [`ThumbRef`] 文件名引用);文件
+//! 粘贴缓存 = `{home}/clip-cache/<entry_id>/`(本机粘贴面,随条目退役/
+//! 墓碑删除清理)。
+//!
+//! **写面**:内存 `Mutex<StoreInner>` 为权威;专属写线程(`std::thread`
+//! + mpsc 定时等待,**非 tokio worker**——store 由 async 调用但不得占用
+//! worker;brief 的「park_timeout 去抖」语义以 mpsc 原生 `recv_timeout`
+//! 承载:同为无忙等定时挂起,免 park/unpark 跨线程簿记)承担落盘:变更
+//! 把整镜像序列化后投递,线程按 [`WRITE_DEBOUNCE_MS`] **前沿去抖**合并
+//! (首个变更定窗,窗内后续变更覆盖式并入,一窗一写,捕获风暴不逐条刷
+//! 盘),落盘复用 [`crate::session::write_atomic`](同目录临时件 fsync 后
+//! rename,半写不可见)。[`ClipboardStore::flush`] 是同步屏障:Flush 与
+//! Dirty 同队列 FIFO,应答即此前全部变更已落盘(daemon shutdown 调;
+//! store 弃时写线程写尽待写体再退,尽力而为的临终补写)。
+//!
+//! **损坏面**(沿 [`crate::taskstore`] 先例):解析失败/非 UTF-8 → 改名
+//! `clipboard.json.bad-<ts>` 留底后从空重开 + warn。与任务记录口径的
+//! 差异(spec §2 定案):剪切板历史丢得起——重开后**连接对端全量对账
+//! 自动补齐自愈**(并集合并天然自愈),故不做本地补偿。
+//!
+//! **轮换/清扫**(写路径收口):每次变更调 [`super::merge::rotate`]
+//! (1000 条帽/90 天 TTL/32 MiB 保险丝三闸,按 last_copied_ms 退役最老;
+//! 临时桩,Task 4 落地完整实现),退役条目同步清 thumbs blob 与
+//! clip-cache;墓碑 30 天([`TOMB_TTL_MS`])过期同路径清扫。退役与墓碑
+//! 清扫都是本地策略,不传播(spec §1#2)。
+//!
+//! **写失败活力面**:落盘失败不停摆(内存权威面不受影响),失败体不
+//! 驻留重试(不空转,镜像不空转后台驱动)——镜像滞留旧断面,下一次
+//! 变更的全量补写自愈 + 对端对账兜底;持续失败期间 warn 限频(错误文
+//! 案变化才记一条,恢复 info 一条,沿 taskstore 记账先例)。
+//!
+//! **id 稳定面**(T2 评审携带):files 条目的 id 对文件序敏感——store
+//! 边界(upsert 入参/load 随载)一律先按 path 规范化 `files` 排序,上游
+//! 漏排序的载荷不破去重。
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::jobs::lock_ok;
+use crate::session::write_atomic;
+
+use super::merge;
+use super::{
+    ClipEntry, ClipFile, ClipTomb, ThumbRef, STORE_FUSE_BYTES, TOMB_TTL_MS, WRITE_DEBOUNCE_MS,
+};
+
+/// home 下剪切板镜像文件名。
+const STORE_FILE: &str = "clipboard.json";
+/// 缩略图 blob 目录名(存 `{home}/clipboard-thumbs/`)。
+const THUMBS_DIR: &str = "clipboard-thumbs";
+/// 文件粘贴缓存根目录名(条目子目录 = `{home}/clip-cache/<id>/`)。
+const CLIP_CACHE_DIR: &str = "clip-cache";
+
+/// 写线程消息。发送恒不阻塞(无界通道),生产者(upsert/delete/flush)
+/// 持 store 锁外投递,与写线程零共享锁。
+enum WriteMsg {
+    /// 已序列化的最新镜像体(窗内覆盖式并入:只落最新)。
+    Dirty(String),
+    /// 屏障:先把待写体落盘再应答(flush 同步语义)。
+    Flush(Sender<()>),
+}
+
+/// 内存权威面(镜像序列化自此处;全部字段持 inner 锁访问)。
+struct StoreInner {
+    /// id → 条目。
+    entries: HashMap<String, ClipEntry>,
+    /// id → 墓碑(30 天 TTL 过期同写路径清扫)。
+    tombs: HashMap<String, ClipTomb>,
+}
+
+/// 剪切板本地存储(见模块注)。
+pub(crate) struct ClipboardStore {
+    /// 内存权威面。
+    inner: Mutex<StoreInner>,
+    /// 写线程邮槽(Dirty/Flush)。
+    tx: Sender<WriteMsg>,
+    /// 写线程成功落盘计数(测试缝:去抖合并断言面,生产零负担)。
+    writes: Arc<AtomicU64>,
+    /// 数据根(home)。
+    home: PathBuf,
+}
+
+impl ClipboardStore {
+    /// 启动装配:建 home、读镜像入内存(损坏改名 `.bad-<ts>` 留底后从
+    /// 空重开,自愈走对端对账——见模块注)、拉起专属写线程。任何异常
+    /// 不拦 daemon 启动(可丢便利数据口径)。
+    pub(crate) fn start(home: &Path) -> Arc<Self> {
+        let _ = std::fs::create_dir_all(home);
+        let (entries, tombs) = load_state(home);
+        let (tx, rx) = mpsc::channel();
+        let writes = Arc::new(AtomicU64::new(0));
+        let path = home.join(STORE_FILE);
+        let counter = Arc::clone(&writes);
+        std::thread::Builder::new()
+            .name("clipboard-store".into())
+            .spawn(move || writer_loop(rx, path, counter))
+            .expect("剪切板写线程 spawn 失败");
+        Arc::new(Self {
+            inner: Mutex::new(StoreInner { entries, tombs }),
+            tx,
+            writes,
+            home: home.to_path_buf(),
+        })
+    }
+
+    /// 全量快照,按 last_copied_ms 降序(平局按 id 升序,确定性)。
+    pub(crate) fn entries(&self) -> Vec<ClipEntry> {
+        let mut v: Vec<ClipEntry> = lock_ok(&self.inner).entries.values().cloned().collect();
+        sort_entries_desc(&mut v);
+        v
+    }
+
+    /// 按 id 取一条(克隆快照)。
+    pub(crate) fn get(&self, id: &str) -> Option<ClipEntry> {
+        lock_ok(&self.inner).entries.get(id).cloned()
+    }
+
+    /// 墓碑全量快照(deleted_ms 升序,平局按 id;确定性)。
+    pub(crate) fn tombstones(&self) -> Vec<ClipTomb> {
+        let mut v: Vec<ClipTomb> = lock_ok(&self.inner).tombs.values().cloned().collect();
+        sort_tombs(&mut v);
+        v
+    }
+
+    /// 插入/合并一条(经 [`merge::fold_entry`] max-wins);同 id 墓碑在
+    /// 场且墓碑胜(条目不晚于删除时刻)→ 压制不复活。文件条目先按 path
+    /// 规范化排序(id 稳定面,见模块注)。返回是否变更——变更才触发去
+    /// 抖写,调用方(serve/sync)可据此广播。**同步 IO 面**:轮换退役的
+    /// blob/clip-cache 清理在本调用内完成(不待写线程)。
+    pub(crate) fn upsert(&self, e: &ClipEntry) -> bool {
+        let mut e = e.clone();
+        canonicalize_files(&mut e.files);
+        let mut inner = lock_ok(&self.inner);
+        if let Some(t) = inner.tombs.get(&e.id) {
+            if merge::tomb_wins(t, &e) {
+                return false; // 迟到的旧复制不越过删除(墓碑胜 → 压制)
+            }
+        }
+        let mut changed = match inner.entries.get_mut(&e.id) {
+            Some(existing) => merge::fold_entry(existing, &e),
+            None => {
+                inner.entries.insert(e.id.clone(), e);
+                true
+            }
+        };
+        if changed {
+            // 写路径收口:轮换三闸 + 墓碑 30 天清扫
+            changed |= self.rotate_and_gc_locked(&mut inner);
+        }
+        if changed {
+            self.schedule_write_locked(&inner);
+        }
+        changed
+    }
+
+    /// 删除一条并录墓碑(跨端墓碑传播的本地落地面):同步清该条目
+    /// thumbs blob 与 clip-cache;同 id 已有墓碑保留较新;条目不在场也
+    /// 录墓碑(压制未来对账回灌)。返回是否变更。
+    pub(crate) fn delete(&self, t: &ClipTomb) -> bool {
+        let mut inner = lock_ok(&self.inner);
+        let mut changed = false;
+        match inner.tombs.get_mut(&t.id) {
+            Some(existing) if existing.deleted_ms < t.deleted_ms => {
+                *existing = t.clone();
+                changed = true;
+            }
+            None => {
+                inner.tombs.insert(t.id.clone(), t.clone());
+                changed = true;
+            }
+            _ => {}
+        }
+        if let Some(e) = inner.entries.remove(&t.id) {
+            purge_artifacts(&self.home, &e.id, &e.thumbs);
+            changed = true;
+        }
+        if changed {
+            // 墓碑 30 天过期同写路径清扫
+            if sweep_expired_tombs(&mut inner.tombs, now_ms()) {
+                tracing::debug!("剪切板过期墓碑清扫");
+            }
+            self.schedule_write_locked(&inner);
+        }
+        changed
+    }
+
+    /// 落一张缩略图 blob,返回本地引用。落盘原子(临时件+rename,
+    /// [`write_atomic`] 形状的二进制变体);失败不拦调用方——引用悬空,
+    /// 取图侧 None(UI 无封面,条目照常)。
+    pub(crate) fn put_thumb(&self, jpeg: &[u8]) -> ThumbRef {
+        let dir = self.home.join(THUMBS_DIR);
+        let _ = std::fs::create_dir_all(&dir);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "{:x}-{:x}.jpg",
+            now_ms(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        if let Err(err) = write_blob_atomic(&dir.join(&name), jpeg) {
+            tracing::warn!(%err, file = %name, "缩略图 blob 落盘失败(引用悬空,取图 None)");
+        }
+        ThumbRef { file: name }
+    }
+
+    /// 取缩略图字节(退役/悬空/路径不安全引用 → None)。
+    pub(crate) fn thumb_bytes(&self, r: &ThumbRef) -> Option<Vec<u8>> {
+        if !safe_blob_name(&r.file) {
+            return None;
+        }
+        std::fs::read(self.home.join(THUMBS_DIR).join(&r.file)).ok()
+    }
+
+    /// 同步屏障:排干写线程——此前全部变更已落盘后返回(daemon shutdown
+    /// 调)。无线程/发送失败时不等待(不挂死);无待写体时即时应答。
+    pub(crate) fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(WriteMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    /// 写线程成功落盘次数(仅测试构建:去抖合并断言缝)。
+    #[cfg(test)]
+    fn write_count(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+
+    /// 写路径收口:轮换三闸(条数/TTL/保险丝,经 [`merge::rotate`])+
+    /// 墓碑 30 天清扫;退役条目同步清 thumbs blob 与 clip-cache(差集
+    /// 面识别退役者,不 clone 全量)。返回是否发生轮换/清扫(并入本次
+    /// 变更面)。**持 inner 锁调用**。
+    fn rotate_and_gc_locked(&self, inner: &mut StoreInner) -> bool {
+        let now = now_ms();
+        let tombs_swept = sweep_expired_tombs(&mut inner.tombs, now);
+        // 轮换走 Vec 面(merge 纯函数签名);退役 = 前后差集,清产物
+        let mut entries: Vec<ClipEntry> = inner.entries.values().cloned().collect();
+        let before: Vec<(String, Vec<ThumbRef>)> = entries
+            .iter()
+            .map(|e| (e.id.clone(), e.thumbs.clone()))
+            .collect();
+        merge::rotate(&mut entries, now, STORE_FUSE_BYTES);
+        let survivors: std::collections::HashSet<&str> =
+            entries.iter().map(|e| e.id.as_str()).collect();
+        let mut purged = 0usize;
+        for (id, thumbs) in &before {
+            if !survivors.contains(id.as_str()) {
+                purge_artifacts(&self.home, id, thumbs);
+                purged += 1;
+            }
+        }
+        inner.entries = entries.into_iter().map(|e| (e.id.clone(), e)).collect();
+        if purged > 0 {
+            tracing::debug!(purged, "剪切板条目轮换退役,blob/clip-cache 已清");
+        }
+        purged > 0 || tombs_swept
+    }
+
+    /// 内存面 → 镜像体序列化并投递写线程(去抖合并落盘)。**持 inner
+    /// 锁调用**(确定性快照,无撕裂面):条目按 last_copied_ms 降序、墓
+    /// 碑按 deleted_ms 升序整形,文件内容确定(人读/排障/对账原料稳定)。
+    /// 序列化失败(理论不可达:纯数据面)跳过本次投递,不写半个文件。
+    fn schedule_write_locked(&self, inner: &StoreInner) {
+        let mut entries: Vec<ClipEntry> = inner.entries.values().cloned().collect();
+        sort_entries_desc(&mut entries);
+        let mut tombstones: Vec<ClipTomb> = inner.tombs.values().cloned().collect();
+        sort_tombs(&mut tombstones);
+        let dump = StoreDump { entries, tombstones };
+        match serde_json::to_string(&dump) {
+            Ok(body) => {
+                let _ = self.tx.send(WriteMsg::Dirty(body));
+            }
+            Err(err) => tracing::warn!(%err, "clipboard.json 序列化失败,跳过本次落盘"),
+        }
+    }
+}
+
+/// 镜像落盘形态(brief 钉死 `{"entries":[…],"tombstones":[…]}`);双字段
+/// serde default:残缺文件前向兼容加载(缺字段取空,不拒载)。
+#[derive(Serialize, Deserialize, Default)]
+struct StoreDump {
+    #[serde(default)]
+    entries: Vec<ClipEntry>,
+    #[serde(default)]
+    tombstones: Vec<ClipTomb>,
+}
+
+/// 启动读镜像:缺失 = 首次从空;解析失败/非 UTF-8(InvalidData)= 损坏
+/// → 改名 `.bad-<ts>` 留底后从空重开(自愈走对账,见模块注);其余读
+/// 失败按空表继续 + warn(内容原地不动)。条目 files 随载规范化(id 稳
+/// 定面)。
+fn load_state(home: &Path) -> (HashMap<String, ClipEntry>, HashMap<String, ClipTomb>) {
+    let path = home.join(STORE_FILE);
+    match std::fs::read_to_string(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {} // 首次:无文件即空
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            backup_corrupt(home, &path, "非 UTF-8 内容", &err);
+        }
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "clipboard.json 读取失败,按空表继续")
+        }
+        Ok(s) => match serde_json::from_str::<StoreDump>(&s) {
+            Ok(dump) => {
+                let entries: HashMap<String, ClipEntry> = dump
+                    .entries
+                    .into_iter()
+                    .map(|mut e| {
+                        canonicalize_files(&mut e.files);
+                        (e.id.clone(), e)
+                    })
+                    .collect();
+                let tombs: HashMap<String, ClipTomb> = dump
+                    .tombstones
+                    .into_iter()
+                    .map(|t| (t.id.clone(), t))
+                    .collect();
+                return (entries, tombs);
+            }
+            Err(err) => backup_corrupt(home, &path, "解析失败", &err),
+        },
+    }
+    (HashMap::new(), HashMap::new())
+}
+
+/// 损坏兜底(taskstore 同款):改名 `.bad-<ts>` 留底后从空开始(毫秒戳
+/// 防连坏多次互相覆盖);备份失败不拦启动,仅留痕。
+fn backup_corrupt(home: &Path, path: &Path, what: &str, err: &dyn std::fmt::Display) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let bad = home.join(format!("{STORE_FILE}.bad-{ts}"));
+    match std::fs::rename(path, &bad) {
+        Ok(()) => tracing::warn!(
+            err = %err,
+            bad = %bad.display(),
+            "clipboard.json 损坏({what}),已留底后从空重开(对端对账自愈)"
+        ),
+        Err(rerr) => tracing::warn!(
+            err = %err,
+            %rerr,
+            path = %path.display(),
+            "clipboard.json 损坏且留底失败,按空表继续"
+        ),
+    }
+}
+
+/// 写线程主体(模块内唯一磁盘写者):**前沿去抖**——首个变更定窗
+/// ([`WRITE_DEBOUNCE_MS`]),窗内新体覆盖并入,窗到点一写;flush 屏障
+/// 即时落盘后应答。无待写体时阻塞等信(零忙等);发送端全弃(store 已
+/// 弃)时写尽待写体再退(临终补写)。
+fn writer_loop(rx: mpsc::Receiver<WriteMsg>, path: PathBuf, writes: Arc<AtomicU64>) {
+    let mut pending: Option<String> = None;
+    let mut deadline: Option<Instant> = None;
+    let mut last_err: Option<String> = None;
+    loop {
+        let msg = match deadline {
+            Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => {
+                    // 去抖窗到点且无新变更并入:落盘最新体,清窗
+                    if let Some(body) = pending.take() {
+                        write_once(&path, &body, &writes, &mut last_err);
+                    }
+                    deadline = None;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(body) = pending.take() {
+                        write_once(&path, &body, &writes, &mut last_err);
+                    }
+                    return;
+                }
+            },
+            None => match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => return, // 发送端全弃:store 已死,无事可写
+            },
+        };
+        match msg.expect("两分支返回必为 Some(其余路径已 return/continue)") {
+            WriteMsg::Dirty(body) => {
+                if deadline.is_none() {
+                    deadline = Some(Instant::now() + Duration::from_millis(WRITE_DEBOUNCE_MS));
+                }
+                pending = Some(body); // 窗内覆盖式合并:只落最新
+            }
+            WriteMsg::Flush(ack) => {
+                if let Some(body) = pending.take() {
+                    write_once(&path, &body, &writes, &mut last_err);
+                }
+                deadline = None;
+                let _ = ack.send(()); // 排干后应答(屏障语义)
+            }
+        }
+    }
+}
+
+/// 单次落盘(写线程唯一磁盘触点):成功计数 + 恢复 info;失败不驻留重
+/// 试(不空转)——限频 warn(错误文案变化才记),镜像自愈走下一次变更
+/// 全量补写 + 对端对账(模块注「写失败活力面」)。
+fn write_once(path: &Path, body: &str, writes: &AtomicU64, last_err: &mut Option<String>) {
+    match write_atomic(path, body) {
+        Ok(()) => {
+            if last_err.take().is_some() {
+                tracing::info!("clipboard.json 落盘恢复(全量补写已愈合镜像)");
+            }
+            writes.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if last_err.as_deref() != Some(msg.as_str()) {
+                tracing::warn!(
+                    %err,
+                    "clipboard.json 落盘失败(内存面不受影响,下一变更全量补写)"
+                );
+                *last_err = Some(msg);
+            }
+        }
+    }
+}
+
+/// 墓碑 30 天 TTL 清扫(写路径收口;返回是否有清扫)。
+fn sweep_expired_tombs(tombs: &mut HashMap<String, ClipTomb>, now: u64) -> bool {
+    let before = tombs.len();
+    tombs.retain(|_, t| now.saturating_sub(t.deleted_ms) < TOMB_TTL_MS);
+    before != tombs.len()
+}
+
+/// 文件表规范化:按 path 升序(store 边界的 id 稳定面——files_entry_id
+/// 对文件序敏感,上游漏排序的载荷不得破去重;T2 评审携带要求)。
+fn canonicalize_files(files: &mut Vec<ClipFile>) {
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+}
+
+/// 条目整形:last_copied_ms 降序、平局 id 升序(快照与落盘同序,确定性)。
+fn sort_entries_desc(v: &mut [ClipEntry]) {
+    v.sort_by(|a, b| {
+        b.last_copied_ms
+            .cmp(&a.last_copied_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// 墓碑整形:deleted_ms 升序、平局 id 升序(快照与落盘同序,确定性)。
+fn sort_tombs(v: &mut [ClipTomb]) {
+    v.sort_by(|a, b| {
+        a.deleted_ms
+            .cmp(&b.deleted_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// blob/缓存名安全面(引用与 id 均源于可被手改的盘上数据):只认单个
+/// 纯名——拒空、路径分隔与盘符,防读取/清理越出所属目录。
+fn safe_blob_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['/', '\\', ':'])
+        && name != "."
+        && name != ".."
+}
+
+/// 清退役/被删条目的本地产物:clip-cache 条目目录 + thumbs blob 文件
+/// (尽力而为:NotFound/竞态无害,不拦内存面)。
+fn purge_artifacts(home: &Path, id: &str, thumbs: &[ThumbRef]) {
+    if safe_blob_name(id) {
+        let _ = std::fs::remove_dir_all(home.join(CLIP_CACHE_DIR).join(id));
+    }
+    for t in thumbs {
+        if safe_blob_name(&t.file) {
+            let _ = std::fs::remove_file(home.join(THUMBS_DIR).join(&t.file));
+        }
+    }
+}
+
+/// blob 原子写([`write_atomic`] 的二进制变体:同目录唯一临时件写全
+/// fsync 后 rename;session 版只收 &str,blob 是字节面)。
+fn write_blob_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "thumb".into());
+    name.push(format!(".tmp-{seq}-{}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp); // 残件不留(NotFound 无害)
+    }
+    res
+}
+
+/// 本机时钟(Unix 毫秒;时钟回拨退 0,不 panic)。
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::{files_entry_id, text_entry_id, HISTORY_KEEP};
+
+    /// 文字条目速造(id 随文,ts 用现实时标防 TTL 误触)。
+    fn text_entry(text: &str, ts: u64, dev: &str) -> ClipEntry {
+        ClipEntry {
+            id: text_entry_id(text),
+            is_files: false,
+            text: text.to_string(),
+            chars: text.chars().count() as u32,
+            origin_device: dev.into(),
+            last_device: dev.into(),
+            last_copied_ms: ts,
+            origin_ms: ts,
+            ..Default::default()
+        }
+    }
+
+    /// 文件条目速造(id = 哈希按给定文件序,同 model 面语义)。
+    fn file_entry(dev: &str, paths: &[&str], ts: u64) -> ClipEntry {
+        let files: Vec<ClipFile> = paths
+            .iter()
+            .map(|p| ClipFile {
+                path: (*p).into(),
+                name: (*p).into(),
+                size: 1,
+                mtime: ts as i64,
+            })
+            .collect();
+        ClipEntry {
+            id: files_entry_id(dev, &files),
+            is_files: true,
+            files,
+            total_size: paths.len() as u64,
+            origin_device: dev.into(),
+            last_device: dev.into(),
+            last_copied_ms: ts,
+            origin_ms: ts,
+            ..Default::default()
+        }
+    }
+
+    /// ① 去抖(brief):500ms 内 10 次 upsert → 落盘 ≤2 次(前沿去抖窗
+    /// 合并;本实现典型 1 次)。write_count = 写线程成功落盘计数(测试缝);
+    /// 合并不丢变更:镜内衣全 10 条。
+    ///
+    /// 计时型测试:并行套件负载下 10ms×10 的节奏可能被调度拉长——前沿
+    /// 窗语义下,场景拉长超 ~750ms 时合法地落第 3 次(每个安静的 250ms
+    /// 窗一写),并非实现缺陷。故重试 3 轮取首次收敛,钉住名义场景语义。
+    #[test]
+    fn debounce_coalesces_disk_writes() {
+        let mut attempts: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ClipboardStore::start(dir.path());
+            let base = now_ms();
+            for i in 0..10 {
+                store.upsert(&text_entry(&format!("t{i}"), base + i, "dev-a"));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // 末次变更的去抖窗(250ms)走完,写线程计数即定
+            std::thread::sleep(Duration::from_millis(600));
+            let n = store.write_count();
+            let dump: Option<StoreDump> = std::fs::read_to_string(dir.path().join(STORE_FILE))
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok());
+            match (n, dump) {
+                (n, Some(d)) if (1..=2).contains(&n) && d.entries.len() == 10 => return,
+                (n, d) => attempts.push(format!(
+                    "落盘 {n} 次 / 镜像 {} 条",
+                    d.map(|d| d.entries.len()).unwrap_or(0)
+                )),
+            }
+        }
+        panic!(
+            "500ms 内 10 次 upsert 应合并为 ≤2 次落盘且镜不丢条目;3 轮皆败: {attempts:?}"
+        );
+    }
+
+    /// ② 轮换(brief):1001 条 → 盘上 ≤1000,最老(最小 last_copied_ms)
+    /// 被退役,且其 thumbs blob 与 clip-cache 同步清(不待落盘窗)。
+    #[test]
+    fn rotation_caps_entries_and_purges_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let base = now_ms();
+        // 最老条目带 blob 与 clip-cache 产物,退役时必须一并清
+        let oldest = text_entry("oldest", base, "dev-a");
+        let thumb = store.put_thumb(b"old-jpeg");
+        let mut with_thumb = oldest.clone();
+        with_thumb.thumbs = vec![thumb.clone()];
+        store.upsert(&with_thumb);
+        let thumb_path = dir.path().join(THUMBS_DIR).join(&thumb.file);
+        let cache_dir = dir.path().join(CLIP_CACHE_DIR).join(&oldest.id);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("payload.bin"), b"x").unwrap();
+        assert!(thumb_path.exists());
+        for i in 1..=1000u64 {
+            store.upsert(&text_entry(&format!("t{i}"), base + i, "dev-a"));
+        }
+        // 第 1001 条入列 → 最老退役(产物同步清)
+        let newest = text_entry("t-newest", base + 1001, "dev-a");
+        store.upsert(&newest);
+        assert_eq!(store.entries().len(), HISTORY_KEEP, "条数收敛到帽 1000");
+        assert!(store.get(&oldest.id).is_none(), "最老条目被退役");
+        assert!(store.get(&newest.id).is_some(), "最新条目保留");
+        assert!(!thumb_path.exists(), "退役条目 blob 同步清");
+        assert!(!cache_dir.exists(), "退役条目 clip-cache 同步清");
+        // 落盘镜像一致:flush 后重开读回,盘上 ≤1000 且退役不在场
+        store.flush();
+        let reopened = ClipboardStore::start(dir.path());
+        assert_eq!(reopened.entries().len(), HISTORY_KEEP, "盘上 ≤1000");
+        assert!(reopened.get(&oldest.id).is_none(), "退役随镜像持久");
+    }
+
+    /// ③ 保险丝(brief):总 JSON 体积 >32MiB(2 条 × ~17MiB 大文字,
+    /// 条数远小于帽 1000 也触发)→ 轮换到线下:盘上镜像 ≤32MiB,最老先
+    /// 退役、最新保留。store 不复检捕获侧的 1MiB 文字帽(那是 Task 8 的
+    /// 预算面),大条目直造以最小化测试的序列化平方开销。
+    #[test]
+    fn fuse_rotates_below_budget_before_count_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let base = now_ms();
+        let big = "a".repeat(17 * 1024 * 1024);
+        let mk = |i: u64| text_entry(&format!("{i}{big}"), base + i, "dev-a");
+        for i in 0..2u64 {
+            store.upsert(&mk(i));
+        }
+        let oldest = mk(0);
+        let newest = mk(1);
+        store.flush();
+        let body = std::fs::read_to_string(dir.path().join(STORE_FILE)).unwrap();
+        assert!(
+            body.len() as u64 <= STORE_FUSE_BYTES,
+            "保险丝:盘上镜像必须压到线下 {} ≤ {}",
+            body.len(),
+            STORE_FUSE_BYTES
+        );
+        let n = store.entries().len();
+        assert!(n < 2, "条数远小于帽即触发保险丝轮换: {n}");
+        assert!(n >= 1, "不得过度退役(退役到线下即止): {n}");
+        assert!(store.get(&newest.id).is_some(), "最新保留");
+        assert!(store.get(&oldest.id).is_none(), "最老先退役");
+    }
+
+    /// ④ 损坏(brief):坏 JSON → 从空重开 + `clipboard.json.bad-<ts>`
+    /// 留底(原样保留损坏内容,原路径让位);非 UTF-8 同一兜底面。
+    #[test]
+    fn corrupt_json_backs_up_and_reopens_empty() {
+        // 坏 JSON
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STORE_FILE), "{not json").unwrap();
+        let store = ClipboardStore::start(dir.path());
+        assert!(store.entries().is_empty(), "损坏后从空重开");
+        let bads: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("clipboard.json.bad-"))
+            .collect();
+        assert_eq!(bads.len(), 1, "应恰好一个 .bad-<ts> 留底");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&bads[0])).unwrap(),
+            "{not json",
+            "留底须原样保留损坏内容"
+        );
+        assert!(!dir.path().join(STORE_FILE).exists(), "原路径已让位");
+
+        // 非 UTF-8:同一兜底面(留底原样保留字节)
+        let dir2 = tempfile::tempdir().unwrap();
+        let raw: &[u8] = &[0xff, 0xfe, 0x00, 0x7b];
+        std::fs::write(dir2.path().join(STORE_FILE), raw).unwrap();
+        let store2 = ClipboardStore::start(dir2.path());
+        assert!(store2.entries().is_empty());
+        let bads2: Vec<String> = std::fs::read_dir(dir2.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("clipboard.json.bad-"))
+            .collect();
+        assert_eq!(bads2.len(), 1, "非 UTF-8 同样留底");
+        assert_eq!(std::fs::read(dir2.path().join(&bads2[0])).unwrap(), raw);
+    }
+
+    /// ⑤ flush(brief):upsert → flush → 不等去抖窗立即读盘可见;
+    /// 无待写体时 flush 即答(屏障幂等,不挂死不空写)。
+    #[test]
+    fn flush_makes_writes_visible_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let e = text_entry("hello", now_ms(), "dev-a");
+        store.upsert(&e);
+        store.flush();
+        let body = std::fs::read_to_string(dir.path().join(STORE_FILE)).unwrap();
+        assert!(body.contains(&e.id), "flush 后盘上可见: {body}");
+        let dump: StoreDump = serde_json::from_str(&body).unwrap();
+        assert_eq!(dump.entries.len(), 1);
+        assert!(dump.tombstones.is_empty());
+        store.flush(); // 无待写体:即答,不空写
+    }
+
+    /// upsert 折叠与 id 稳定面(T2 评审携带):store 边界先按 path 规范化
+    /// 文件序;同 id 新时刻合并单条(max-wins:翻 last_device/
+    /// last_copied_ms,origin 不可变);乱序载荷(上游漏排序的同 id 手造
+    /// 形态)规范化后与已存条目全等 → 无变更不空写;迟到的旧时刻不翻新。
+    #[test]
+    fn upsert_folds_max_wins_and_canonicalizes_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let base = now_ms();
+        // 乱序文件表(路径故意倒序)入 store → 存储面规范化
+        let e = file_entry("dev-a", &["C:\\b.txt", "C:\\a.txt"], base);
+        assert!(store.upsert(&e), "新条目 = 变更");
+        let paths: Vec<String> = store
+            .get(&e.id)
+            .unwrap()
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["C:\\a.txt".to_string(), "C:\\b.txt".to_string()],
+            "store 边界必须规范化文件序(id 稳定面)"
+        );
+        // 同 id 新时刻:合并单条,last_* 翻新,origin 不动
+        let mut newer = e.clone();
+        newer.last_device = "dev-b".into();
+        newer.last_copied_ms = base + 5;
+        assert!(store.upsert(&newer));
+        let folded = store.get(&e.id).unwrap();
+        assert_eq!(store.entries().len(), 1, "同 id 合并单条");
+        assert_eq!(folded.last_device, "dev-b");
+        assert_eq!(folded.last_copied_ms, base + 5);
+        assert_eq!(folded.origin_device, "dev-a", "origin 不可变");
+        assert_eq!(folded.origin_ms, base);
+        // 同 id 但乱序载荷(手造:上游漏排序)→ 规范化后全等 → 无变更
+        let mut same_id_unsorted = newer.clone();
+        same_id_unsorted.files.reverse();
+        assert_eq!(same_id_unsorted.id, e.id);
+        assert!(!store.upsert(&same_id_unsorted), "乱序载荷规范化后 = 无变更");
+        let after: Vec<String> = store
+            .get(&e.id)
+            .unwrap()
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        assert_eq!(after, vec!["C:\\a.txt".to_string(), "C:\\b.txt".to_string()]);
+        // 迟到的旧时刻:无变更,不翻新
+        let mut stale = e.clone();
+        stale.last_copied_ms = base - 1;
+        stale.last_device = "dev-c".into();
+        assert!(!store.upsert(&stale), "旧时刻不翻新");
+        assert_eq!(store.get(&e.id).unwrap().last_device, "dev-b");
+    }
+
+    /// 墓碑压制(upsert × tomb_wins):同 id 墓碑在场且条目不晚于删除
+    /// 时刻 = 墓碑胜,迟到复制不复活;晚于删除的条目 = 条目胜,复活入场。
+    #[test]
+    fn upsert_suppressed_by_fresh_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let base = now_ms();
+        let e = text_entry("gone", base, "dev-a");
+        let tomb = ClipTomb {
+            id: e.id.clone(),
+            deleted_ms: base + 10,
+            deleted_by: "dev-b".into(),
+        };
+        assert!(store.delete(&tomb));
+        // 迟到的复制(不晚于删除)→ 压制
+        let mut stale = e.clone();
+        stale.last_copied_ms = base + 5;
+        assert!(!store.upsert(&stale), "墓碑胜:迟到复制不复活");
+        assert!(store.get(&e.id).is_none());
+        // 更新的复制(晚于删除)→ 条目胜,复活
+        let mut revived = e.clone();
+        revived.last_copied_ms = base + 20;
+        assert!(store.upsert(&revived), "条目胜:确定复活");
+        assert!(store.get(&e.id).is_some());
+    }
+
+    /// delete:墓碑落地面——条目摘除 + blob/clip-cache 同步清 + 墓碑持久
+    /// (重开在场);同墓碑幂等 false;较新墓碑覆盖;条目不在场也录墓碑
+    /// (压制对账回灌)。
+    #[test]
+    fn delete_records_tomb_and_purges_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let base = now_ms();
+        let e = file_entry("dev-a", &["/a.png"], base);
+        let thumb = store.put_thumb(b"jpeg");
+        let mut e2 = e.clone();
+        e2.thumbs = vec![thumb.clone()];
+        store.upsert(&e2);
+        let cache_dir = dir.path().join(CLIP_CACHE_DIR).join(&e.id);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let thumb_path = dir.path().join(THUMBS_DIR).join(&thumb.file);
+        assert!(thumb_path.exists() && cache_dir.exists());
+
+        let tomb = ClipTomb {
+            id: e.id.clone(),
+            deleted_ms: base + 10,
+            deleted_by: "dev-b".into(),
+        };
+        assert!(store.delete(&tomb), "删除 = 变更");
+        assert!(store.get(&e.id).is_none());
+        assert!(!thumb_path.exists(), "blob 同步清");
+        assert!(!cache_dir.exists(), "clip-cache 同步清");
+        assert_eq!(store.tombstones(), vec![tomb.clone()], "墓碑在场");
+        assert!(!store.delete(&tomb), "同墓碑重复删 = 无变更");
+        // 条目不在场也录墓碑
+        let ghost = ClipTomb {
+            id: "ghost-id".into(),
+            deleted_ms: base + 11,
+            deleted_by: "dev-b".into(),
+        };
+        assert!(store.delete(&ghost));
+        assert_eq!(store.tombstones().len(), 2);
+        // 较新墓碑覆盖较旧
+        let tomb2 = ClipTomb {
+            id: e.id.clone(),
+            deleted_ms: base + 20,
+            deleted_by: "dev-c".into(),
+        };
+        assert!(store.delete(&tomb2));
+        assert!(
+            store
+                .tombstones()
+                .iter()
+                .any(|t| t.id == e.id && t.deleted_ms == base + 20),
+            "较新墓碑覆盖"
+        );
+        // 持久:flush 后重开读回
+        store.flush();
+        let reopened = ClipboardStore::start(dir.path());
+        assert_eq!(reopened.tombstones().len(), 2, "墓碑随镜像持久");
+        assert!(reopened.get(&e.id).is_none(), "删除随镜像持久");
+    }
+
+    /// blob 面:put/thumb_bytes 往返;重 put 换名(不共享,删一条不误伤
+    /// 他条封面);盘上手改形态的路径不安全引用拒读。
+    #[test]
+    fn thumb_blob_roundtrip_and_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let r1 = store.put_thumb(b"jpeg-bytes-1");
+        let r2 = store.put_thumb(b"jpeg-bytes-1"); // 同字节不同名(不共享)
+        assert_ne!(r1.file, r2.file, "blob 不共享(删除不误伤他条封面)");
+        assert_eq!(store.thumb_bytes(&r1).unwrap(), b"jpeg-bytes-1");
+        assert_eq!(store.thumb_bytes(&r2).unwrap(), b"jpeg-bytes-1");
+        assert!(store
+            .thumb_bytes(&ThumbRef {
+                file: "missing.jpg".into()
+            })
+            .is_none());
+        for evil in ["../clipboard.json", "a\\b.jpg", "", "..", ".", "C:nul.jpg"] {
+            assert!(
+                store
+                    .thumb_bytes(&ThumbRef {
+                        file: evil.into()
+                    })
+                    .is_none(),
+                "拒不安全引用: {evil}"
+            );
+        }
+    }
+
+    /// 快照面:entries 按 last_copied_ms 降序;get 命中/缺失。
+    #[test]
+    fn snapshot_order_desc_and_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let base = now_ms();
+        store.upsert(&text_entry("e1", base + 5, "a"));
+        store.upsert(&text_entry("e2", base + 1, "a"));
+        store.upsert(&text_entry("e3", base + 3, "a"));
+        let ts: Vec<u64> = store.entries().iter().map(|e| e.last_copied_ms).collect();
+        assert_eq!(ts, vec![base + 5, base + 3, base + 1], "降序快照");
+        assert_eq!(
+            store
+                .get(&text_entry_id("e2"))
+                .unwrap()
+                .text,
+            "e2"
+        );
+        assert!(store.get("nope").is_none());
+    }
+
+    /// 墓碑 30 天 TTL 同写路径清扫:load 不清扫(写路径收口),下一次
+    /// 变更触发写路径时过期墓碑扫出、新鲜保留,清扫随镜像持久。
+    #[test]
+    fn expired_tombstones_swept_on_write_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let expired = ClipTomb {
+            id: "expired".into(),
+            deleted_ms: now - TOMB_TTL_MS - 86_400_000,
+            deleted_by: "d".into(),
+        };
+        let fresh = ClipTomb {
+            id: "fresh".into(),
+            deleted_ms: now - 86_400_000,
+            deleted_by: "d".into(),
+        };
+        let dump = StoreDump {
+            entries: Vec::new(),
+            tombstones: vec![expired, fresh.clone()],
+        };
+        std::fs::write(
+            dir.path().join(STORE_FILE),
+            serde_json::to_string(&dump).unwrap(),
+        )
+        .unwrap();
+        let store = ClipboardStore::start(dir.path());
+        assert_eq!(store.tombstones().len(), 2, "load 不清扫(写路径收口)");
+        // 任一变更触发写路径 → 过期墓碑扫出
+        assert!(store.upsert(&text_entry("trigger", now, "dev-a")));
+        assert_eq!(
+            store.tombstones(),
+            vec![fresh.clone()],
+            "过期墓碑扫出,新鲜保留"
+        );
+        store.flush();
+        let reopened = ClipboardStore::start(dir.path());
+        assert_eq!(reopened.tombstones(), vec![fresh], "清扫随镜像持久");
+    }
+}
