@@ -156,6 +156,12 @@ pub(crate) struct DaemonState {
     /// `TaskStore::load` 起机整载时已把非终态标 interrupted(重启恢复
     /// 语义,无需额外恢复代码)。
     tasks: Arc<TaskStore>,
+    /// 剪切板本地存储(V4-2 T5):内存权威 + 250ms 去抖原子写 + 轮换/
+    /// 保险丝 + blob(语义见 clipboard::store)。构造即 `start(home)`
+    /// (读镜像入内存 + 拉专属写线程);serve 三臂(T5 digest/fetch/push)
+    /// 与 Task 6 sync / Task 7 api / Task 8 capture 共享本单份;shutdown
+    /// 走 flush 屏障(见 lib.rs Daemon::shutdown)。
+    clipboard: Arc<crate::clipboard::ClipboardStore>,
     /// 更新服务(M4b Task 11):update.* RPC 的执行体与后台检查循环的状态。
     /// Windows = 真服务;非 Windows 单元占位(见 [`UpdateSvc`])。配置由
     /// Daemon::start 装配(生产 env 推导 / 测试注入),此处只持句柄。
@@ -236,6 +242,9 @@ impl DaemonState {
         // (持久字段 ∪ 记录推导,v3p6 §5.1-4——重启后新会话不复用已持久
         // 化的 id,评审 Important + Review Focus 4)。
         let tasks = Arc::new(TaskStore::load(home));
+        // 剪切板存储随 state 常驻(V4-2 T5):start 读镜像入内存 + 拉专属
+        // 写线程(损坏从空重开自愈走对端对账,不拦 daemon 启动)。
+        let clipboard = crate::clipboard::ClipboardStore::start(home);
         // jobs 注册表持有 events 克隆(bridge 源解析器 fs.request_source
         // 的广播出口,v2-P3 T4)——先克隆再进结构体(events 字段随后搬移)
         let jobs = Jobs::new(&tasks, events.clone(), home);
@@ -281,6 +290,7 @@ impl DaemonState {
             punch_memory: Default::default(),
             jobs,
             tasks,
+            clipboard,
             update,
             guard: RwLock::new(Arc::new(RootGuard::new(authorized_roots))),
             photo,
@@ -564,6 +574,13 @@ impl DaemonState {
     /// transfer.list 打底历史面。克隆 Arc 出借(store 无 &self 借用面)。
     pub(crate) fn tasks(&self) -> Arc<TaskStore> {
         self.tasks.clone()
+    }
+
+    /// 剪切板本地存储(V4-2 T5):serve 三臂(digest/fetch/push)与
+    /// Task 6 sync / Task 7 api / Task 8 capture 的共享单份。克隆 Arc
+    /// 出借(store 无 &self 借用面;同 [`Self::tasks`] 模式)。
+    pub(crate) fn clipboard(&self) -> Arc<crate::clipboard::ClipboardStore> {
+        self.clipboard.clone()
     }
 
     /// 更新服务句柄(Task 11;仅 Windows 有真实现——后台循环经它 run,

@@ -27,6 +27,10 @@ base64 = "0.22"
 # 工作区内 crate:path 直连(同 cli 对 mtdss-core 的写法)
 mtdss-core = { path = "../core" }   # 身份(identity.seed):login.verify 生成/加载本机身份
 mtdss-proto = { path = "../../proto" }
+# 剪切板 serve fetch 批的 encode_to_vec/encoded_len(V4-2 T5:proto 帧体
+# 编码首次进 daemon 生产面;prost 系 mtdss-core 的既有传递依赖,零新增
+# 编译单元)
+prost.workspace = true
 mtdss-ipc = { path = "../ipc" }
 tokio.workspace = true
 clap.workspace = true

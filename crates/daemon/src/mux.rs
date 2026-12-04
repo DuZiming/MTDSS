@@ -134,13 +134,22 @@ async fn dispatch_stream(
     };
     match tag {
         TAG_CTRL => {
-            // ctrl 请求-响应(含 V4-1 流式多帧):与裸 serve 同一分发缝
-            // (preview::handle_ctrl_request_reply,file_read_range → Stream
-            // 臂,其余 → Frame 单帧),帧读写收口在 core serve_stream;本
-            // 任务即该流的任务体,原地 await——每流一任务不变。
+            // ctrl 请求-响应(含 V4-1 流式多帧):与裸 serve 同一分发链
+            // (V4-2 T5 起剪切板三臂先落 serve 缝,digest/push 单帧/fetch
+            // 流式;None 落 preview::handle_ctrl_request_reply——file_read_
+            // range → Stream 臂,其余 → Frame 单帧;再落既有单帧分发),
+            // 帧读写收口在 core serve_stream;本任务即该流的任务体,原地
+            // await——每流一任务不变。
             serve_stream(tx, rx, registry, move |req| {
                 let st = state.clone();
-                async move { crate::preview::handle_ctrl_request_reply(st, req).await }
+                async move {
+                    match crate::clipboard::serve::handle_ctrl_request_reply(&st, req.clone())
+                        .await
+                    {
+                        Some(reply) => reply,
+                        None => crate::preview::handle_ctrl_request_reply(st, req).await,
+                    }
+                }
             })
             .await;
         }

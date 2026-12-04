@@ -1323,6 +1323,31 @@ impl CtrlPool {
         self.preview_streaming(state, device, creq).await
     }
 
+    /// 剪切板单帧请求主路径(V4-2 T5 e2e 直驱面后端,与 [`Self::request`]
+    /// 同池同缝同语义——digest/push 的发起端往返;生产发起端归 Task 6
+    /// sync,接线前消费面仅测试直驱)。pub(crate) 独立法同
+    /// [`spawn_initiator_serve`] 注:薄包转发,剪发起端 opaque 环。
+    pub(crate) async fn clipboard_request(
+        &self,
+        state: &Arc<DaemonState>,
+        device: &str,
+        req: CtrlRequest,
+    ) -> Result<CtrlResponse, CtrlErr> {
+        self.request(state, device, req).await
+    }
+
+    /// 剪切板流式请求主路径(fetch;V4-2 T5 e2e 直驱面后端,与
+    /// [`Self::preview_streaming`] 同缝同语义——首帧后即回消费手柄;消费
+    /// 面同上注)。
+    pub(crate) async fn clipboard_streaming(
+        &self,
+        state: &Arc<DaemonState>,
+        device: &str,
+        req: CtrlRequest,
+    ) -> Result<CtrlStreamOutcome, CtrlErr> {
+        self.preview_streaming(state, device, req).await
+    }
+
     /// [`Self::preview_read_range`] 注)。
     async fn preview_streaming(
         &self,
@@ -1910,9 +1935,16 @@ async fn serve_pooled(conn: quinn::Connection, state: Arc<DaemonState>, device: 
     } else {
         serve_conn(conn, move |req: CtrlRequest| {
             let st = state.clone();
-            // V4-1 T3 起经流式分发缝(file_read_range → Stream 臂,其余
-            // → Frame 单帧,线上字节与历史逐字节一致)。
-            async move { crate::preview::handle_ctrl_request_reply(st, req).await }
+            // V4-2 T5 起剪切板三臂先落 serve 缝(digest/push 单帧、fetch
+            // 流式——纯本店面,不为预览限流买单),None 落 V4-1 流式缝,
+            // 再落既有单帧分发;非剪切板请求线上字节逐字节不变(mux 臂与
+            // 中继臂同链,三处 serve 面行为一致)。
+            async move {
+                match crate::clipboard::serve::handle_ctrl_request_reply(&st, req.clone()).await {
+                    Some(reply) => reply,
+                    None => crate::preview::handle_ctrl_request_reply(st, req).await,
+                }
+            }
         })
         .await;
     }
@@ -2391,7 +2423,19 @@ async fn respond_session(
                 let st = state.clone();
                 serve_conn(o.conn, move |req: CtrlRequest| {
                     let st = st.clone();
-                    async move { crate::preview::handle_ctrl_request_reply(st, req).await }
+                    // V4-2 T5 起剪切板三臂先落 serve 缝(与裸 serve_pooled/
+                    // mux TAG_CTRL 同链同序——中继线不豁免:剪切板同步随
+                    // 对端拓扑走中继是常态面,漏接即复刻 V4-1 field 修复
+                    // 「第四处 serve 面」的教训),None 落 preview 缝,再落
+                    // 既有单帧分发;裸帧语义不变(发起端对中继恒发裸帧)。
+                    async move {
+                        match crate::clipboard::serve::handle_ctrl_request_reply(&st, req.clone())
+                            .await
+                        {
+                            Some(reply) => reply,
+                            None => crate::preview::handle_ctrl_request_reply(st, req).await,
+                        }
+                    }
                 })
                 .await;
                 return;
@@ -2621,7 +2665,8 @@ pub(crate) fn guard_local_paths(
         Req::RenditionOpen(r) => guard.check(Path::new(&r.path)),
         Req::RenditionSegment(_) | Req::RenditionCancel(_) => Ok(()),
         // 剪切板三组(V4-2,Task 1 落 proto):无本机路径面,授权守卫
-        // 直通;同步语义在后续任务的分发处收口。
+        // 直通;同步语义在 serve 模块收口(T5 接线,serve 双缝链头与直驱
+        // 臂共用)。
         Req::ClipboardDigest(_) | Req::ClipboardFetch(_) | Req::ClipboardPush(_) => Ok(()),
     }
 }
@@ -3021,15 +3066,24 @@ pub(crate) async fn handle_ctrl_request(state: Arc<DaemonState>, req: CtrlReques
         | Some(Req::RenditionCancel(_)) => {
             Err(mtdss_core::fs::FsError::Internal("预览数据面未接线".into()))
         }
-        // 剪切板三组(V4-2,Task 1 落 proto):同步处理归后续任务(本
-        // 臂占位明示未接线,沿上方预览组先例——真变体仍列出,匹配穷尽性
-        // 与「未接线即显形」双保留);旧端/直驱面收到即 INTERNAL,互通
-        // 降级语义同 plan Review#5。
-        Some(Req::ClipboardDigest(_))
-        | Some(Req::ClipboardFetch(_))
-        | Some(Req::ClipboardPush(_)) => {
-            Err(mtdss_core::fs::FsError::Internal("剪切板同步未接线".into()))
+        // 剪切板三组(V4-2 T5 接线):digest/push 单帧臂经 serve 模块直取
+        // 真帧(digest_body/push_body 与 serve 双缝同一真源,行为一致);
+        // fetch 是流式臂(DataChunk 每批一帧),单帧 CtrlResponse 承载不了
+        // 真流——直驱遗留防线 INTERNAL 明示(沿预览组先例:真变体仍列出,
+        // 匹配穷尽性与「未走缝即显形」双保留;真流只走 serve 双缝)。旧端
+        // 收到未知变体走既有「缺 body」臂,互通降级语义同 plan Review#5。
+        Some(Req::ClipboardDigest(_)) => Ok(Resp::ClipboardDigestResp(
+            crate::clipboard::serve::digest_body(&state),
+        )),
+        Some(Req::ClipboardPush(p)) => {
+            match crate::clipboard::serve::push_body(&state, p).await {
+                Ok(r) => Ok(Resp::ClipboardPushResp(r)),
+                Err(msg) => Err(mtdss_core::fs::FsError::Internal(msg)),
+            }
         }
+        Some(Req::ClipboardFetch(_)) => Err(mtdss_core::fs::FsError::Internal(
+            "剪切板 fetch 为流式臂,仅 serve 双缝回真流(直驱面不承载)".into(),
+        )),
         None => Err(mtdss_core::fs::FsError::Internal("ctrl 请求缺 body".into())),
     };
     match result {

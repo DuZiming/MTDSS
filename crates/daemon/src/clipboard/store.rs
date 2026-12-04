@@ -133,6 +133,21 @@ impl ClipboardStore {
         v
     }
 
+    /// 对账 digest(V4-2 T5;serve 的 ClipboardDigest 臂原料,spec §3):
+    /// 条目数 + [`merge::fold_hash`] 集合指纹 + 最新复制时刻(空 store 恒
+    /// 0——增量游标原料的零值面)。快照经既有 entries()/tombstones()(确
+    /// 定性整形;fold 本身顺序不敏感,双保险)。纯内存面,无盘 IO。
+    pub(crate) fn digest(&self) -> mtdss_proto::ctrl::ClipboardDigestResp {
+        let entries = self.entries();
+        let tombs = self.tombstones();
+        let max = entries.iter().map(|e| e.last_copied_ms).max().unwrap_or(0);
+        mtdss_proto::ctrl::ClipboardDigestResp {
+            count: u32::try_from(entries.len()).unwrap_or(u32::MAX),
+            fold: merge::fold_hash(&entries, &tombs),
+            max_last_copied_ms: max,
+        }
+    }
+
     /// 插入/合并一条(经 [`merge::fold_entry`] max-wins);同 id 墓碑在
     /// 场且墓碑胜(条目不晚于删除时刻)→ 压制不复活。文件条目先按 path
     /// 规范化排序(id 稳定面,见模块注)。返回是否变更——变更才触发去

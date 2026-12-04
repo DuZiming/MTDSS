@@ -857,6 +857,81 @@ impl Daemon {
         self.state.punch_memory().note_exhaust(peer);
     }
 
+    /// 剪切板文字条目注入(测试直驱面,V4-2 T5 e2e:clipboard.import
+    /// RPC 归 Task 7,接线前 A 侧注入走本缝——直插 store,id 随文,形态
+    /// 同 store 单测的 text_entry 速造)。返回条目 id(sha256 hex,断言
+    /// 面用)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_upsert_text(&self, text: &str, ts_ms: u64, device: &str) -> String {
+        let entry = crate::clipboard::ClipEntry {
+            id: crate::clipboard::text_entry_id(text),
+            is_files: false,
+            text: text.to_string(),
+            chars: text.chars().count() as u32,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        let id = entry.id.clone();
+        self.state.clipboard().upsert(&entry);
+        id
+    }
+
+    /// 剪切板本地 digest 直读(测试直驱面,V4-2 T5 e2e):store digest
+    /// 投影,e2e 以「线上 digest == 注入侧本地 digest」断言对账面。不进
+    /// RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_digest(&self) -> mtdss_proto::ctrl::ClipboardDigestResp {
+        self.state.clipboard().digest()
+    }
+
+    /// 剪切板条目 id 清单(测试直驱面,V4-2 T5 e2e):push 应用面断言
+    /// (B push 后 A 的 store 应见新 id / 删除后应消失)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_entry_ids(&self) -> Vec<String> {
+        self.state
+            .clipboard()
+            .entries()
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// 剪切板 ctrl 单帧请求(测试直驱面,V4-2 T5 e2e,同 preview_thumb
+    /// 先例——CtrlPool 为 pub(crate) 不可跨 crate 命名):digest/push 走
+    /// 池主路径([`CtrlPool::clipboard_request`])。不进 RPC 契约。
+    #[doc(hidden)]
+    pub async fn clipboard_ctrl(
+        &self,
+        device: &str,
+        req: mtdss_proto::ctrl::CtrlRequest,
+    ) -> Result<mtdss_proto::ctrl::CtrlResponse, String> {
+        self.state
+            .ctrl()
+            .clipboard_request(&self.state, device, req)
+            .await
+            .map_err(|e| e.rpc().1)
+    }
+
+    /// 剪切板 ctrl 流式请求(fetch;测试直驱面,V4-2 T5 e2e,同
+    /// preview_read_range 先例):走池流式缝
+    /// ([`CtrlPool::clipboard_streaming`]),返回 CtrlStreamOutcome 由测试
+    /// 投影(Frame 臂 = 对端单帧错)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub async fn clipboard_ctrl_stream(
+        &self,
+        device: &str,
+        req: mtdss_proto::ctrl::CtrlRequest,
+    ) -> Result<mtdss_core::transport::ctrl::CtrlStreamOutcome, String> {
+        self.state
+            .ctrl()
+            .clipboard_streaming(&self.state, device, req)
+            .await
+            .map_err(|e| e.rpc().1)
+    }
+
     /// 打洞失败记忆:armed 在册直读(测试直驱面,V3-6 T9 回切编舞的同步
     /// 点——armed 清即回切已发)。不进 RPC 契约。
     #[doc(hidden)]
@@ -1182,6 +1257,10 @@ impl Daemon {
         // 逐轮空转(WSL 五例实锤)。真实进程退出由 OS 关 socket(无 close
         // 帧,对端同样靠空闲超时显形)——进程内以 reset 显式收口对齐。
         self.state.ctrl().reset();
+        // 剪切板镜像收口(V4-2 T5):serve/同步面已停(ctrl 池已拆),写
+        // 线程 flush 屏障——此前全部变更落盘后再删启动锁;尽力而为屏障
+        // (写线程滞留限时放行,不挂死收尾,clipboard::store::flush 注)。
+        self.state.clipboard().flush();
         if let Err(err) = std::fs::remove_file(self.home.join(LOCK_FILE)) {
             tracing::warn!(%err, "删除启动锁失败");
         }

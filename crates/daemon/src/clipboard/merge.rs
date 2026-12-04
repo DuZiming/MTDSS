@@ -106,8 +106,7 @@ pub(crate) fn rotate(entries: &mut Vec<ClipEntry>, now_ms: u64, budget_bytes: u6
 /// 两端视为一致(快速对账跳过全量),不等 = 触发全量对账;64 位便利
 /// 面指纹(配对设备信任模型),非完整性证明。
 ///
-/// 待接线(Task 5 serve 的 ClipboardDigest 臂):窄豁免至接线即摘。
-#[allow(dead_code)]
+/// 消费面:store::digest(T5 接线)。
 pub(crate) fn fold_hash(entries: &[ClipEntry], tombs: &[ClipTomb]) -> u64 {
     let mut acc = 0u64;
     for e in entries {
