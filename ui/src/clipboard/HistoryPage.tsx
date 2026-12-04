@@ -1,7 +1,8 @@
 /// 历史页(V4-2 Task 13,spec §5):过滤片(全部/文字/文件,单选)+ 搜索
 /// 输入(300ms 尾沿去抖)+ 按天分组列表(今天/昨天/YYYY-MM-DD 粘性组头)+
 /// 行展开(文字全文/文件清单+懒缩略格)+ 展开/悬停两路删除 + 确 定 +
-/// 滚动续载(页长 60,loaded≥total 截停)。
+/// 滚动续载(页长 60;offset=位置游标——按原始页长推进、删除随扣、整拉
+/// 重立,展示层 id 去重,理由见 loadMore;loaded≥total 截停)。
 ///
 /// **过滤/搜索分工(钉面)**:kind 片=客户端,对已装载切片即时切换
 /// (filterEntries 纯函数,**q 恒传 ""**——本函数的 q 臂对 list 页 4 KiB
@@ -18,7 +19,8 @@
 /// 重拉+收起展开+回顶——条目 last_copied_ms 已翻新,置顶后可见)。
 ///
 /// 悬停面:本窗不引 App.css(壳纪律=内联样式+themes.css 令牌),行悬停
-/// ✕ 显隐走 JS hover 态(onMouseEnter/Leave,visibility 槽位常驻免跳动)。
+/// ✕ 显隐走 JS hover 态(onMouseEnter/Leave;✕ 槽位常驻免跳动,隐态
+/// opacity 0 + tabIndex=-1 出 Tab 序)。
 /// 滚动位置:续载=尾部追加浏览器不跳;整单重拉仅在 q 变化/确 定后回顶,
 /// refreshKey 触发的后台刷新不回顶(不扰阅读)。全文 getEntry 仅对
 /// text_truncated 条目发(非截断 list 页 text 即全文),模块级 FIFO 缓存
@@ -475,7 +477,9 @@ function TextExpandedBody({ entry }: { entry: WireEntry }) {
       live = false;
     };
   }, [entry.id, entry.text_truncated]);
-  const shown = entry.text_truncated ? full : (entry.text ?? "");
+  /// 预览兜底恒在:full 未决/失败回落 list 页预览文本(截断附省略由
+  /// daemon 预览自带),取数中/失败不空块(评审 R1-2)。
+  const shown = full ?? (entry.text ?? "");
   const hint =
     entry.text_truncated && full == null
       ? failed
@@ -490,9 +494,9 @@ function TextExpandedBody({ entry }: { entry: WireEntry }) {
   );
 }
 
-/// 文件展开身:元行(entrySubtitle zh 单源:N 个文件 · 大小[ · 已收录比])+
-/// 懒缩略格带(≤thumbs_n)+ 全名单(≤64,daemon 收录帽;~200px 内滚)+
-/// 每名带人读大小。
+/// 文件展开身:懒缩略格带(≤thumbs_n)+ 全名单(≤64,daemon 收录帽;
+/// ~200px 内滚)+ 每名带人读大小。元行(entrySubtitle)由展开壳统一渲染
+/// (文字/文件两 kind 一处,不在此重复)。
 function FileExpandedBody({ entry }: { entry: WireEntry }) {
   const shown = Math.min(entry.thumbs_n, entry.files.length);
   const tiles: ReactNode[] = [];
@@ -503,7 +507,6 @@ function FileExpandedBody({ entry }: { entry: WireEntry }) {
   }
   return (
     <>
-      <div style={metaLineStyle}>{entrySubtitle(entry)}</div>
       {tiles.length > 0 && <div style={thumbStripStyle}>{tiles}</div>}
       <div style={nameListStyle}>
         {entry.files.map((f, i) => (
@@ -589,7 +592,9 @@ function HistoryRow({
             opacity: hovered && !expanded ? 1 : 0,
             pointerEvents: hovered && !expanded ? "auto" : "none",
           }}
+          tabIndex={hovered && !expanded ? 0 : -1} // 隐态不占 Tab 序(评审 R1-4)
           disabled={busy}
+          aria-hidden={!(hovered && !expanded)}
           aria-label={t("cliphist.delete")}
           title={t("cliphist.delete")}
           onClick={(e) => {
@@ -602,6 +607,7 @@ function HistoryRow({
       </div>
       {expanded && (
         <div style={rowBodyStyle}>
+          {/* 元行唯此一处(entrySubtitle zh 单源;文字/文件两 kind 共用) */}
           <div style={metaLineStyle}>{entrySubtitle(entry)}</div>
           {entry.kind === "text" ? <TextExpandedBody entry={entry} /> : <FileExpandedBody entry={entry} />}
           <div style={actionRowStyle}>
@@ -655,6 +661,16 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
   const busyRef = useRef(false);
   /// 过期回应闸(单调序号:q 变化重拉在场时,旧 q 续载/重拉的回应丢弃)。
   const seqRef = useRef(0);
+  /// 位置游标(daemon offset 的语义=已消费的**列表位置**,与展示层已载
+  /// 条数解耦):按**原始页长**推进,展示层去重不回退游标——浏览中途的
+  /// 头部插入把旧条目右移,游标窗内的重影 id 由去重吞掉,窗后新条目照收;
+  /// 若按去重后条数当 offset,累计插入 ≥60 后窗口整段落进已见集,fresh=0
+  /// → 误 exhausted → 深分页楔死(评审 R1-3)。整拉(reload)归零重立;
+  /// 删除(删除=daemon 侧列表移位)按窗内行数扣减(见 onDelete)。
+  const cursorRef = useRef(0);
+  /// entries 镜像(事件期读:删除定位被删行在已消费窗内的位置;effect
+  /// 同步不在渲染期写 ref——CurrentPage countRef 同款)。
+  const entriesRef = useRef<WireEntry[] | null>(null);
   /// 首拉判位:失败时无旧数据才落错误面,复拉失败保旧(CurrentPage 同款)。
   const loadedRef = useRef(false);
   /// 回顶判据:上次装载的 q(refreshKey/确 定重拉同 q 不回顶)。
@@ -670,6 +686,11 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
     () => (visible != null ? groupByDay(visible, now) : null),
     [visible, now],
   );
+
+  /// entries 镜像同步(effect 期,不在渲染期写 ref)。
+  useEffect(() => {
+    entriesRef.current = entries;
+  }, [entries]);
 
   /// 设备名/点色投影(devices 快照失败 → null,行面回退 id/中性点;
   /// CurrentPage badgeOf 同款)。
@@ -702,6 +723,7 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
       setExhausted(false);
       setLoadFailed(false);
       loadedRef.current = true;
+      cursorRef.current = page.entries.length; // 整拉归零重立位置游标
       const resetScroll = lastQRef.current !== q;
       lastQRef.current = q;
       if (resetScroll) listRef.current?.scrollTo({ top: 0 });
@@ -715,11 +737,17 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
     }
   }, [q]);
 
-  /// 滚动续载(offset=已载数):id 去重追加(daemon 只支持 offset 语义,
-  /// 列表中途有插入时窗口重叠,去重防重复行;欠账由下一轮/整拉自愈);
-  /// 零增量置 exhausted 闸(自动续载防死循环;手动滚动仍可重试)。
+  /// 滚动续载:offset 取**位置游标**(已消费列表位置,非去重后条数——
+  /// daemon offset 是位置语义,浏览中途头部插入/删除都会移位,拿条数当
+  /// 位置会把窗口钉进已见集,fresh=0 误 exhausted 楔死深分页,评审 R1-3)。
+  /// id 去重只在展示层(重影行不上面);游标按**原始页长**推进,窗内重影
+  /// 由去重吞掉、窗后新条目照收。零新 id 且游标越过 total 才置 exhausted
+  /// 闸(自动续载防死循环;游标未尽时的零新页只说明窗内全是移位重影,
+  /// 下一窗还有新面,不该闸死)。续载失败静默:已载面不动,再滚到底可重试。
   const loadMore = useCallback(async () => {
     if (busyRef.current || entries == null || entries.length >= total) return;
+    const offset = cursorRef.current;
+    if (offset >= total) return; // 游标已越过列表尾(防御;正常由 exhausted/loaded 闸拦截)
     const my = ++seqRef.current;
     busyRef.current = true;
     setFetching(true);
@@ -728,7 +756,7 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
         "history",
         "all",
         q,
-        entries.length,
+        offset,
         CLIP_LIST_DEFAULT_LIMIT,
       );
       if (my !== seqRef.current) return; // 过期回应丢弃
@@ -736,7 +764,8 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
       const fresh = page.entries.filter((e) => !seen.has(e.id));
       setEntries([...entries, ...fresh]);
       setTotal(page.total);
-      if (fresh.length === 0) setExhausted(true);
+      cursorRef.current = offset + page.entries.length; // 原始页长推进,去重不回退
+      if (fresh.length === 0 && cursorRef.current >= page.total) setExhausted(true);
     } catch {
       // 续载失败静默:已载面不动,再滚到底可重试
     } finally {
@@ -793,13 +822,19 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
     setHoverId(id);
   }, []);
 
-  /// 删除(一键,无确认框):本地摘行 + total-1;展开行被删则收起。
+  /// 删除(一键,无确认框):本地摘行 + total-1;展开行被删则收起。位置
+  /// 游标随删扣减——daemon 侧列表同步移除该条,其后所有位置左移一格,被
+  /// 删行在已消费窗内([0,cursor)——面上行皆已消费,查 entriesRef 镜像)
+  /// 则游标 -1,否则下一窗首条被跳过(评审 R1-3 附属面)。
   const onDelete = (id: string): void => {
     if (busyId != null) return;
     setBusyId(id);
     void deleteEntry(id)
       .then(() => {
-        setEntries((prev) => prev?.filter((e) => e.id !== id) ?? null);
+        const prev = entriesRef.current;
+        const idx = prev?.findIndex((e) => e.id === id) ?? -1;
+        if (idx >= 0 && idx < cursorRef.current) cursorRef.current -= 1;
+        setEntries(prev2 => prev2?.filter((e) => e.id !== id) ?? null);
         setTotal((n) => Math.max(0, n - 1));
         setExpandedId((cur) => (cur === id ? null : cur));
       })
