@@ -11,7 +11,10 @@
 /// 反馈启发式:2s 反馈窗内见事件=「已导入」,未见=「剪切板无新内容」
 /// ——同内容 hash 去重不发事件,恰好落「无新内容」面,见 onImport 注);
 /// ⚙ 弹层 capture_get/set,开层读 daemon 权威值(默认不预设),翻转变
-/// 乐观更新败回滚(CaptureNow 手动导入不问开关=daemon 钉死)。
+/// 乐观更新败回滚(CaptureNow 手动导入不问开关=daemon 钉死);Task 15:
+/// refreshKey 有界收敛——focus/visibilitychange 回归 + 30s 空闲节拍(仅
+/// 可见时翻)驱动两页签整拉,收敛远端删除/置顶(mergeIncoming 增量只进
+/// 不删——daemon 不发删除事件,离线/空闲窗的收敛靠本节拍兜底,30s=上限)。
 ///
 /// 去抖窗长:沿用 wire 侧 CLIP_CHANGED_QUIET_MS(120ms,带单测的专用
 /// 合并器)——「连发收敛为一轮」意图一致且上界延迟更低(实时性优先),
@@ -52,6 +55,9 @@ import HistoryPage from "./HistoryPage";
 const IMPORT_FEEDBACK_MS = 2000;
 /// 反馈小字短驻时长(反馈兑出后 2.5s 自清,单槽后到换前)。
 const HINT_TTL_MS = 2500;
+/// 空闲收敛节拍(Task 15):30s 恒定档翻一次 refreshKey(不重置计时,
+/// 稳态节拍即可);focus/可见性回归即时翻——两路都只在本窗可见时生效。
+const REFRESH_IDLE_MS = 30000;
 
 /// 标题栏:chrome 面 + 发丝底缘,左题右钮(单行 40px,420px 窗宽不折行)。
 const titleBarStyle: CSSProperties = {
@@ -241,6 +247,10 @@ export default function ClipboardWindow() {
   /// 实时刷新节拍(Task 14):clipboard_changed 去抖合并后 +1,活动页
   /// 各自拉首页增量并入(mergeIncoming),不整拉。
   const [mergeTick, setMergeTick] = useState(0);
+  /// 有界收敛节拍(Task 15):focus/可见性回归 + 30s 空闲档 +1,活动页
+  /// 整拉(refreshKey 全量重拉路径)——远端删除无事件,增量层收不掉,
+  /// 本节拍保证开窗闲置也能收敛到远端真值(上界 30s;即时性归 mergeTick)。
+  const [refreshKey, setRefreshKey] = useState(0);
   /// 导入反馈小字(单槽;kind 定色)。
   const [importHint, setImportHint] = useState<{
     kind: "ok" | "muted" | "err";
@@ -304,6 +314,29 @@ export default function ClipboardWindow() {
       void un.then((u) => u());
     };
   }, [t]);
+
+  /// 有界收敛驱动(Task 15 carried fix):三路翻 refreshKey——①window
+  /// focus(含后台→前台);②visibilitychange 回到 visible(hidden→visible
+  /// 计一次;开窗首挂载两页自整拉,首拍无义但整拉幂等,无害);③30s 恒定
+  /// 档(不重置计时,稳态节拍;tick 内查 visibilityState,不可见不翻——
+  /// WebView2 隐藏窗省掉无谓拉取,回前台由①②即时补)。收口:卸载全清。
+  useEffect(() => {
+    const bump = (): void => setRefreshKey((k) => k + 1);
+    const onFocus = (): void => bump();
+    const onVisibility = (): void => {
+      if (document.visibilityState === "visible") bump();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") bump();
+    }, REFRESH_IDLE_MS);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearInterval(timer);
+    };
+  }, []);
 
   /// 热键唤起自听(V4-2 Task 12 carried fix):daemon Alt+Shift+V 拉起
   /// ui.exe --clipboard-page → 单实例回调转发 `daemon://open-clipboard`。
@@ -511,9 +544,14 @@ export default function ClipboardWindow() {
         </button>
       </div>
       {/* 当前页=叠卡(Task 12);历史页=过滤/搜索/分组列表(Task 13);
-          mergeTick=Task 14 实时节拍(两页签互斥渲染,只活动页在挂收拍) */}
+          mergeTick=Task 14 实时节拍(两页签互斥渲染,只活动页在挂收拍);
+          refreshKey=Task 15 有界收敛(整拉;远端删除/置顶 30s 内收敛) */}
       <div style={contentStyle} role="tabpanel">
-        {tab === "current" ? <CurrentPage mergeTick={mergeTick} /> : <HistoryPage mergeTick={mergeTick} />}
+        {tab === "current" ? (
+          <CurrentPage refreshKey={refreshKey} mergeTick={mergeTick} />
+        ) : (
+          <HistoryPage refreshKey={refreshKey} mergeTick={mergeTick} />
+        )}
       </div>
     </div>
   );
