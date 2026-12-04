@@ -74,10 +74,18 @@
   },
   "clipboardwin": {
     "title": "超级剪切板",
-    "settingsHint": "设置(即将上线)",
+    "settingsHint": "自动捕获设置",
     "close": "关闭",
     "tabCurrent": "当前",
-    "tabHistory": "历史"
+    "tabHistory": "历史",
+    "importBtn": "导入系统剪切板",
+    "importOk": "已导入",
+    "importNone": "剪切板无新内容",
+    "importFailed": "导入失败",
+    "captureLabel": "自动捕获",
+    "captureCaption": "关闭时仅停本机自动捕获,接收不受影响",
+    "captureLoadFailed": "读取设置失败",
+    "captureSetFailed": "设置失败"
   },
   "clipcur": {
     "cardHint": "{{count}} 张卡 · 滚轮翻面",

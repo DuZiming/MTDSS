@@ -7,8 +7,11 @@
 /// 卡组经 currentCards(纯函数)客户端再投影——Task 14 mergeIncoming 增量
 /// 合并后同一管道复原投影,合并语义与刷新语义共用一条路。设备名/点色取
 /// devices 快照(daemonDevices;失败降级:id 直显/中性点色,不挡卡组)。
-/// refreshKey prop:父级(Task 14 live updates)翻转即整单重拉,本页自管
-/// 翻面索引与确认在途态。
+/// refreshKey prop:父级翻转即整单重拉,本页自管翻面索引与确认在途态。
+/// mergeTick prop(Task 14):clipboard_changed 去抖节拍,本页拉 current
+/// 首页经 mergeIncoming 并入——不整拉,翻面索引/视态不动;新卡前置=最新
+/// 在顶(叠卡语义天然显新),devices 快照顺带刷新(失败不覆盖既有)。
+/// mergeTick 以挂载时刻值为初值(不追旧拍——换签重挂自整拉,冷拍无义)。
 ///
 /// 翻面:原生非 passive wheel 监听(React onWheel 根节点 passive 化,
 /// preventDefault 会失效)叠增量累计(触控板动量一条流翻一档,不逐事件
@@ -22,7 +25,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { useTranslation } from "react-i18next";
 
 import EntryCard from "./EntryCard";
-import { currentCards } from "../lib/clipboardui";
+import { currentCards, mergeIncoming } from "../lib/clipboardui";
 import { confirmEntry, listClipboard, type WireEntry } from "../lib/clipboardwire";
 import { daemonDevices } from "../lib/daemon";
 import type { DeviceInfo } from "../lib/derived";
@@ -160,7 +163,13 @@ const toastStyle: CSSProperties = {
 
 // ---------- 主件 ----------
 
-export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number }) {
+export default function CurrentPage({
+  refreshKey = 0,
+  mergeTick = 0,
+}: {
+  refreshKey?: number;
+  mergeTick?: number;
+}) {
   const { t } = useTranslation();
   /// 原始 entries(daemon current 投影;null=首拉中)→ 卡组客户端再投影
   /// (currentCards 幂等,Task 14 merge 后同管道复原投影)。
@@ -176,6 +185,8 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
 
   /// 首拉判位 ref:失败时无旧数据才落错误面;有旧数据静默保旧。
   const loadedRef = useRef(false);
+  /// 实时合并判位(初值=挂载时刻节拍:不追旧拍,换签重挂自整拉)。
+  const lastMergeRef = useRef(mergeTick);
   /// wheel 处理器读卡组长度用(ref 免重绑监听器)。
   const countRef = useRef(0);
   const stackRef = useRef<HTMLDivElement | null>(null);
@@ -231,6 +242,31 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
   useEffect(() => {
     void reload();
   }, [reload, refreshKey]);
+
+  /// 实时合并(Task 14,Review Focus 5):父级收 clipboard_changed 去抖
+  /// 翻 mergeTick,本页拉 current 首页 mergeIncoming 并入——**不整拉**,
+  /// entries 原位更新,卡组经 currentCards 同一管道复原投影(useMemo 随
+  /// entries 重算);翻面索引不动(新卡前置=最新在顶,叠卡语义天然显新;
+  /// 深翻位随前置右移一格,可接受的稳定序代价,不主动追平)。合并拉取
+  /// 失败静默保旧(与 reload 失败同口径);devices 快照顺带刷新(失败不
+  /// 覆盖既有命名)。无互斥闸:与确 定后的 reload 并发时,谁后到谁覆盖,
+  /// 两者都取自服务端新态,收敛一致。
+  useEffect(() => {
+    if (mergeTick === lastMergeRef.current) return;
+    lastMergeRef.current = mergeTick;
+    void listClipboard("current")
+      .then((page) => {
+        setEntries((prev) => (prev == null ? page.entries : mergeIncoming(prev, page.entries)));
+        setNow(Date.now());
+        return daemonDevices().catch(() => null);
+      })
+      .then((devs) => {
+        if (devs != null) setDevices(devs.devices);
+      })
+      .catch(() => {
+        // 增量拉取失败静默:已有卡面保旧,下一事件/整拉自愈
+      });
+  }, [mergeTick]);
 
   /// 卡组长度镜像(effect 同步,不在渲染期写 ref);wheel 处理器事件期读。
   useEffect(() => {

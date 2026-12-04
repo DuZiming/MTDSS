@@ -1,6 +1,8 @@
 /// 剪切板 UI 纯逻辑钉板(V4-2 Task 12):currentCards(每 last_device 最
 /// 新一张+整体降序+双 tie-break)/ relTime(五档边界)/ entrySubtitle
-/// (文字字数/文件个数+人读大小,截断附已收录比)/ kindText。
+/// (文字字数/文件个数+人读大小,截断附已收录比)/ kindText。Task 14 增
+/// mergeIncoming(clipboard_changed 增量合并:新条前置/既有原位更新/
+/// 缺席保序/纯函数)。
 /// zh 文案单源于 clipboardui.ts 本文件(filetype.ts 同款裁定);UI 只渲染。
 /// 设备徽章点色/名不在此钉:色=64 色板 deviceColorMap(favorites.test.ts
 /// 已逐字节钉),名=devices 快照投影。手法沿 clipkeys.test.ts(纯逻辑
@@ -15,6 +17,7 @@ import {
   groupByDay,
   humanSize,
   kindText,
+  mergeIncoming,
   relTime,
 } from "./clipboardui";
 
@@ -281,5 +284,74 @@ describe("groupByDay(本地日历日分组:今天/昨天/YYYY-MM-DD)", () => {
     expect(g).toHaveLength(1);
     expect(g[0].label).toBe("昨天");
     expect(g[0].entries.map((e) => e.id)).toEqual(["z", "a", "m"]);
+  });
+});
+
+describe("mergeIncoming(增量合并:新条前置/既有原位更新/缺席保序;Task 14)", () => {
+  const old1 = ent({ id: "o1", kind: "text", last_copied_ms: 100, chars: 3 });
+  const old2 = ent({ id: "o2", kind: "text", last_copied_ms: 200, chars: 4 });
+  const old3 = ent({ id: "o3", kind: "text", last_copied_ms: 300, chars: 5 });
+
+  it("新条前置:不在旧表的 id 按入流序补在最前", () => {
+    const n1 = ent({ id: "n1", kind: "text", last_copied_ms: 400 });
+    const n2 = ent({ id: "n2", kind: "text", last_copied_ms: 500 });
+    const out = mergeIncoming([old1, old2, old3], [n1, n2]);
+    expect(out.map((e) => e.id)).toEqual(["n1", "n2", "o1", "o2", "o3"]);
+  });
+
+  it("既有条原位更新:位置不动,字段整体换成入流版", () => {
+    const upd2 = ent({ id: "o2", kind: "text", last_copied_ms: 999, chars: 42, last_device: "pc-b" });
+    const out = mergeIncoming([old1, old2, old3], [upd2]);
+    expect(out.map((e) => e.id)).toEqual(["o1", "o2", "o3"]); // 次序不动
+    expect(out[1].chars).toBe(42); // 字段已换
+    expect(out[1].last_copied_ms).toBe(999);
+    expect(out[1].last_device).toBe("pc-b");
+    expect(out[1]).toBe(upd2); // 整对象置换(引用即入流条)
+  });
+
+  it("入流缺席的旧条保序不动;混合批(新+更+缺席)一次到位", () => {
+    const n1 = ent({ id: "n1", kind: "text", last_copied_ms: 400 });
+    const upd3 = ent({ id: "o3", kind: "text", last_copied_ms: 888, chars: 9 });
+    const out = mergeIncoming([old1, old2, old3], [n1, upd3]);
+    expect(out.map((e) => e.id)).toEqual(["n1", "o1", "o2", "o3"]);
+    expect(out[3].chars).toBe(9);
+  });
+
+  it("纯函数:两入参数组与旧条对象都不被改写,返回新数组", () => {
+    const olds = [old1, old2];
+    const inc = [ent({ id: "n1", kind: "text" }), ent({ id: "o1", kind: "text", chars: 77 })];
+    const out = mergeIncoming(olds, inc);
+    expect(out).not.toBe(olds);
+    expect(olds.map((e) => e.id)).toEqual(["o1", "o2"]); // 旧表不动
+    expect(old1.chars).toBe(3); // 旧条对象不被覆写(原位更新=换引用)
+    expect(inc.map((e) => e.id)).toEqual(["n1", "o1"]); // 入流不动
+  });
+
+  it("空入流:旧表原样复制(次序与引用保持)", () => {
+    const olds = [old1, old2];
+    const out = mergeIncoming(olds, []);
+    expect(out.map((e) => e.id)).toEqual(["o1", "o2"]);
+    expect(out[0]).toBe(old1);
+    expect(out).not.toBe(olds);
+  });
+
+  it("空旧表:入流序直出(首拉为空表的冷启面)", () => {
+    const n1 = ent({ id: "n1", kind: "text" });
+    const n2 = ent({ id: "n2", kind: "text" });
+    const out = mergeIncoming([], [n1, n2]);
+    expect(out.map((e) => e.id)).toEqual(["n1", "n2"]);
+  });
+
+  it("双侧皆空 → 空数组", () => {
+    expect(mergeIncoming([], [])).toEqual([]);
+  });
+
+  it("入流内重复 id:去重只前置一次(位置取首见,字段末见胜)", () => {
+    const dupA = ent({ id: "n1", kind: "text", chars: 1 });
+    const dupB = ent({ id: "n1", kind: "text", chars: 2 });
+    const n2 = ent({ id: "n2", kind: "text", chars: 3 });
+    const out = mergeIncoming([], [dupA, n2, dupB]);
+    expect(out.map((e) => e.id)).toEqual(["n1", "n2"]); // 前置一次
+    expect(out[0].chars).toBe(2); // 末见胜
   });
 });

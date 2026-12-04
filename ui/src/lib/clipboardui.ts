@@ -7,6 +7,40 @@
 /// 由页面装配后下发。
 import type { ClipFilter, WireEntry } from "./clipboardwire";
 
+// ---------- 增量合并(V4-2 Task 14,Review Focus 5) ----------
+
+/// clipboard_changed 增量合并(纯函数,单测钉死):push 到达后页面只拉
+/// 首页增量并经本函数并入已载列表,**不整表重拉**——滚动位置/展开行/叠卡
+/// 翻面等本地视态因此不被重置(spec「窗口开着时 push 到达:列表前置新条
+/// 目,不重置滚动/选中」)。
+/// - 新 id(旧表没有):**前置**在最前,次序=入流序(最新事件排最前,
+///   与 daemon 降序列表同向);
+/// - 既有 id:**原位更新**——位置取旧表位置,字段整体置换为入流条
+///   (daemon 投影权威;旧条对象不被覆写,是换引用非改写);
+/// - 入流缺席的旧条:保序不动(合并只增更不删——首页增量拉取覆盖不到
+///   深处分页,缺席≠已删,远端墓碑的可见化走既有整拉路:换签/换 q/
+///   确 定后 reload);
+/// - 入流内重复 id(防御,daemon hash 去重后不该出现):去重只前置一次,
+///   位置取首见、字段末见胜;
+/// - 返回新数组,两入参(与其元素)都不被改写。
+export function mergeIncoming(
+  oldList: WireEntry[],
+  incoming: WireEntry[],
+): WireEntry[] {
+  const byId = new Map<string, WireEntry>();
+  const firstSeen: string[] = [];
+  for (const e of incoming) {
+    if (!byId.has(e.id)) firstSeen.push(e.id);
+    byId.set(e.id, e); // 重复 id:末见覆盖(字段末见胜)
+  }
+  const oldIds = new Set(oldList.map((e) => e.id));
+  const fresh = firstSeen
+    .filter((id) => !oldIds.has(id))
+    .map((id) => byId.get(id) as WireEntry);
+  const carried = oldList.map((e) => byId.get(e.id) ?? e);
+  return [...fresh, ...carried];
+}
+
 // ---------- 当前页叠卡投影 ----------
 
 /// 当前页卡片(spec §5):每 `last_device` 取 `last_copied_ms` 最新一条

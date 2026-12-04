@@ -25,6 +25,15 @@
 /// refreshKey 触发的后台刷新不回顶(不扰阅读)。全文 getEntry 仅对
 /// text_truncated 条目发(非截断 list 页 text 即全文),模块级 FIFO 缓存
 /// 帽 50(EntryCard thumbCache 同炉:成功才长驻,展开往返不重取)。
+/// 实时合并(Task 14,Review Focus 5):clipboard_changed 去抖节拍
+/// mergeTick → 以**当前 q** 拉首页增量 mergeIncoming 并入——不整拉、不
+/// 回顶、不收展开(expandedId 按 id,原位更新不破)。头插楔子的解:新
+/// 条前置立即可见;位置游标按原始页长推进的语义天然容忍头插(窗内重影
+/// 由展示层去重吞、窗后新条照收,T13 注)。参与同一 busy/seq 闸:整拉/
+/// 续载在途时**不消耗节拍**(在途操作落地后 effect 重跑再并,事件不丢),
+/// 合并自身在途挡续载(两路 setEntries 互斥)。远端删除不做活体摘除
+/// (首页增量覆盖不到深处分页,缺席≠已删——mergeIncoming 注;墓碑可见
+/// 化走既有整拉路:换签/换 q/确 定)。
 import {
   useCallback,
   useEffect,
@@ -47,7 +56,7 @@ import {
   type ClipFilter,
   type WireEntry,
 } from "../lib/clipboardwire";
-import { entrySubtitle, filterEntries, groupByDay, humanSize, relTime } from "../lib/clipboardui";
+import { entrySubtitle, filterEntries, groupByDay, humanSize, mergeIncoming, relTime } from "../lib/clipboardui";
 import { daemonDevices } from "../lib/daemon";
 import type { DeviceInfo } from "../lib/derived";
 import { deviceColorMap } from "../lib/favorites";
@@ -636,7 +645,13 @@ function HistoryRow({
 
 // ---------- 主件 ----------
 
-export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number }) {
+export default function HistoryPage({
+  refreshKey = 0,
+  mergeTick = 0,
+}: {
+  refreshKey?: number;
+  mergeTick?: number;
+}) {
   const { t } = useTranslation();
   /// 原始 entries(daemon history 投影,降序;null=首拉中)→ kind 片客户端
   /// 过滤 → 按天分组。total=daemon 过滤后计数(q 面,kind 片不作用)。
@@ -675,6 +690,8 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
   const loadedRef = useRef(false);
   /// 回顶判据:上次装载的 q(refreshKey/确 定重拉同 q 不回顶)。
   const lastQRef = useRef<string | null>(null);
+  /// 实时合并判位(初值=挂载时刻节拍:不追旧拍,换签重挂自整拉)。
+  const lastMergeRef = useRef(mergeTick);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   /// kind 片客户端过滤(q 恒传 "",理由见模块注钉面)。
@@ -779,6 +796,35 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
   useEffect(() => {
     void reload();
   }, [reload, refreshKey]);
+
+  /// 实时合并(Task 14,Review Focus 5):节拍到来时以**当前 q** 拉首页
+  /// 增量并入(mergeIncoming:新条前置/既有原位更新/缺席保序)——不整
+  /// 拉、不回顶、不收展开,total 重读自拉取页(footer 计数随真)。与整
+  /// 拉/续载共闸防并发互踩:busyRef 在途(整拉/续载/前拍合并)时**不消
+  /// 耗节拍**也不发请求——在途操作落地(entries/total 变更)后本 effect
+  /// 重跑,未消耗节拍照并,事件不丢;合并发请求自身持 busyRef+seq(过期
+  /// 回应丢弃,与 reload/loadMore 同纪律),续载被闸则下轮滚动重试。
+  /// setEntries 函数式( prev 未决也能安全并入);失败静默保旧。
+  useEffect(() => {
+    if (mergeTick === lastMergeRef.current) return; // 节拍已消费
+    if (busyRef.current || entries == null) return; // 在途/未首拉:节拍留待重跑
+    lastMergeRef.current = mergeTick;
+    const my = ++seqRef.current;
+    busyRef.current = true;
+    void listClipboard("history", "all", q, 0, CLIP_LIST_DEFAULT_LIMIT)
+      .then((page) => {
+        if (my !== seqRef.current) return; // 过期回应丢弃
+        setEntries((prev) => (prev == null ? page.entries : mergeIncoming(prev, page.entries)));
+        setTotal(page.total);
+        setNow(Date.now());
+      })
+      .catch(() => {
+        // 增量拉取失败静默:已载面不动,下一事件/整拉自愈
+      })
+      .finally(() => {
+        if (my === seqRef.current) busyRef.current = false;
+      });
+  }, [mergeTick, q, entries]);
 
   /// 搜索去抖(尾沿 300ms):停键才落 effective q → reload 依 q 身份重拉。
   useEffect(() => {
