@@ -85,7 +85,9 @@ pub(crate) struct ClipboardStore {
     inner: Mutex<StoreInner>,
     /// 写线程邮槽(Dirty/Flush)。
     tx: Sender<WriteMsg>,
-    /// 写线程成功落盘计数(测试缝:去抖合并断言面,生产零负担)。
+    /// 写线程成功落盘计数(测试缝:去抖合并断言面,生产零负担——仅
+    /// 测试构建消费,模块豁免摘除后的窄留因)。
+    #[cfg_attr(not(test), allow(dead_code))]
     writes: Arc<AtomicU64>,
     /// 数据根(home)。
     home: PathBuf,
