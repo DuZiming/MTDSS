@@ -32,7 +32,7 @@
 **文字条目**:`{ id=sha256(utf8 内容), kind=text, content, chars, origin_device, last_device, last_copied_ms, origin_ms }`
 **文件条目**:`{ id=sha256(origin_device|路径表|size|mtime), kind=files, files:[{path,name,size,mtime}] ≤64 项, thumbs:[blob 引用] ≤4 张, total_size, origin_device, last_device, last_copied_ms, origin_ms }`
 - **origin_device(不可变)=路径坐标系设备=拉取目标**:Explorer 复制=本机;in-Synshu 浏览远端 Ctrl+C=被浏览的远端设备(条目在操作端创建,但路径属于源)。置顶/确定只改 `last_device`,origin_device 永不迁移;源文件事后被删/移动=拉取失败落空+toast(同源离线口径)
-- 缩略图由**条目创建端**生成(本机文件=IShellItemImageFactory 即 V4-1 源端路径;in-Synshu 远端复制=经既有 thumb op 从 origin_device 取),**blob 文件存储**(`{home}/clipboard-thumbs/`,条目持引用;单张 ≤256px/≤64KB),随同步走——历史自包含,源端离线/条目退役后封面仍可见;>4 文件显示「+N」
+- 缩略图由**条目创建端**生成(本机文件=IShellItemImageFactory 即 V4-1 源端路径;in-Synshu 远端复制=经既有 thumb op 从 origin_device 取),**本地=blob 文件存储**(`{home}/clipboard-thumbs/`,条目持本地引用;单张 ≤256px/≤64KB);**线上同步载荷=真实 JPEG 字节**(blob 引用绝不跨线,接收端落自家 blob 后本地引用)——历史自包含,源端离线/条目退役后封面仍可见;>4 文件显示「+N」
 - **单条目文件数上限 64**:Explorer 复制上万文件的场景收录前 64 个,卡片/展开面显示「已收录 64 / 共 N」截断可见;未收录项不参与粘贴(传输侧截断先例)
 - **归属**:`last_device`=最近一次「放进去」的设备(捕获或确定置顶);置顶后条目挂确定者名下,原设备卡片回退其上一条——各端视图一致
 **墓碑**:`{ id, deleted_ms, deleted_by }`
