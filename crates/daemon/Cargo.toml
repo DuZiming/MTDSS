@@ -93,6 +93,20 @@ windows-sys = { version = "0.59", features = [
     # HEIC 转码面(V4-1 T6):libheif.dll 运行时动态加载
     # (LoadLibraryW/GetProcAddress;仅 heic feature 代码消费,常开零负担)
     "Win32_System_LibraryLoader",
+    # 剪切板消息窗(V4-2 T9):DataExchange = OpenClipboard/Get·Set·
+    # EmptyClipboard/IsClipboardFormatAvailable/Add·RemoveClipboardFormat
+    # Listener/GetClipboardSequenceNumber(WM_CLIPBOARDUPDATE/WM_RENDERFORMAT
+    # 常量在 WindowsAndMessaging);Memory = GlobalAlloc/Lock/Unlock/Size;
+    # Ole = CF_HDROP/CF_UNICODETEXT;Shell = DROPFILES/HDROP(CF_HDROP 路径
+    # 表解析);Gdi = WNDCLASSW.hbrBackground 字段类型路径(注册消息窗类)。
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    # 热键面(V4-2 T9):RegisterHotKey/UnregisterHotKey 与
+    # MOD_ALT/MOD_SHIFT/MOD_NOREPEAT(WM_HOTKEY 常量在 WindowsAndMessaging)
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 # 托盘/自启测试直读 HKCU Run 键(集成测试是独立 crate,须自带 dev-dep)

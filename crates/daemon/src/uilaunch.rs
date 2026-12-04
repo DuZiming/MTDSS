@@ -119,6 +119,18 @@ pub fn open_update_window() {
     spawn_ui(&["--update-page"]);
 }
 
+/// 拉起剪切板页(V4-2 T9:daemon Alt+Shift+V 热键的 WM_HOTKEY 臂):
+/// 同守卫、同发现序,ui 带 `--clipboard-page` 参数(Task 11 落 ui 侧
+/// 参数接收端;现行 ui 构建对该参数惰性——冷启动标记与单实例回调都只
+/// 点名 `--update-page`,带本参数二次启动仅唤起聚焦既有主窗)。
+pub fn open_clipboard_page() {
+    if !launch_allowed(&mtdss_ipc::mtdss_home()) {
+        tracing::warn!("更新进行中,暂不打开剪切板窗口");
+        return;
+    }
+    spawn_ui(&["--clipboard-page"]);
+}
+
 /// 后台 spawn ui(共用本体):args 原样透传;Windows 加 CREATE_NO_WINDOW
 /// (debug 构建的 ui 是控制台子系统,不加会闪控制台窗;对 release 无害);
 /// 失败仅 warn。

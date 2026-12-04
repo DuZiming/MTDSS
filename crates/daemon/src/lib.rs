@@ -98,6 +98,13 @@ pub mod update;
 pub mod tray;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod uilaunch;
+// 剪切板消息窗(V4-2 T9,仅 Windows):WM_CLIPBOARDUPDATE 自动捕获(
+// seq 去重 + 自写防回声)+ Alt+Shift+V 热键拉剪切板页 + CF_HDROP 延迟
+// 渲染壳(WM_RENDERFORMAT,Task 10 挂真渲染体)。命令缝消费面:
+// state.clip_cmd_take 恰一次领取(Task 7 单槽);启动随托盘同门
+// (opts.tray,见 start_inner 注)。
+#[cfg(windows)]
+mod clipwin;
 
 use anyhow::{bail, Context, Result};
 use mtdss_ipc::{socket_path, Dispatcher, EventFrame, IpcClient};
@@ -672,6 +679,19 @@ impl Daemon {
                 Err(err) => {
                     tracing::warn!(error = format!("{err:#}"), "托盘启动失败,以无托盘模式继续");
                 }
+            }
+            // 剪切板消息窗(V4-2 T9):与托盘同门(opts.tray)。恰一次
+            // 领取 clip_cmd 接收端(单槽;false = 已领走)并起专属消息窗
+            // 线程(WM_CLIPBOARDUPDATE 捕获/seq 防回声/Alt+Shift+V 热键/
+            // 延迟渲染壳)。不设无条件:测试 daemon(e2e opts 恒
+            // tray:false)不得长消息窗/抢热键/**真写系统剪贴板**(SetText
+            // /CaptureNow 碰测试机真实剪贴板——仓库纪律是测试零机器副
+            // 作用,上方 #[cfg(not(test))] 注册表清扫同款顾虑);生产
+            // --no-tray 即 headless 形态,交互面(托盘/热键/捕获窗)一并
+            // 缺席,捕获默认关(settings §1#12),api 七臂命令缓冲/满弃
+            // 无害空转(T7 cmd 注)。
+            if !clipwin::start(state.clone()) {
+                tracing::debug!("clipwin 接收端已被领走,跳过重复启动");
             }
         }
         #[cfg(not(windows))]
