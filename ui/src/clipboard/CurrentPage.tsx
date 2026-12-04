@@ -34,9 +34,13 @@ const PEEK_STEP = 12;
 const MAX_PEEK = 4;
 const PEEK_RESERVE = PEEK_STEP * MAX_PEEK;
 
-/// 滚轮翻一档的增量阈值(dpi/ notch 折算:一格 notch ≈100,触控板单事件
-/// 常 1-20;累计过阈翻一档并清零,动量流自然限速)。
+/// 滚轮翻面语义(单手势单档,评审 F2):
+/// - 静默间隔 >QUIET_WHEEL_MS 无滚轮事件 = 新手势(重置累计与单翻闩);
+/// - 同手势内累计过 WHEEL_STEP 只翻一档并闩住,动量长尾(触控板一滑
+///   连发数百 px/数十事件)被闩吞掉,不再一路翻到底;
+/// - 鼠标一格 notch(事件 ≈100px、间隔通常 >静默窗)仍一格一翻。
 const WHEEL_STEP = 24;
+const QUIET_WHEEL_MS = 160;
 
 /// 窗内小 toast / 内联错误自清时长(确认成功回执短驻;错误行稍长)。
 const TOAST_TTL_MS = 2000;
@@ -175,14 +179,18 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
   /// wheel 处理器读卡组长度用(ref 免重绑监听器)。
   const countRef = useRef(0);
   const stackRef = useRef<HTMLDivElement | null>(null);
+  /// 滚轮手势态(累计增量/单翻闩/末事件时刻,performance.now 单调)。
   const accRef = useRef(0);
+  const latchRef = useRef(false);
+  const lastWheelRef = useRef(0);
 
   const cards = useMemo(() => (entries != null ? currentCards(entries) : null), [entries]);
   /// 翻面索引渲染期钳制(卡组缩水/重拉后不悬空)。
   const idx = cards != null && cards.length > 0 ? Math.min(flip, cards.length - 1) : 0;
-  /// 卡组在场布尔(wheel 监听绑定的 effect 键;装载分支里 stackRef 尚空,
-  /// 挂载即绑会扑空,须待叠卡分支上屏后绑)。
-  const cardsPresent = cards != null;
+  /// 叠卡上屏布尔(wheel 监听绑定的 effect 键):装载/错误/**空态**分支
+  /// stack 都不在场(ref 空)——空→复填后 effect 须重跑重绑(评审 F3,
+  /// 仅判 cards != null 会漏空态回填)。
+  const stackMounted = cards != null && cards.length > 0;
 
   /// 设备名/点色投影(devices 快照失败 → null,卡面回退 id/中性点)。
   const nameById = useMemo(() => {
@@ -230,11 +238,13 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
   }, [cards]);
 
   /// 滚轮翻面(原生非 passive;React 根面 wheel 监听 passive 化,
-  /// preventDefault 会失效——翻面绝不滚动壳页)。增量累计过阈翻一档,
-  /// 首尾钳制;0/1 张卡不响应。仅动本地索引,零剪贴板侧效应。依赖
-  /// cardsPresent:装载/错误分支上 stackRef 为空,叠卡上屏后才绑得上。
+  /// preventDefault 会失效——翻面绝不滚动壳页)。单手势单档(见
+  /// QUIET_WHEEL_MS 注):静默间隔开新手势,同手势累计过阈只翻一档并闩,
+  /// 动量长尾不连翻;首尾钳制;≤1 张卡不响应。仅动本地索引,零剪贴板
+  /// 侧效应。依赖 stackMounted:装载/错误/空态分支 stack 不上屏,空→
+  /// 复填(及装载→上屏)后 effect 重跑重绑(评审 F3)。
   useEffect(() => {
-    if (!cardsPresent) return;
+    if (!stackMounted) return;
     const el = stackRef.current;
     if (el == null) return;
     const onWheel = (e: WheelEvent): void => {
@@ -243,15 +253,21 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
       const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
       if (d === 0) return;
       e.preventDefault();
+      const now = performance.now();
+      if (now - lastWheelRef.current > QUIET_WHEEL_MS) {
+        accRef.current = 0; // 静默间隔 = 新手势:重置累计与单翻闩
+        latchRef.current = false;
+      }
+      lastWheelRef.current = now;
       accRef.current += d;
-      if (Math.abs(accRef.current) < WHEEL_STEP) return;
-      const dir = accRef.current > 0 ? 1 : -1;
+      if (latchRef.current || Math.abs(accRef.current) < WHEEL_STEP) return;
+      latchRef.current = true; // 本手势已翻:吞后续动量
       accRef.current = 0;
-      setFlip((i) => Math.min(n - 1, Math.max(0, i + dir)));
+      setFlip((i) => Math.min(n - 1, Math.max(0, i + (d > 0 ? 1 : -1))));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [cardsPresent]);
+  }, [stackMounted]);
 
   /// toast / 内联错误自清(短驻回执,不堆叠——单槽后到换前)。
   useEffect(() => {
@@ -317,6 +333,7 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
     <div style={rootStyle}>
       <div style={stackStyle} ref={stackRef}>
         {cards.map((e, j) => {
+          if (j < idx) return null; // 已翻过的新卡:全遮无交互,不进 DOM(评审 M②)
           const isTop = j === idx;
           const step = Math.min(Math.max(j - idx, 0), MAX_PEEK);
           const badge = badgeOf(e.last_device);

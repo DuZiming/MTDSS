@@ -34,19 +34,31 @@ function tintVar(tint: FileTypeTintKey): string {
 
 // ---------- 缩略图懒取(会话级模块缓存) ----------
 
-/// 缓存(模块级,key=`${id}:${index}`):值 = dataURL 或 null(取失败)。
-/// 缩略图按 (id,index) 不可变(blob 引用计数在 daemon 侧),无失效面;
-/// 并发去重同 Promise。体量:每张几 KB base64 × 条目数×≤4,会话窗自清。
+/// 缓存上界(FIFO 修剪):长驻窗面不再无界——400 键 ≈ 每张几 KB base64
+/// 共约 1-2 MB,窗口常开也不累积超此;Map 迭代序=插入序,删最旧即可。
+const THUMB_CACHE_CAP = 400;
+
+/// 缓存(模块级,key=`${id}:${index}`):值 = dataURL 的在途/已决 Promise。
+/// **同步入缓**——并发调用共享同一 Promise,天然去重;**失败即出缓**
+/// (catch 内 delete):瞬时 daemon 抖动不毒化格位,后续渲染重试,成功
+/// 才长驻(缩略图按 (id,index) 不可变,成功缓存无失效面)。
 const thumbCache = new Map<string, Promise<string | null>>();
 
 function fetchThumb(id: string, index: number): Promise<string | null> {
   const key = `${id}:${index}`;
-  let p = thumbCache.get(key);
-  if (p == null) {
-    p = getThumb(id, index)
-      .then((r) => `data:image/jpeg;base64,${r.jpeg_b64}`)
-      .catch(() => null);
-    thumbCache.set(key, p);
+  const hit = thumbCache.get(key);
+  if (hit != null) return hit;
+  const p = getThumb(id, index)
+    .then((r) => `data:image/jpeg;base64,${r.jpeg_b64}`)
+    .catch(() => {
+      thumbCache.delete(key); // 失败不缓存:出格位,下次渲染重试
+      return null;
+    });
+  thumbCache.set(key, p);
+  while (thumbCache.size > THUMB_CACHE_CAP) {
+    const oldest = thumbCache.keys().next().value;
+    if (oldest == null || oldest === key) break; // 自卫:不删本请求
+    thumbCache.delete(oldest);
   }
   return p;
 }
