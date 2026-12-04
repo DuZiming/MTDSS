@@ -161,8 +161,10 @@ message DataEnd   { uint64 stream_id = 1; }
 // DataChunk——DataChunk.data = 恰一个编码后的 ClipboardBatch,故响应侧
 // 20 恒无独立号。
 // 条目语义(元数据小条目同步,真件字节永不随同步走):last_copied_ms/
-// origin_ms = Unix 毫秒;thumbs = blob 文件名(存 {home}/clipboard-thumbs/,
-// 引用计数清理在 store 侧);mtime 同上方三组共用语义(缺省 0 = 不可得)。
+// origin_ms = Unix 毫秒;thumbs = 线上真实 JPEG 字节(≤4 张,≤64KB/张;
+// 本地 blob 引用(ThumbRef.file)是各设备本地存储事,绝不跨线,接收端
+// 落自家 {home}/clipboard-thumbs/ 后本地引用);mtime 同上方三组共用语义
+// (缺省 0 = 不可得)。
 message ClipboardDigest { }
 message ClipboardDigestResp {
   uint32 count = 1;               // 条目数(历史帽 1000,uint32 足够)
@@ -185,7 +187,7 @@ message ClipboardEntry {
   string text = 3;                // 文字条目全文(≤1 MiB);文件条目恒空
   uint32 chars = 4;               // 文字字符数(UI 预览行原料)
   repeated ClipboardFile files = 5;   // 文件条目(≤64 文件)
-  repeated string thumbs = 6;     // blob 文件名(≤4 张;文字条目恒空)
+  repeated bytes thumbs = 6;      // 真实 JPEG 字节(≤4 张,≤64KB/张;文字条目恒空)
   uint64 total_size = 7;          // 文件字节合计(UI 汇总行)
   string origin_device = 8;       // 拉取目标=origin_device(不可变)
   string last_device = 9;         // 置顶只翻此字段

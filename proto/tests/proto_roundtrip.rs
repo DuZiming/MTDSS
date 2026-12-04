@@ -377,8 +377,9 @@ fn ctrl_stream_data_frames_roundtrip() {
 // digest 握手概要指纹(count/fold/max_last_copied_ms)逐字段保真。
 
 /// 剪切板三变体:digest 握手(空体+概要指纹)、push 增量(文字条目+文件
-/// 条目+墓碑逐字段相等)。编号 19/20/21(req)与 19/21(resp)的映射在此
-/// 钉面(fetch 响应复用流式帧 14/17/18,无独立号)。
+/// 条目+墓碑逐字段相等)、fetch(空体)+ClipboardBatch 往返。编号 19/20/21
+/// (req)与 19/21(resp)的映射由 proto 源钉死,本往返钉消息形状(fetch
+/// 响应复用流式帧 14/17/18,无独立号)。
 #[test]
 fn clipboard_roundtrip() {
     // digest 握手:空体请求 → 概要指纹响应
@@ -409,6 +410,44 @@ fn clipboard_roundtrip() {
         }
         other => panic!("expected clipboard_digest_resp, got {other:?}"),
     }
+    // fetch 全量:空体请求(变体 20)→ 响应侧复用流式帧序(无独立号),
+    // 批载体 ClipboardBatch{entries, tombstones} 本体往返保真
+    let req = CtrlRequest {
+        version: mtdss_proto::CTRL_VERSION,
+        body: Some(ctrl_request::Body::ClipboardFetch(ClipboardFetch {})),
+    };
+    let back = CtrlRequest::decode(req.encode_to_vec().as_slice()).unwrap();
+    match back.body {
+        Some(ctrl_request::Body::ClipboardFetch(_)) => {}
+        other => panic!("expected clipboard_fetch, got {other:?}"),
+    }
+    let batch = ClipboardBatch {
+        entries: vec![ClipboardEntry {
+            id: "d".repeat(64),
+            is_files: false,
+            text: "契约 全量".into(),
+            chars: 5,
+            files: vec![],
+            thumbs: vec![],
+            total_size: 15,
+            origin_device: "dev-a".into(),
+            last_device: "dev-a".into(),
+            last_copied_ms: 1_760_000_300_000,
+            origin_ms: 1_760_000_300_000,
+        }],
+        tombstones: vec![ClipboardTombstone {
+            id: "e".repeat(64),
+            deleted_ms: 1_760_000_400_000,
+            deleted_by: "dev-b".into(),
+        }],
+    };
+    let back = ClipboardBatch::decode(batch.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(back.entries.len(), 1);
+    assert_eq!(back.entries[0].id, "d".repeat(64));
+    assert_eq!(back.entries[0].text, "契约 全量");
+    assert_eq!(back.tombstones.len(), 1);
+    assert_eq!(back.tombstones[0].id, "e".repeat(64));
+    assert_eq!(back.tombstones[0].deleted_by, "dev-b");
     // push 增量:文字条目 + 文件条目 + 墓碑(单帧小消息)
     let push = ClipboardPush {
         entries: vec![
@@ -419,7 +458,7 @@ fn clipboard_roundtrip() {
                 chars: 9,
                 files: vec![],
                 thumbs: vec![],
-                total_size: 30, // UTF-8 字节面(3 中文×3 字节 + 空格)
+                total_size: 23, // UTF-8 字节面(7 中文×3 + 2 空格)
                 origin_device: "dev-a".into(),
                 last_device: "dev-b".into(), // 置顶翻 last_device,origin 不动
                 last_copied_ms: 1_760_000_000_000,
@@ -444,7 +483,10 @@ fn clipboard_roundtrip() {
                         mtime: 0, // 缺省形:桥条目无 mtime
                     },
                 ],
-                thumbs: vec!["thumb-0.jpg".into()],
+                thumbs: vec![
+                    b"\xff\xd8fake-jpeg-0".to_vec(), // 线上=真实 JPEG 字节
+                    b"\xff\xd8fake-jpeg-1".to_vec(),
+                ],
                 total_size: 4104,
                 origin_device: "dev-a".into(),
                 last_device: "dev-a".into(),
@@ -473,7 +515,7 @@ fn clipboard_roundtrip() {
             assert_eq!(t.chars, 9);
             assert!(t.files.is_empty());
             assert!(t.thumbs.is_empty());
-            assert_eq!(t.total_size, 30);
+            assert_eq!(t.total_size, 23);
             assert_eq!(t.origin_device, "dev-a");
             assert_eq!(t.last_device, "dev-b");
             assert_eq!(t.last_copied_ms, 1_760_000_000_000);
@@ -489,8 +531,18 @@ fn clipboard_roundtrip() {
             assert_eq!(f.files[0].size, 4096);
             assert_eq!(f.files[0].mtime, 1_760_000_000_000);
             assert_eq!(f.files[1].mtime, 0, "mtime 缺省形必须可解且 =0");
-            assert_eq!(f.thumbs, vec!["thumb-0.jpg".to_string()]);
+            assert_eq!(
+                f.thumbs,
+                vec![
+                    b"\xff\xd8fake-jpeg-0".to_vec(),
+                    b"\xff\xd8fake-jpeg-1".to_vec()
+                ],
+                "缩略图=真实 JPEG 字节逐张保真"
+            );
             assert_eq!(f.total_size, 4104);
+            assert_eq!(f.origin_device, "dev-a");
+            assert_eq!(f.last_device, "dev-a");
+            assert_eq!(f.last_copied_ms, 1_760_000_100_000);
             assert_eq!(f.origin_ms, 1_760_000_100_000);
             assert_eq!(p.tombstones.len(), 1);
             let tb = &p.tombstones[0];
