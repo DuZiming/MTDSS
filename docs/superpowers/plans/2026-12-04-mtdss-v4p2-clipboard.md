@@ -158,7 +158,7 @@
 
 **Interfaces:**
 - Produces(api.rs 各 fn,JSON 契约钉死):
-  - `clipboard.list {tab:"current"|"history", filter:"all"|"text"|"files", q:string, offset, limit}` → `{entries:[{id,kind:"text"|"files",text?,chars,files:[{name,size}],total_size,origin_device,last_device,last_copied_ms,thumbs_n,truncated_total?}], total}`(tab=current=每 last_device 最新一条投影;truncated_total=截断可见面,未截断缺省)
+  - `clipboard.list {tab:"current"|"history", filter:"all"|"text"|"files", q:string, offset, limit}` → `{entries:[{id,kind:"text"|"files",text?(**预览帽 4KiB,char 边界安全,text_truncated? 为真时截断),chars,files:[{name,size}],total_size,origin_device,last_device,last_copied_ms,thumbs_n,truncated_total?}], total}`(tab=current=每 last_device 最新一条投影;truncated_total=截断可见面,未截断缺省;**T7 评审裁定(T8 落地):全文经新增 `clipboard.get {id}` 臂按需拉取,展开行消费**)
   - `clipboard.thumb {id, index}` → `{jpeg_b64}`
   - `clipboard.confirm {id}` → `{ok:true}`(文字=写系统剪切板+置顶;文件=挂延迟渲染壳+置顶;置顶=upsert max-wins+broadcast)
   - `clipboard.delete {id}` → `{ok:true}`(墓碑+广播+清 clip-cache)
