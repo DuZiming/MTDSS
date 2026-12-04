@@ -37,7 +37,7 @@
 - Test: `proto/tests/proto_roundtrip.rs`
 
 **Interfaces:**
-- Produces: `ClipboardDigest {}`、`ClipboardDigestResp {count, fold, max_last_copied_ms}`、`ClipboardFetch {}`、`ClipboardBatch {entries, tombstones}`、`ClipboardPush {entries, tombstones}`、`ClipboardPushResp {applied}`、`ClipboardEntry {id, is_files, text, chars, files, thumbs, total_size, origin_device, last_device, last_copied_ms, origin_ms}`、`ClipboardFile {path, name, size, mtime}`、`ClipboardTombstone {id, deleted_ms, deleted_by}`(字段号按此序 1 起;每 DataChunk.data = 恰一个编码后的 ClipboardBatch)
+- Produces: `ClipboardDigest {}`、`ClipboardDigestResp {count, fold, max_last_copied_ms}`、`ClipboardFetch {}`、`ClipboardBatch {entries, tombstones}`、`ClipboardPush {entries, tombstones}`、`ClipboardPushResp {applied}`、`ClipboardEntry {id, is_files, text, chars, files, thumbs, total_size, origin_device, last_device, last_copied_ms, origin_ms}`、`ClipboardFile {path, name, size, mtime}`、`ClipboardTombstone {id, deleted_ms, deleted_by}`(字段号按此序 1 起;**fetch 流契约=T5 裁定(2026-12-04):DataChunk 拼接字节=[u32 LE len][ClipboardBatch] 帧序列,发起端重组至 DataEnd 后按长度前缀切批;批构造目标 ≤2MiB、超限单条独批;泵拆帧不破批**)
 
 - [ ] **Step 1: 写失败测试**——proto_roundtrip.rs 加 `clipboard_roundtrip`:构造含文字条目+文件条目+墓碑的 ClipboardPush 编解码往返,断言字段逐位相等;ClipboardDigestResp 往返断言 count/fold/max_last_copied_ms
 - [ ] **Step 2: 跑测试确认失败**——`cargo test -p mtdss-proto --test proto_roundtrip`,Expected: FAIL(类型未定义)

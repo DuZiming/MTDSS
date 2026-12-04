@@ -46,7 +46,7 @@
 新增变体(请求侧编号 19+,响应侧顺延;互通纪律沿用:旧端解未知变体=缺 body INTERNAL 错误回执,发起端跳过该对端——**移动端 1.5.x 与旧桌面即此路径,零干扰**):
 
 - `clipboard_digest`(握手):回 `{count, ids_fold_hash, max_last_copied_ms}` 概要指纹
-- `clipboard_fetch`(全量):响应用 **V4-1 流式帧序**(DataBegin/Chunk/End,已有基建)分块回全部条目+墓碑——单帧帽 16 MiB 装不下最坏全量,流式天然有界
+- `clipboard_fetch`(全量):响应用 **V4-1 流式帧序**(DataBegin/Chunk/End,已有基建)分块回全部条目+墓碑——流的 DataChunk 拼接字节 = `[u32 LE len][ClipboardBatch]` 帧序列(T5 修复环裁定 2026-12-04:泵按 STREAM_CHUNK_CAP 拆帧不破批,发起端重组至 DataEnd 后按长度前缀切批解码;批构造目标 ≤2MiB、超限单条独批——保 spec §2 的 1MiB 文字条目全程可同步)
 - `clipboard_push`(增量):单条条目或墓碑变更(捕获、置顶、删除),单帧小消息
 
 **连接即对账**:CtrlPool 对端连接建立后双方交换 digest;指纹一致→仅此后增量 push;不一致→发起 fetch 全量互拉,并集合并。无游标状态机,简单自愈(指纹碰撞概率忽略;plan 可优化为增量游标,spec 不锁死)。
