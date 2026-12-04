@@ -29,6 +29,12 @@
 //! 不可见——对端根列表只出 visible 条目);`preview_open`/`preview_close`
 //! 为预览回环面(V4-1 T4):文件标识换短时回环句柄 + 127.0.0.1 口凭据
 //! (仅本机 UI 消费;handle 引用计数/60s 空闲兜底回收,见 preview::handles);
+//! `clipboard.*` 为超级剪切板面(V4-2 T7,七臂):list(双页投影/过滤/
+//! 分页)/thumb(b64)/confirm(确定=粘贴+置顶:翻 last_* max-wins + 对端
+//! 增量推 + event.clipboard_changed;粘贴动作沿 clipwin 命令缝
+//! clipboard::cmd,Task 9 消费)/delete(墓碑+广播)/import(pending 形态,
+//! 真读取 Task 9 接线)/capture_get|set(自动捕获开关,settings 默认关,
+//! 开关沿命令缝通知 clipwin);
 //! 未知方法回
 //! -32601。错误码约定:-32602 参数缺失/
 //! 非法;1 业务失败(验证码错误、服务器拒绝、传输失败报告、远端浏览/操作
@@ -165,6 +171,13 @@ impl Dispatcher for ApiDispatcher {
                 "copy" => ctrl_copy(&state, &ctrl, params).await,
                 "preview_open" => preview_open(&state, params).await,
                 "preview_close" => preview_close(&state, params).await,
+                "clipboard.list" => clipboard_list(&state, params).await,
+                "clipboard.thumb" => clipboard_thumb(&state, params).await,
+                "clipboard.confirm" => clipboard_confirm(&state, params).await,
+                "clipboard.delete" => clipboard_delete(&state, params).await,
+                "clipboard.import" => clipboard_import(&state).await,
+                "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
+                "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
                 other => Err(RpcError {
                     code: ERR_METHOD_NOT_FOUND,
                     message: format!("method not found: {other}"),
@@ -2091,6 +2104,294 @@ async fn settings_set(state: &DaemonState, params: Value) -> Result<Value, RpcEr
     Ok(json!({}))
 }
 
+// ---------- 剪切板(clipboard.*;V4-2 T7) ----------
+
+use crate::clipboard::{emit_changed, ClipCmd, ClipEntry, ClipTomb};
+
+/// list 缺省页长与帽(spec:default 60,cap 200;超出钳到帽不报错)。
+const CLIP_LIST_LIMIT_DEFAULT: u64 = 60;
+const CLIP_LIST_LIMIT_CAP: u64 = 200;
+
+/// list 双页(current = 每 last_device 最新投影;history = 全量过滤面)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipListTab {
+    Current,
+    History,
+}
+
+/// list 类型过滤(history 页;current 页不作用——投影语义,见
+/// [`clipboard_list`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipListFilter {
+    All,
+    Text,
+    Files,
+}
+
+/// list 参数解析(纯函数):tab/filter 枚举字面校验(未知字面 -32602)、
+/// q 字符串、offset/limit 非负整数(负数/浮点/字符串 -32602);缺省
+/// tab=history、filter=all、q=""、offset=0、limit=60(帽 200)。
+fn parse_clip_list_params(
+    params: &Value,
+) -> Result<(ClipListTab, ClipListFilter, String, u64, u64), RpcError> {
+    let invalid = |key: &str, why: &str| RpcError {
+        code: ERR_INVALID_PARAMS,
+        message: format!("缺少或非法参数: {key}({why})"),
+        data: None,
+    };
+    let tab = match params.get("tab") {
+        None | Some(Value::Null) => ClipListTab::History,
+        Some(Value::String(s)) => match s.as_str() {
+            "current" => ClipListTab::Current,
+            "history" => ClipListTab::History,
+            other => return Err(invalid("tab", &format!("current|history 之外: {other}"))),
+        },
+        Some(_) => return Err(invalid("tab", "须为字符串")),
+    };
+    let filter = match params.get("filter") {
+        None | Some(Value::Null) => ClipListFilter::All,
+        Some(Value::String(s)) => match s.as_str() {
+            "all" => ClipListFilter::All,
+            "text" => ClipListFilter::Text,
+            "files" => ClipListFilter::Files,
+            other => return Err(invalid("filter", &format!("all|text|files 之外: {other}"))),
+        },
+        Some(_) => return Err(invalid("filter", "须为字符串")),
+    };
+    let q = match params.get("q") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err(invalid("q", "须为字符串")),
+    };
+    let offset = opt_u64(params, "offset")?.unwrap_or(0);
+    let limit = opt_u64(params, "limit")?
+        .unwrap_or(CLIP_LIST_LIMIT_DEFAULT)
+        .min(CLIP_LIST_LIMIT_CAP);
+    Ok((tab, filter, q, offset, limit))
+}
+
+/// 可选非负整数参数(缺省/Null = None;类型错 -32602)。
+fn opt_u64(params: &Value, key: &str) -> Result<Option<u64>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| RpcError {
+            code: ERR_INVALID_PARAMS,
+            message: format!("缺少或非法参数: {key}"),
+            data: None,
+        }),
+    }
+}
+
+/// 本机时钟(Unix 毫秒;时钟回拨退 0,store 同款口径)。
+fn clipboard_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 条目 JSON 投影(纯函数):id/kind/chars/files[{name,size}]/total_size/
+/// origin_device/last_device/last_copied_ms/thumbs_n 恒在;text 仅文字条目
+/// (文件条目整键缺省,kind 已判别);truncated_total 仅截断时(未截断整键
+/// 缺省,与 dir_entry children 同 optional 语义)。键序走 serde_json Value
+/// 字母序(与 contract golden 同一实现序列化)。
+fn clipboard_entry_json(e: &ClipEntry) -> Value {
+    let mut v = json!({
+        "id": e.id,
+        "kind": if e.is_files { "files" } else { "text" },
+        "chars": e.chars,
+        "files": e
+            .files
+            .iter()
+            .map(|f| json!({ "name": f.name, "size": f.size }))
+            .collect::<Vec<_>>(),
+        "total_size": e.total_size,
+        "origin_device": e.origin_device,
+        "last_device": e.last_device,
+        "last_copied_ms": e.last_copied_ms,
+        "thumbs_n": e.thumbs.len(),
+    });
+    if !e.is_files {
+        v["text"] = json!(e.text);
+    }
+    if let Some(t) = e.truncated_total {
+        v["truncated_total"] = json!(t);
+    }
+    v
+}
+
+/// current 页投影(纯函数):每 last_device 最新一条——entries() 降序
+/// (平局 id 升序)保序去重,首见即该设备最新(平局取 id 小者,确定性);
+/// 出序即整体降序。
+fn clipboard_project_current(entries: Vec<ClipEntry>) -> Vec<ClipEntry> {
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .filter(|e| seen.insert(e.last_device.clone()))
+        .collect()
+}
+
+/// history 页过滤(纯函数):filter 选 kind;q 不区分大小写子串(文字条
+/// 目对 text 内容,文件条目对任一文件名;路径不参与——UI 搜索按可见面)。
+/// 两闸取交(filter 先行,q 后行)。
+fn clipboard_filter_entries(
+    mut entries: Vec<ClipEntry>,
+    filter: ClipListFilter,
+    q: &str,
+) -> Vec<ClipEntry> {
+    match filter {
+        ClipListFilter::Text => entries.retain(|e| !e.is_files),
+        ClipListFilter::Files => entries.retain(|e| e.is_files),
+        ClipListFilter::All => {}
+    }
+    if !q.is_empty() {
+        let needle = q.to_lowercase();
+        entries.retain(|e| {
+            if e.is_files {
+                e.files.iter().any(|f| f.name.to_lowercase().contains(&needle))
+            } else {
+                e.text.to_lowercase().contains(&needle)
+            }
+        });
+    }
+    entries
+}
+
+/// `clipboard.list {tab?, filter?, q?, offset?, limit?}` → `{entries:[…],
+/// total}`。history 页 = 全量(降序)过 filter/q 再分页,total = 过滤后
+/// 计数;current 页 = 每 last_device 最新投影,**filter/q 不作用**(投影
+/// 语义:卡片是「各设备最新一条」的实况,q 过滤会把设备整卡摘掉而该设
+/// 备旧条目可能命中,误导),total = 卡片数。分页在过滤+排序之后,
+/// offset 越界 = 空窗 total 不减。
+async fn clipboard_list(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let (tab, filter, q, offset, limit) = parse_clip_list_params(&params)?;
+    let entries = state.clipboard().entries();
+    let page_entries = match tab {
+        ClipListTab::Current => clipboard_project_current(entries),
+        ClipListTab::History => clipboard_filter_entries(entries, filter, &q),
+    };
+    let total = page_entries.len();
+    let entries_page: Vec<Value> = page_entries
+        .into_iter()
+        // u64 → usize:64 位目标无损;越界值(理论不可达,参数面已校验
+        // 非负)钳到 usize::MAX = 全跳,语义仍是空窗
+        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+        .take(usize::try_from(limit).unwrap_or(CLIP_LIST_LIMIT_CAP as usize))
+        .map(|e| clipboard_entry_json(&e))
+        .collect();
+    Ok(json!({ "entries": entries_page, "total": total }))
+}
+
+/// `clipboard.thumb {id, index}` → `{jpeg_b64}`。index 须落在条目缩略图
+/// 张数内(越界 = 业务错);blob 缺席(退役/悬空引用)= 业务错「缩略图
+/// 缺席」——UI 回退类型图标的判据文案。未知 id 同业务错(状态相关,非
+/// 参数错)。
+async fn clipboard_thumb(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let index = opt_u64(&params, "index")?.ok_or_else(|| RpcError {
+        code: ERR_INVALID_PARAMS,
+        message: "缺少或非法参数: index".into(),
+        data: None,
+    })?;
+    let store = state.clipboard();
+    let entry = store.get(&id).ok_or_else(|| {
+        RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}"))
+    })?;
+    let r = entry.thumbs.get(index as usize).ok_or_else(|| {
+        RpcError::new(ERR_BUSINESS, format!("缩略图下标越界: {index}"))
+    })?;
+    let bytes = store.thumb_bytes(r).ok_or_else(|| {
+        RpcError::new(ERR_BUSINESS, "缩略图缺席".to_string())
+    })?;
+    use base64::Engine as _;
+    Ok(json!({
+        "jpeg_b64": base64::engine::general_purpose::STANDARD.encode(bytes),
+    }))
+}
+
+/// 本机变更收口三连(V4-2 T7;store 变更返回 true 后调):脏集记账 →
+/// 对端增量推(在线对端 clipboard_push)→ IPC 事件广播。无变更不推不
+/// 发(幂等重放静默,serve push 臂同口径)。
+fn clip_notify_changed(state: &Arc<DaemonState>, id: &str) {
+    let ids = [id.to_string()];
+    crate::clipboard::sync::note_dirty(state, &ids);
+    crate::clipboard::sync::broadcast_mutation(state);
+    emit_changed(state, &ids);
+}
+
+/// `clipboard.confirm {id}` → `{ok:true}`(确定=粘贴,spec §2):置顶面 =
+/// 翻 last_device(本机;未登录 fallback 空串)+推 last_copied_ms 入
+/// store(max-wins 折叠,同文同 id 不重复)→ 本机变更三连;粘贴面 = 沿
+/// 命令缝交 clipwin(文字 SetText 写系统剪切板 / 文件 SetDeferredFiles
+/// 挂延迟渲染壳,Task 9 消费;无窗在场时缓冲,不拦应答)。**事件/增量推
+/// 无条件发**(同毫秒重确认折叠无变更时也发——确认动作每次都发生,UI
+/// 刷新面必须到;对端 push 同载荷幂等折叠,冗余无害;delete 臂与此不同
+/// :幂等重删无动作,无变更不发)。
+async fn clipboard_confirm(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let store = state.clipboard();
+    let mut entry = store
+        .get(&id)
+        .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
+    entry.last_device = state.self_device_id().unwrap_or_default();
+    entry.last_copied_ms = clipboard_now_ms();
+    store.upsert(&entry);
+    clip_notify_changed(state, &id);
+    if entry.is_files {
+        state.clip_cmd_send(ClipCmd::SetDeferredFiles { entry_id: id });
+    } else {
+        state.clip_cmd_send(ClipCmd::SetText(entry.text));
+    }
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.delete {id}` → `{ok:true}`(墓碑 + 广播 + 清 clip-cache;
+/// store.delete 摘条目/清 blob 与粘贴缓存,条目不在场也录墓碑——压制
+/// 对账回灌,幂等恒 ok)。无变更(同墓碑重放)不推不发。
+async fn clipboard_delete(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let tomb = ClipTomb {
+        id: id.clone(),
+        deleted_ms: clipboard_now_ms(),
+        deleted_by: state.self_device_id().unwrap_or_default(),
+    };
+    if state.clipboard().delete(&tomb) {
+        clip_notify_changed(state, &id);
+    }
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.import {}` → `{entry_id:null, pending:true}`(本波形态:
+/// CaptureNow 入 clipwin 命令缝即返;真读取 Task 9 接线——clipwin 读现
+/// 行系统剪切板 → build_* 入 store → 事件刷新 UI,届时本臂演进为回真实
+/// entry_id。测试注入缝:lib.rs doc(hidden) clipboard_upsert_* 直插
+/// store,e2e 既有)。
+async fn clipboard_import(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
+    state.clip_cmd_send(ClipCmd::CaptureNow);
+    Ok(json!({ "entry_id": Value::Null, "pending": true }))
+}
+
+/// `clipboard.capture_get {}` → `{enabled}`(settings 权威;spec §1#12
+/// 默认关)。
+fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
+    json!({ "enabled": state.clipboard_capture() })
+}
+
+/// `clipboard.capture_set {enabled}` → `{ok:true}`(落 settings 持久化,
+/// 开关沿命令缝通知 clipwin 挂/摘 WM_CLIPBOARDUPDATE 监听——持久化失败
+/// 即不发,开关与监听不劈叉)。
+async fn clipboard_capture_set(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let enabled = need_bool(&params, "enabled")?;
+    state
+        .set_clipboard_capture(enabled)
+        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("设置自动捕获失败: {e:#}")))?;
+    state.clip_cmd_send(ClipCmd::Listen { on: enabled });
+    Ok(json!({ "ok": true }))
+}
+
 // ---------- 更新面(update.*;Task 11,M4 仅 Windows) ----------
 
 /// 非 Windows 垫片:M4 更新仅 Windows,update.* 全臂以类型化错误回绝
@@ -2479,6 +2780,174 @@ mod tests {
         ] {
             let e = parse_settings_patch(&bad).unwrap_err();
             assert_eq!(e.code, ERR_INVALID_PARAMS, "类型错应 -32602: {bad}");
+        }
+    }
+
+    // ---------- 剪切板投影(V4-2 T7;golden 帧同源纯函数) ----------
+
+    /// 文字条目速造(id 随文,store 单测同款)。
+    fn clip_text(text: &str, ts: u64, dev: &str) -> ClipEntry {
+        ClipEntry {
+            id: crate::clipboard::text_entry_id(text),
+            is_files: false,
+            text: text.to_string(),
+            chars: text.chars().count() as u32,
+            origin_device: dev.into(),
+            last_device: dev.into(),
+            last_copied_ms: ts,
+            origin_ms: ts,
+            ..Default::default()
+        }
+    }
+
+    /// 条目 JSON 形状(键面/可选键语义):文字条目带 text、无
+    /// truncated_total;文件条目带 truncated_total、text 整键缺省;files
+    /// 元素恰 {name,size};键名 snake_case(UI/契约面)。serde_json Value
+    /// 键序字母序,与 contract golden 同一实现序列化。
+    #[test]
+    fn clipboard_entry_json_shapes() {
+        let t = clip_text("契约 Hello", 42, "dev-a");
+        let v = clipboard_entry_json(&t);
+        assert_eq!(
+            v,
+            json!({
+                "id": t.id,
+                "kind": "text",
+                "text": "契约 Hello",
+                "chars": 8,
+                "files": [],
+                "total_size": 0,
+                "origin_device": "dev-a",
+                "last_device": "dev-a",
+                "last_copied_ms": 42,
+                "thumbs_n": 0,
+            }),
+            "文字条目形状(truncated_total 整键缺省): {v}"
+        );
+        let f = ClipEntry {
+            id: "file-id".into(),
+            is_files: true,
+            text: String::new(), // 文件条目无文字
+            chars: 0,
+            files: vec![crate::clipboard::ClipFile {
+                path: "C:\\x\\a.png".into(),
+                name: "a.png".into(),
+                size: 9,
+                mtime: 5,
+            }],
+            thumbs: vec![crate::clipboard::ThumbRef { file: "t.jpg".into() }],
+            total_size: 9,
+            origin_device: "dev-b".into(),
+            last_device: "dev-b".into(),
+            last_copied_ms: 7,
+            origin_ms: 7,
+            truncated_total: Some(7),
+        };
+        let v = clipboard_entry_json(&f);
+        assert_eq!(
+            v,
+            json!({
+                "id": "file-id",
+                "kind": "files",
+                "chars": 0,
+                "files": [{ "name": "a.png", "size": 9 }],
+                "total_size": 9,
+                "origin_device": "dev-b",
+                "last_device": "dev-b",
+                "last_copied_ms": 7,
+                "thumbs_n": 1,
+                "truncated_total": 7,
+            }),
+            "文件条目形状(text 整键缺省): {v}"
+        );
+    }
+
+    /// current 投影:每 last_device 恰一条(最新;输入降序时首见即最新,
+    /// 平局 id 升序取小者),出序整体降序。
+    #[test]
+    fn clipboard_project_current_keeps_latest_per_device() {
+        let entries = vec![
+            clip_text("f", 100, "dev-b"),
+            clip_text("a2", 90, "dev-a"), // dev-a 最新
+            clip_text("a1", 80, "dev-a"), // dev-a 旧(出局)
+            clip_text("b-old", 70, "dev-b"), // dev-b 旧(出局)
+            clip_text("c", 70, "dev-c"),  // 平局时刻在列
+        ];
+        let cards = clipboard_project_current(entries);
+        let ids: Vec<String> = cards.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids.len(), 3, "三设备三卡");
+        assert_eq!(ids[0], crate::clipboard::text_entry_id("f"));
+        assert_eq!(ids[1], crate::clipboard::text_entry_id("a2"), "dev-a 取最新");
+        assert_eq!(ids[2], crate::clipboard::text_entry_id("c"), "dev-c 首见保留");
+    }
+
+    /// history 过滤:filter 双臂;q 子串不区分大小写(文字对内容、文件对
+    /// 文件名,路径不参与);filter+q 取交;空 q 不过。
+    #[test]
+    fn clipboard_filter_matrix() {
+        let mk_files = |name: &str, ts: u64| ClipEntry {
+            id: format!("f-{name}-{ts}"),
+            is_files: true,
+            files: vec![crate::clipboard::ClipFile {
+                path: format!("C:\\deep\\{name}"),
+                name: name.into(),
+                size: 1,
+                mtime: ts as i64,
+            }],
+            last_copied_ms: ts,
+            ..Default::default()
+        };
+        let entries = vec![
+            clip_text("Hello World", 30, "a"),
+            clip_text("契约文本", 20, "b"),
+            mk_files("照片.PNG", 10),
+        ];
+        // filter 双臂
+        let t = clipboard_filter_entries(entries.clone(), ClipListFilter::Text, "");
+        assert_eq!(t.len(), 2);
+        let f = clipboard_filter_entries(entries.clone(), ClipListFilter::Files, "");
+        assert_eq!(f.len(), 1);
+        // q:大写命中小写文本;文件名不区分大小写;路径不参与
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "HELLO");
+        assert_eq!(q.len(), 1);
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "照片.png");
+        assert_eq!(q.len(), 1, "文件名 q 不区分大小写");
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "deep");
+        assert_eq!(q.len(), 0, "路径不参与 q");
+        // filter+q 取交
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::Text, "契约");
+        assert_eq!(q.len(), 1);
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::Files, "契约");
+        assert_eq!(q.len(), 0);
+    }
+
+    /// list 参数解析矩阵:缺省面(history/all/空 q/0/60);limit 钳帽 200;
+    /// 非法字面与类型错 -32602。
+    #[test]
+    fn clipboard_list_params_parse_matrix() {
+        let (tab, filter, q, offset, limit) =
+            parse_clip_list_params(&json!({})).unwrap();
+        assert_eq!(tab, ClipListTab::History);
+        assert_eq!(filter, ClipListFilter::All);
+        assert_eq!(q, "");
+        assert_eq!((offset, limit), (0, 60));
+        let (tab, _, _, _, limit) = parse_clip_list_params(&json!({
+            "tab": "current", "filter": "files", "q": "x", "offset": 3, "limit": 500,
+        }))
+        .unwrap();
+        assert_eq!(tab, ClipListTab::Current);
+        assert_eq!(limit, 200, "limit 钳帽(不报错)");
+        for bad in [
+            json!({"tab": "最新"}),
+            json!({"tab": 1}),
+            json!({"filter": "kind"}),
+            json!({"q": 1}),
+            json!({"offset": -1}),
+            json!({"offset": 1.5}),
+            json!({"limit": "60"}),
+        ] {
+            let e = parse_clip_list_params(&bad).unwrap_err();
+            assert_eq!(e.code, ERR_INVALID_PARAMS, "应 -32602: {bad}");
         }
     }
 }

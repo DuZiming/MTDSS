@@ -26,7 +26,8 @@ fn default_true() -> bool {
 /// settings.json 内容:字段缺失或整个文件缺失均回退默认(serde default;
 /// Default 手写即 D8 默认面:autostart=false、recv_dir=None、
 /// update_auto_check=true(检查默认开)、update_auto_install=false(安装
-/// 默认关)。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
+/// 默认关)、V4-2 T7 clipboard_capture=false(spec §1#12 自动捕获默认
+/// 关))。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
 /// 只写一处,不因派生 Default 的 bool 零值把检查默认翻成关)。
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
@@ -63,6 +64,12 @@ pub struct Settings {
     /// 迁入设置面,改名下次登录生效(既有语义)。
     #[serde(default)]
     pub device_name: Option<String>,
+    /// 剪切板自动捕获(V4-2 T7,spec §1#12 **默认关**、升级与新装一致、
+    /// 无首启提示):关 = 系统剪切板变化不自动入条;开 = clipwin(Task 9)
+    /// 挂 WM_CLIPBOARDUPDATE 监听。UI 剪切板窗口 ⚙ 与
+    /// clipboard.capture_set 读写同一字段(state.set_clipboard_capture)。
+    #[serde(default)]
+    pub clipboard_capture: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +86,7 @@ impl Default for Settings {
             trust_mode: false,
             trusted_roots: Vec::new(),
             device_name: None,
+            clipboard_capture: false,
         }
     }
 }
@@ -150,6 +158,43 @@ mod tests {
         assert_eq!(s2.device_name, None, "文件缺失 → 无设备名");
     }
 
+    /// V4-2 T7(spec §1#12):clipboard_capture 缺省面——老 settings.json
+    /// (无新字段)与全新 home(文件缺失)两条路径都默认 **OFF**(自动
+    /// 捕获默认关、无首启提示,升级与新装一致)。
+    #[test]
+    fn clipboard_capture_defaults_off_for_old_and_missing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"autostart":true}"#).unwrap();
+        let s = Settings::load(dir.path()).unwrap();
+        assert!(!s.clipboard_capture, "老 settings.json → 自动捕获默认关");
+
+        let fresh = tempfile::tempdir().unwrap();
+        let s2 = Settings::load(fresh.path()).unwrap();
+        assert!(!s2.clipboard_capture, "文件缺失 → 自动捕获默认关");
+    }
+
+    /// V4-2 T7:capture 开关写读回环(save→load 同值;clipboard.capture_set
+    /// 的落盘面),既有字段不受影响。
+    #[test]
+    fn clipboard_capture_roundtrip_through_settings_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            clipboard_capture: true,
+            ..Settings::default()
+        };
+        s.save(dir.path()).unwrap();
+        let back = Settings::load(dir.path()).unwrap();
+        assert!(back.clipboard_capture, "开关随 settings.json 持久");
+        assert!(!back.autostart, "既有字段不受影响");
+        // 关回:同一路径可逆(UI ⚙ 二次点击关)
+        let off = Settings {
+            clipboard_capture: false,
+            ..Settings::default()
+        };
+        off.save(dir.path()).unwrap();
+        assert!(!Settings::load(dir.path()).unwrap().clipboard_capture);
+    }
+
     /// V3-4 §5:五新字段写读回环(save→load 同值),且既有字段不受影响
     /// ——设置面持久化走同一 settings.json,不另立存储。
     #[test]
@@ -165,6 +210,7 @@ mod tests {
             trust_mode: true,
             trusted_roots: vec![r"D:\媒体库".into(), r"C:\代码".into()],
             device_name: Some("台式机".into()),
+            clipboard_capture: false,
         };
         s.save(dir.path()).unwrap();
         let back = Settings::load(dir.path()).unwrap();

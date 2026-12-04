@@ -899,6 +899,20 @@ impl Daemon {
             .collect()
     }
 
+    /// 剪切板条目快照(测试直驱面,V4-2 T7 api e2e):全量条目的 JSON
+    /// 投影——ClipEntry 是 pub(crate) 类型不跨 crate,集成测试经本缝以
+    /// serde Value(camelCase 镜像)读 lastDevice/lastCopiedMs/thumbs 引用
+    /// 等断言面。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_entries_snapshot(&self) -> Vec<serde_json::Value> {
+        self.state
+            .clipboard()
+            .entries()
+            .into_iter()
+            .map(|e| serde_json::to_value(&e).expect("条目序列化"))
+            .collect()
+    }
+
     /// 剪切板 ctrl 单帧请求(测试直驱面,V4-2 T5 e2e,同 preview_thumb
     /// 先例——CtrlPool 为 pub(crate) 不可跨 crate 命名):digest/push 走
     /// 池主路径([`CtrlPool::clipboard_request`])。不进 RPC 契约。

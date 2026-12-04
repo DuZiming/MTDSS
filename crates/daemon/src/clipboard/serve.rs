@@ -51,9 +51,6 @@ const BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
 /// 链同款)。
 const BATCH_WINDOW: usize = 4;
 
-/// 变更广播事件方法名(state::EV_LOGIN 先例;UI 据此刷新剪切板列表)。
-const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
-
 use mtdss_core::transport::ctrl::{CtrlChunk, CtrlReply, CtrlStreamOut};
 use mtdss_proto::ctrl::{ctrl_response, ClipboardBatch, CtrlRequest, CtrlResponse};
 use prost::Message as _;
@@ -129,10 +126,8 @@ pub(crate) async fn push_body(
         .map_err(|join| format!("剪切板 push 任务收尾失败: {join}"))?;
     if !applied_ids.is_empty() {
         // 变更才广播(幂等重推/压制静默);广播失败无消费方,不拦应答。
-        let _ = state.events().send(mtdss_ipc::EventFrame {
-            method: EV_CLIPBOARD_CHANGED.into(),
-            params: serde_json::json!({ "ids": applied_ids }),
-        });
+        // 发射点单源化(T7):cmd::emit_changed 为唯一出口,api 七臂同帧形。
+        super::cmd::emit_changed(state, &applied_ids);
     }
     let applied = u32::try_from(applied_ids.len()).unwrap_or(u32::MAX);
     Ok(mtdss_proto::ctrl::ClipboardPushResp { applied })

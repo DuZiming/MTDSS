@@ -170,6 +170,16 @@ pub(crate) struct DaemonState {
     /// 置位即剪切板三臂回「缺 body INTERNAL」单帧(旧端线上形态),
     /// sync 跳过集的实机断言面;经 doc(hidden) Daemon 缝翻转。
     clipboard_old_peer_fault: AtomicBool,
+    /// 剪切板命令通道发送端(V4-2 T7,语义见 clipboard::cmd):确认/
+    /// 导入/捕获开关沿的 daemon → clipwin(Task 9)桥。构造期开好
+    /// (容量 [`crate::clipboard::CLIP_CMD_CAP`]),api 七臂 best-effort
+    /// try_send——无窗在场时命令缓冲/满弃,无害空转。
+    clip_cmd_tx: tokio::sync::mpsc::Sender<crate::clipboard::ClipCmd>,
+    /// 命令通道接收端单槽(V4-2 T7):Task 9 的 clipwin::start 经
+    /// [`Self::clip_cmd_take`] **恰一次**领走(单槽 Mutex<Option<_>>,
+    /// 二次 take 即 None)。领走前命令照常缓冲,接线瞬间不丢。
+    clip_cmd_rx_slot:
+        std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<crate::clipboard::ClipCmd>>>,
     /// 更新服务(M4b Task 11):update.* RPC 的执行体与后台检查循环的状态。
     /// Windows = 真服务;非 Windows 单元占位(见 [`UpdateSvc`])。配置由
     /// Daemon::start 装配(生产 env 推导 / 测试注入),此处只持句柄。
@@ -253,6 +263,10 @@ impl DaemonState {
         // 剪切板存储随 state 常驻(V4-2 T5):start 读镜像入内存 + 拉专属
         // 写线程(损坏从空重开自愈走对端对账,不拦 daemon 启动)。
         let clipboard = crate::clipboard::ClipboardStore::start(home);
+        // 命令通道缝(V4-2 T7):构造期开好,发送端进 state、接收端收单槽
+        // 等 Task 9 的 clipwin 领走(无窗在场时七臂命令缓冲/满弃,无害)。
+        let (clip_cmd_tx, clip_cmd_rx) =
+            tokio::sync::mpsc::channel(crate::clipboard::CLIP_CMD_CAP);
         // jobs 注册表持有 events 克隆(bridge 源解析器 fs.request_source
         // 的广播出口,v2-P3 T4)——先克隆再进结构体(events 字段随后搬移)
         let jobs = Jobs::new(&tasks, events.clone(), home);
@@ -301,6 +315,8 @@ impl DaemonState {
             clipboard,
             clipboard_sync: Arc::new(crate::clipboard::sync::ClipboardSyncActor::new()),
             clipboard_old_peer_fault: AtomicBool::new(false),
+            clip_cmd_tx,
+            clip_cmd_rx_slot: std::sync::Mutex::new(Some(clip_cmd_rx)),
             update,
             guard: RwLock::new(Arc::new(RootGuard::new(authorized_roots))),
             photo,
@@ -515,6 +531,40 @@ impl DaemonState {
         settings.update_auto_install = enabled;
         settings.save(&self.home)?;
         Ok(())
+    }
+
+    /// 剪切板自动捕获开关(V4-2 T7,settings 权威;spec §1#12 默认关)。
+    pub(crate) fn clipboard_capture(&self) -> bool {
+        self.settings.lock().unwrap().clipboard_capture
+    }
+
+    /// 设置剪切板自动捕获:仅持久化(先落盘后翻内存,set_update_install
+    /// 同款写序)。监听挂/摘的 clipwin 通知不在本方法——api 臂在成功返回
+    /// 后沿命令通道发 Listen(纯持久化失败即不发,开关与监听不劈叉)。
+    pub(crate) fn set_clipboard_capture(&self, enabled: bool) -> Result<()> {
+        let mut settings = self.settings.lock().unwrap();
+        settings.clipboard_capture = enabled;
+        settings.save(&self.home)?;
+        Ok(())
+    }
+
+    /// 剪切板命令通道 best-effort 发送(V4-2 T7;语义见 clipboard::cmd):
+    /// 满即弃 + debug 留痕(clipwin 滞塞不回压 IPC 面);接收端已被领走且
+    /// 弃(窗亡)同路径。无窗在场时命令照常缓冲(Task 9 接线瞬间不丢)。
+    pub(crate) fn clip_cmd_send(&self, cmd: crate::clipboard::ClipCmd) {
+        if let Err(err) = self.clip_cmd_tx.try_send(cmd) {
+            tracing::debug!(%err, "clipwin 命令未送达(通道满或窗亡;无害,Task 9 接线后自愈)");
+        }
+    }
+
+    /// 领走命令通道接收端(V4-2 T7):Task 9 的 clipwin::start 启动时调,
+    /// **恰一次**——单槽 take,二次调用即 None(多窗/误重入 claim 幂等面;
+    /// 未领走期间命令照常在通道缓冲,接线瞬间不丢)。
+    #[allow(dead_code)] // 消费面 = clipwin::start(Task 9);本任务留缝
+    pub(crate) fn clip_cmd_take(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<crate::clipboard::ClipCmd>> {
+        self.clip_cmd_rx_slot.lock().unwrap().take()
     }
 
     /// 尝试获取发送互斥;占用返回 None(send RPC 据此立即回 code 2,不排队)。

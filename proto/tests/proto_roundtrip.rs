@@ -434,6 +434,7 @@ fn clipboard_roundtrip() {
             last_device: "dev-a".into(),
             last_copied_ms: 1_760_000_300_000,
             origin_ms: 1_760_000_300_000,
+            truncated_total: 0, // 未截断(V4-2 T8:缺省形 0 = None)
         }],
         tombstones: vec![ClipboardTombstone {
             id: "e".repeat(64),
@@ -463,6 +464,7 @@ fn clipboard_roundtrip() {
                 last_device: "dev-b".into(), // 置顶翻 last_device,origin 不动
                 last_copied_ms: 1_760_000_000_000,
                 origin_ms: 1_759_999_000_000,
+                truncated_total: 0,
             },
             ClipboardEntry {
                 id: "b".repeat(64),
@@ -492,6 +494,7 @@ fn clipboard_roundtrip() {
                 last_device: "dev-a".into(),
                 last_copied_ms: 1_760_000_100_000,
                 origin_ms: 1_760_000_100_000,
+                truncated_total: 65, // 截断可见面(V4-2 T8:65 文件 → 64+总数)
             },
         ],
         tombstones: vec![ClipboardTombstone {
@@ -520,6 +523,7 @@ fn clipboard_roundtrip() {
             assert_eq!(t.last_device, "dev-b");
             assert_eq!(t.last_copied_ms, 1_760_000_000_000);
             assert_eq!(t.origin_ms, 1_759_999_000_000);
+            assert_eq!(t.truncated_total, 0, "未截断 = 缺省 0");
             let f = &p.entries[1]; // 文件条目逐字段相等
             assert_eq!(f.id, "b".repeat(64));
             assert!(f.is_files);
@@ -544,6 +548,7 @@ fn clipboard_roundtrip() {
             assert_eq!(f.last_device, "dev-a");
             assert_eq!(f.last_copied_ms, 1_760_000_100_000);
             assert_eq!(f.origin_ms, 1_760_000_100_000);
+            assert_eq!(f.truncated_total, 65, "截断可见面逐字节保真");
             assert_eq!(p.tombstones.len(), 1);
             let tb = &p.tombstones[0];
             assert_eq!(tb.id, "c".repeat(64));

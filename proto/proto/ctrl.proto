@@ -197,6 +197,7 @@ message ClipboardEntry {
   string last_device = 9;         // 置顶只翻此字段
   uint64 last_copied_ms = 10;     // max-wins 合并键
   uint64 origin_ms = 11;
+  uint32 truncated_total = 12;    // 截断可见面:文件捕获 >64 被截断时的真实总数(≥65);0 = 未截断(prost 无标量 presence,「缺省=0」同 mtime 口径)
 }
 message ClipboardFile {
   string path = 1;   // origin 设备上的绝对路径(拉取原料)

@@ -96,6 +96,12 @@ pub(crate) struct ClipEntry {
     pub last_copied_ms: u64,
     /// 首次复制时刻(Unix 毫秒)。
     pub origin_ms: u64,
+    /// 截断可见面(V4-2 T8 capture):文件捕获越过
+    /// [`FILES_PER_ENTRY_CAP`] 被截断时的真实文件总数(恒 ≥65);None =
+    /// 未截断(UI 不显「共 N 项」角标)。折叠面同 id 同内容(fold_entry 只
+    /// 翻 last_*),线上 0 = 未截断(prost 无标量 presence,「缺省=0」
+    /// 同 mtime 仓库口径)。
+    pub truncated_total: Option<u32>,
 }
 
 /// 剪切板墓碑(删除事件;vs 条目 last_copied_ms 晚=删胜,早=条目复活)。
@@ -153,6 +159,7 @@ pub(crate) fn to_proto(entry: &ClipEntry, thumb_jpegs: &[Vec<u8>]) -> mtdss_prot
         last_device: entry.last_device.clone(),
         last_copied_ms: entry.last_copied_ms,
         origin_ms: entry.origin_ms,
+        truncated_total: entry.truncated_total.unwrap_or(0),
     }
 }
 
@@ -174,6 +181,7 @@ pub(crate) fn from_proto(
         last_device: entry.last_device,
         last_copied_ms: entry.last_copied_ms,
         origin_ms: entry.origin_ms,
+        truncated_total: (entry.truncated_total != 0).then_some(entry.truncated_total),
     }
 }
 
@@ -352,6 +360,7 @@ mod tests {
             last_device: "dev-a".into(),
             last_copied_ms: 11,
             origin_ms: 10,
+            truncated_total: Some(7),
             ..Default::default()
         };
         let jpegs = vec![vec![0xFFu8, 0xD8], vec![0xFF, 0xD9]];
@@ -361,11 +370,15 @@ mod tests {
         assert_eq!(wire.thumbs.len(), 2);
         assert_eq!(wire.thumbs[0], jpegs[0], "线上 = 真实 JPEG 字节");
         assert_eq!(wire.files[0].path, "/tmp/a.png");
+        // 截断可见面:线上 0 = 未截断(prost 无标量 presence,缺省承载);
+        // Some 值原样过线往返。
+        assert_eq!(wire.truncated_total, 7);
         // 反向:落 blob 后的引用传入,本地形态恢复引用(不含字节)。
         let back = from_proto(wire, entry.thumbs.clone());
         assert_eq!(back, entry);
         assert_eq!(back.thumbs[1].file, "t1.jpg", "本地 = blob 引用");
-        // 文字条目:thumbs 恒空,两侧一致。
+        assert_eq!(back.truncated_total, Some(7), "截断面往返同值");
+        // 文字条目:thumbs 恒空,两侧一致;未截断 = 0 = None(双形态等价)。
         let text = ClipEntry {
             id: text_entry_id("hi"),
             is_files: false,
@@ -379,7 +392,10 @@ mod tests {
         };
         let wire_text = to_proto(&text, &[]);
         assert!(wire_text.thumbs.is_empty());
-        assert_eq!(from_proto(wire_text, Vec::new()), text);
+        assert_eq!(wire_text.truncated_total, 0, "未截断线上 = 0");
+        let back_text = from_proto(wire_text, Vec::new());
+        assert_eq!(back_text, text);
+        assert_eq!(back_text.truncated_total, None);
         // 墓碑 From 纯映射。
         let tomb = ClipTomb { id: "x".into(), deleted_ms: 3, deleted_by: "d".into() };
         let wt: mtdss_proto::ctrl::ClipboardTombstone = (&tomb).into();
