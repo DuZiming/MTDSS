@@ -236,6 +236,16 @@ impl ClipboardStore {
         std::fs::read(self.home.join(THUMBS_DIR).join(&r.file)).ok()
     }
 
+    /// 撤一张 blob(V4-2 T5 评审修:serve push 臂对被压制/无变更条目的
+    /// 本调用新落件即撤,孤儿稳态泄漏半边收口;put_thumb 恒换新名,撤
+    /// 的是调用方刚拿到的引用,不伤已存条目)。尽力而为(NotFound/竞态
+    /// 无害)。
+    pub(crate) fn remove_thumb(&self, r: &ThumbRef) {
+        if safe_blob_name(&r.file) {
+            let _ = std::fs::remove_file(self.home.join(THUMBS_DIR).join(&r.file));
+        }
+    }
+
     /// 同步屏障:排干写线程——此前全部变更已落盘后返回(daemon shutdown
     /// 调)。无线程/发送失败时不等待(不挂死);无待写体时即时应答;应答
     /// 超过 [`FLUSH_ACK_BOUND`] 限时放行(warn)——flush 是尽力而为屏障,

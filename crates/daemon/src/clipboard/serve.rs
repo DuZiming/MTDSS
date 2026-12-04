@@ -21,29 +21,29 @@
 //!   (Task 7 的 UI 消费先接线;payload 粒度归 sync 波细化)。整段应用
 //!   在阻塞池收口(blob 写/退役清都是盘面,预览面 spawn_blocking 同款
 //!   纪律);
-//! - **fetch**(流式):快照 entries+tombstones 装 ClipboardBatch,逐批一个
-//!   DataChunk(DataBegin→DataChunk*→DataEnd 泵序归 core
-//!   [`serve_stream`],同 preview::read_range_reply 形)。**分批帽取
-//!   transport 拆帧帽**([`BATCH_CAP_BYTES`] 注:spec §2 预算 4 MiB,但
-//!   泵把生产者超帽块按 `STREAM_CHUNK_CAP` 拆成多个 DataChunk——
-//!   「DataChunk.data = 恰一个 ClipboardBatch」的线上契约只在批 ≤ 拆帧帽
-//!   时成立;实际帽严格在预算内)。空快照零批收尾(begin+end 良构流:
-//!   transport 空段零帧纪律——空批编码 0 字节,泵不产生帧,preview 缝
-//!   同款口径)。thumbs 由 `store.thumb_bytes` 读出(悬空/退役引用 →
-//!   空字节,条目照常,UI 无封面)。
+//! - **fetch**(流式):快照 entries+tombstones 装 ClipboardBatch,批打包
+//!   后以**长度前缀帧**入流(见 [`BATCH_TARGET_BYTES`] 与下注)。
+//!   **线上契约(评审 Ruling,替代 T1 的「每 DataChunk 恰一批」)**:
+//!   fetch 流的 DataChunk 拼接字节 = `[u32 LE len][ClipboardBatch]` 帧序
+//!   列,发起端重组至 DataEnd 后按长度前缀切批解码——transport 泵把生产
+//!   者超 `STREAM_CHUNK_CAP` 的缓冲拆成多个 DataChunk,拆帧不破批(拼接
+//!   无损还原帧序列)。批打包目标 2 MiB;单条自身越界仍自成一批(上游
+//!   捕获帽:文字 1 MiB + thumbs 4×64 KiB + meta ≈ 1.3 MiB,远低于
+//!   16 MiB CtrlResponse 帧帽)。空快照零帧收尾(begin+end,空段零帧纪
+//!   律,preview 缝同款口径)。thumbs 由 `store.thumb_bytes` 读出(悬空
+//!   /退役引用 → 空字节,条目照常,UI 无封面)。
 //!
 //! 错误面:三臂无错误帧路径(digest 纯内存读;push 的 applied 恒有定义,
 //! 0 = 全部被压制/无变更;fetch 的流中装配不可失败——纯数据面),仅
 //! spawn_blocking 收尾异常以 INTERNAL 单帧回执(理论不可达防线)。
 
-/// 单批累计编码帽:spec §2 预算是 4 MiB,transport 泵把生产者投递的超帽
-/// 块按 `STREAM_CHUNK_CAP`(256 KiB)拆帧——线上契约「DataChunk.data =
-/// 恰一个 ClipboardBatch」(proto ctrl 注)只在批 ≤ 拆帧帽时成立,故取
-/// min(4 MiB, 拆帧帽) = 拆帧帽(严格在预算内;大历史多几帧,背压粒度
-/// 反而更细)。单条目越帽不可拆(一条消息不拆半),按原样成批——上游
-/// 捕获帽(文字 1 MiB + thumbs 4×64 KiB)下单条远低于 16 MiB 帧帽,余量
-/// 充足。
-const BATCH_CAP_BYTES: usize = mtdss_core::transport::ctrl::STREAM_CHUNK_CAP;
+/// 批打包目标(累计编码;评审 Ruling 定值 2 MiB,spec §2 预算 4 MiB 内
+/// 收敛):逐条打包至越界即止,末项回落下一批;**单条自身越界仍自成一批**
+/// (评审否决了「拒收 >256KiB 条目」的 ingest 闸——那会把本地历史与同步
+/// 历史劈叉,违 spec §4.1 完整历史互通,而 §2 允许 1 MiB 文字条目)。
+/// 一帧 = `[u32 LE len][批编码]`,泵按 `STREAM_CHUNK_CAP` 拆帧不破批
+/// (发起端重组后按长度前缀切批解码,见模块注)。
+const BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
 
 /// fetch 生产端通道窗口(批数):批 ≤256 KiB,4 批窗口 = 1 MiB 应用级
 /// 窗口,消费慢即经泵的 write_all 与 QUIC 流控逐级回压(T2 泵链同款)。
@@ -138,14 +138,22 @@ fn apply_batch(
         // 物化先行:线上 thumbs 是真实 JPEG 字节,先落本地 blob 拿引用,
         // 再转本地形态——upsert 前必物化(条目绝不引用不存在的 blob)。
         // 单张落败不拦条目(引用悬空 = 取图 None,UI 无封面,store 注)。
-        // 已知角落(受接口面所限,记录不处理):条目被墓碑压制
-        // (upsert false)时已落的 blob 成孤儿(≤4 张 × 64KB/次;仅
-        // 「带缩略图的迟到复制撞新鲜删除」的窄窗,无害不清理——store
-        // 接口面本任务只许 digest(),孤儿清归 sync 波的接口面机会)。
         let refs: Vec<_> = entry.thumbs.iter().map(|jpeg| store.put_thumb(jpeg)).collect();
-        let local: ClipEntry = from_proto(entry, refs);
+        let local: ClipEntry = from_proto(entry, refs.clone());
         if store.upsert(&local) {
             applied_ids.push(local.id);
+        } else {
+            // 压制/无变更(upsert false:墓碑胜或时刻不更新)→ 本调用
+            // 刚落的 blob 必无人引用,即撤(孤儿稳态泄漏半边收口,评审
+            // 修 4;put_thumb 恒换新名,撤的是本次新件,不伤已存条目的
+            // 引用)。**余下半边为 store 级缓债**:upsert true 但走
+            // fold_entry 更新臂时,既有条目保留自己的旧 refs、本次新落
+            // refs 被弃成孤儿——serve 侧无法区分「新插入」与「折叠弃
+            // ref」,须 store 接口面(如 upsert 返回 refs 去留)承载,
+            // 归 sync 波一并清。
+            for r in &refs {
+                store.remove_thumb(r);
+            }
         }
     }
     for tomb in p.tombstones {
@@ -170,11 +178,11 @@ async fn fetch_stream(state: &Arc<DaemonState>) -> CtrlReply {
 }
 
 /// fetch 生产任务:逐批装配(缩略图 blob 读是盘面 → spawn_blocking 收口
-/// ——一批一次阻塞调用,内存同时只驻一批)→ 通道(泵拆帧纪律:批 ≤
-/// [`BATCH_CAP_BYTES`] 时恰一 DataChunk 帧/批,线上契约见模块注)。空快
-/// 照零批即收(通道关 = begin+end;transport 空段零帧纪律——空批编码为
-/// 0 字节,泵的 chunks 拆帧不产生帧,发起端见良构流即知空仓,preview 缝
-/// 同款口径);泵亡即 return(Sender 恒不出任务)。
+/// ——一批一次阻塞调用,内存同时只驻一批)→ 通道,每批一帧
+/// `[u32 LE len][批编码]`(批可越 STREAM_CHUNK_CAP,泵拆帧无损,线上契
+/// 约见模块注)。空快照零帧即收(通道关 = begin+end;transport 空段零
+/// 帧纪律,发起端见良构流即知空仓,preview 缝同款口径);泵亡即 return
+/// (Sender 恒不出任务)。
 async fn produce_batches(
     store: Arc<ClipboardStore>,
     entries: Vec<ClipEntry>,
@@ -215,7 +223,13 @@ async fn produce_batches(
                 return;
             }
         };
-        if tx.send(Ok(batch.encode_to_vec())).await.is_err() {
+        // 长度前缀帧([u32 LE len][批编码]):泵拆帧无损,发起端重组后
+        // 按前缀切批解码(线上契约见模块注)
+        let body = batch.encode_to_vec();
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        if tx.send(Ok(frame)).await.is_err() {
             return; // 泵亡:流已收,任务自收
         }
         ei += used_e;
@@ -228,8 +242,9 @@ async fn produce_batches(
 }
 
 /// 装配一批(阻塞池内跑):条目先行(快照降序)、墓碑随行(升序);批
-/// 累计编码越帽即止帽前最后一项回退到下一批(整批 encoded_len 精确面,
-/// 不做逐项累加的包络估算)。返回(批, 消费的条目数, 消费的墓碑数)。
+/// 累计编码越 [`BATCH_TARGET_BYTES`] 即止帽前最后一项回退到下一批(整批
+/// encoded_len 精确面,不做逐项累加的包络估算)——单条自身越界时「剩余
+/// 一项」守卫放行,自成一批。返回(批, 消费的条目数, 消费的墓碑数)。
 /// 前提:至少一片剩余(produce_batches 对空快照提前收尾,不再进来)——
 /// 有剩余即消费 ≥1,循环必终止。
 fn build_batch(
@@ -250,7 +265,7 @@ fn build_batch(
         let wire = to_proto(e, &jpegs);
         batch.entries.push(wire);
         let total = batch.entries.len() + batch.tombstones.len();
-        if batch.encoded_len() > BATCH_CAP_BYTES && total > 1 {
+        if batch.encoded_len() > BATCH_TARGET_BYTES && total > 1 {
             // 越帽:本项弹回(下一批首项),既有批收口
             batch.entries.pop();
             return (batch, ei, ti);
@@ -262,7 +277,7 @@ fn build_batch(
         let t: mtdss_proto::ctrl::ClipboardTombstone = (&tombs[ti]).into();
         batch.tombstones.push(t);
         let total = batch.entries.len() + batch.tombstones.len();
-        if batch.encoded_len() > BATCH_CAP_BYTES && total > 1 {
+        if batch.encoded_len() > BATCH_TARGET_BYTES && total > 1 {
             batch.tombstones.pop();
             return (batch, ei, ti);
         }

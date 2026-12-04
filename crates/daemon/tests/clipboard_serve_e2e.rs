@@ -1,12 +1,14 @@
 //! 剪切板 serve 三臂端到端(V4-2 T5):进程内双 daemon(spawn_test_server
 //! 同 ctrl_e2e 模板),A 侧经 doc(hidden) 测试缝直插 store(clipboard.
 //! import RPC 归 Task 7),B 侧对真 ctrl 连接发 digest(单帧对账)/
-//! fetch(流式:DataBegin → DataChunk* → DataEnd,每帧 DataChunk.data =
-//! 恰一个 ClipboardBatch)/ push(单帧 applied),逐臂断言:
+//! fetch(流式:DataBegin → DataChunk* → DataEnd,拼接字节 = [u32 LE
+//! len][ClipboardBatch] 前缀帧序列,评审 Ruling 契约)/ push(单帧
+//! applied),逐臂断言:
 //! - digest:线上 count/fold/max_last_copied_ms 与注入侧本地 digest 全等;
-//! - fetch:空仓 = 良构流收尾零批(begin+end,空段零帧纪律——空批编码
-//!   0 字节,泵不产生帧,预览缝同款口径);两条注入后 = 批内全条
-//!   目(逐帧可解码,容忍多批);
+//! - fetch:空仓 = 良构流收尾零批(begin+end,空段零帧纪律);注入后
+//!   全条目按 `[u32 LE len][ClipboardBatch]` 前缀帧重组解码(容忍多批);
+//!   tripwire:~700KiB 大条目(远超 256KiB 泵拆帧帽)经重组原样到达,
+//!   3 条大条目两批打包 → 多批解码同证;
 //! - push:1 条新条目 applied=1 且 A 的 store 可见;变更广播
 //!   event.clipboard_changed(ids=applied 集);幂等重推 applied=0 无事件;
 //!   墓碑臂 applied=1 且条目消失。
@@ -241,17 +243,28 @@ fn creq(body: ctrl_request::Body) -> CtrlRequest {
     }
 }
 
-/// 流式收批:逐帧读回,每个 DataChunk.data 必须恰解码为一个
-/// ClipboardBatch(T1 线上契约;若泵拆帧/批越帽,此处解码失败即显形)。
+/// 流式重组收批(T5 评审 Ruling 契约):收齐全量 DataChunk 拼接字节至
+/// DataEnd,再按 `[u32 LE len][ClipboardBatch]` 长度前缀切帧逐批解码
+/// ——泵可按 STREAM_CHUNK_CAP 拆帧,拆帧不破批(拼接无损);帧残缺/
+/// 批不可解码即显形。
 async fn collect_batches(s: &mut CtrlStreamResponse) -> Vec<ClipboardBatch> {
-    let mut out = Vec::new();
+    let mut bytes = Vec::new();
     while let Some(item) = s.next_chunk().await {
         match item {
-            Ok(bytes) => {
-                out.push(ClipboardBatch::decode(bytes.as_slice()).expect("每帧恰一个 ClipboardBatch"))
-            }
+            Ok(c) => bytes.extend_from_slice(&c),
             Err(e) => panic!("流中失败(用例未预期): {e:?}"),
         }
+    }
+    let mut out = Vec::new();
+    let mut rest: &[u8] = &bytes;
+    while !rest.is_empty() {
+        assert!(rest.len() >= 4, "帧长前缀残缺(剩 {}B)", rest.len());
+        let len =
+            u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        rest = &rest[4..];
+        assert!(rest.len() >= len, "帧体残缺: 需 {len}B 剩 {}B", rest.len());
+        out.push(ClipboardBatch::decode(&rest[..len]).expect("按前缀切出的批必可解码"));
+        rest = &rest[len..];
     }
     out
 }
@@ -482,6 +495,54 @@ async fn clipboard_serve_digest_fetch_push_over_real_ctrl() {
         other => panic!("digest 必须回 digest 帧得: {other:?}"),
     };
     assert_eq!(got, p.daemon_a.clipboard_digest(), "删后对账仍全等");
+
+    // ⑩ 大条目 tripwire + 多批解码(T5 评审 Ruling 钉面):3 条 ~700KiB
+    // 文字——单条远超 256KiB 泵拆帧帽(泵必拆帧,重组面必须无损还原),
+    // 两条打包 ≤2MiB 目标、第三条落第二批(恰两批,多批解码同证);
+    // 重组后逐批解码,大条目字节原样。
+    let big = "a".repeat(700_000);
+    let big2 = format!("{big}b");
+    let big3 = format!("{big}c");
+    let b1 = p.daemon_a.clipboard_upsert_text(&big, base + 10, "dev-a");
+    let b2 = p.daemon_a.clipboard_upsert_text(&big2, base + 11, "dev-a");
+    let b3 = p.daemon_a.clipboard_upsert_text(&big3, base + 12, "dev-a");
+    let outcome = tokio::time::timeout(
+        CALL_TIMEOUT,
+        p.daemon_b.clipboard_ctrl_stream(&p.dev_a, creq(ctrl_request::Body::ClipboardFetch(
+            ClipboardFetch {},
+        ))),
+    )
+    .await
+    .expect("大条目 fetch 整体超时(悬挂面)")
+    .expect("大条目 fetch 发起应成功");
+    let mut s = match outcome {
+        CtrlStreamOutcome::Stream(s) => s,
+        CtrlStreamOutcome::Frame(r) => panic!("大条目 fetch 必须进流式面: {r:?}"),
+    };
+    let batches = collect_batches(&mut s).await;
+    assert!(
+        batches.len() >= 2,
+        "3×~700KiB 打包目标 2MiB 必 ≥2 批(多批解码面): {}",
+        batches.len()
+    );
+    // 重组后全仓可见:3 条大条目字节原样(拆帧不破批),小条目随行不缺
+    let mut got: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for b in &batches {
+        for e in &b.entries {
+            assert!(got.insert(e.id.clone(), e.text.clone()).is_none(), "条目不重复");
+        }
+    }
+    assert_eq!(got.len(), 5, "全仓 5 条(2 小 + 3 大): {}", got.len());
+    for (id, want) in [(&b1, &big), (&b2, &big2), (&b3, &big3)] {
+        assert_eq!(
+            got.get(id).map(String::as_str),
+            Some(want.as_str()),
+            "大条目字节原样(拆帧不破批): {id}"
+        );
+    }
+    for id in [&id1, &id2] {
+        assert!(got.contains_key(id), "小条目随行不缺: {id}");
+    }
 
     p.shutdown().await;
 }

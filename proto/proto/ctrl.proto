@@ -157,9 +157,13 @@ message DataEnd   { uint64 stream_id = 1; }
 // 既有「缺 body」INTERNAL 错误回执,发起端据此跳过该对端(移动端 1.5.x
 // 与旧桌面即此路径,零干扰)。
 // fetch 响应复用流式帧序(14/17/18,同 file_read_range 先例:T1 留号
-// T2 占):条目+墓碑装 ClipboardBatch(累计编码 ≤4 MiB 一批),逐批一个
-// DataChunk——DataChunk.data = 恰一个编码后的 ClipboardBatch,故响应侧
-// 20 恒无独立号。
+// T2 占):条目+墓碑装 ClipboardBatch(累计编码 ≤2 MiB 一批打包,单条
+// 自身越界仍自成一批),fetch 流的 DataChunk 拼接字节 = [u32 LE len]
+// [ClipboardBatch] 帧序列;发起端重组至 DataEnd 后按长度前缀切批解码;
+// 泵可按 STREAM_CHUNK_CAP 拆帧,拆帧不破批(故响应侧 20 恒无独立号)。
+// (T5 评审 Ruling 改约:原「每 DataChunk.data = 恰一个 ClipboardBatch」
+// 与 transport 泵拆帧纪律相抵,单条 >256KiB 条目无法上线——现 bytes
+// 保持不透明,长度前缀帧序归发起端重组面。)
 // 条目语义(元数据小条目同步,真件字节永不随同步走):last_copied_ms/
 // origin_ms = Unix 毫秒;thumbs = 线上真实 JPEG 字节(≤4 张,≤64KB/张;
 // 本地 blob 引用(ThumbRef.file)是各设备本地存储事,绝不跨线,接收端
