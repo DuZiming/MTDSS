@@ -45,8 +45,10 @@
 /// (发起端重组后按长度前缀切批解码,见模块注)。
 const BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
 
-/// fetch 生产端通道窗口(批数):批 ≤256 KiB,4 批窗口 = 1 MiB 应用级
-/// 窗口,消费慢即经泵的 write_all 与 QUIC 流控逐级回压(T2 泵链同款)。
+/// fetch 生产端通道窗口(批数):批打包目标 2 MiB([`BATCH_TARGET_BYTES`],
+/// 单条越界批可再大),4 批通道窗口 ≈ 8 MiB、单条越界批满窗的最坏在飞
+/// ~10 MiB 量级——消费慢即经泵的 write_all 与 QUIC 流控逐级回压(T2 泵
+/// 链同款)。
 const BATCH_WINDOW: usize = 4;
 
 /// 变更广播事件方法名(state::EV_LOGIN 先例;UI 据此刷新剪切板列表)。
@@ -71,6 +73,15 @@ pub(crate) async fn handle_ctrl_request_reply(
     // UNSUPPORTED_VERSION 单帧。
     if req.version != mtdss_proto::CTRL_VERSION {
         return None;
+    }
+    // 旧端形态注错(V4-2 T6 e2e 专用,生产恒 false):置位即三臂回
+    // 「缺 body INTERNAL」单帧——旧端不识剪切板变体的线上形态(prost
+    // 未知变体落 body None → 既有缺 body 臂),sync 跳过集的 e2e 断言面。
+    if state.clipboard_old_peer_fault() {
+        return Some(CtrlReply::Frame(crate::ctrl::err_response(
+            "INTERNAL",
+            "ctrl 请求缺 body".into(),
+        )));
     }
     match req.body {
         Some(Req::ClipboardDigest(_)) => Some(CtrlReply::Frame(ok_frame(

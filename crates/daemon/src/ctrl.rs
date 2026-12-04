@@ -1074,15 +1074,25 @@ impl CtrlPool {
             let (ep, conn, relay, mux) = self.dial_session(state, device, true).await?;
             let relay_is_none = relay.is_none();
             let pooled_mux = pool_mux(mux, relay.is_some());
-            if self.warm_insert(device, ep, conn.clone(), relay, pooled_mux) && relay_is_none {
-                // 直连入池 → 本端挂 serve 双职责(spec §3.1(3)「单侧主动即暖
-                // 双方」的另一半):本端池内连接既能发(对端 serve 应答)也能
-                // 收(本端 serve 应答),对端暖池命中后反向浏览免打洞。serve
-                // 为分离任务,随连接关闭自然收尾(对端关/本端驱逐显式 close);
-                // 中继连接不挂(§3.1(5) 短命自灭,对端不池化中继,无反向消费
-                // 面)。serve 模式随入池 mux 位分流([`serve_pooled`]:mux 直连
-                // 标签分派,旧端/中继裸 serve 逐字节不变)。
-                spawn_initiator_serve(conn.clone(), state.clone(), device, pooled_mux);
+            let inserted = self.warm_insert(device, ep, conn.clone(), relay, pooled_mux);
+            if inserted {
+                if relay_is_none {
+                    // 直连入池 → 本端挂 serve 双职责(spec §3.1(3)「单侧主动即暖
+                    // 双方」的另一半):本端池内连接既能发(对端 serve 应答)也能
+                    // 收(本端 serve 应答),对端暖池命中后反向浏览免打洞。serve
+                    // 为分离任务,随连接关闭自然收尾(对端关/本端驱逐显式 close);
+                    // 中继连接不挂(§3.1(5) 短命自灭,对端不池化中继,无反向消费
+                    // 面)。serve 模式随入池 mux 位分流([`serve_pooled`]:mux 直连
+                    // 标签分派,旧端/中继裸 serve 逐字节不变)。连接即对账的挂钩
+                    // 在 [`spawn_initiator_serve`] 缝内。
+                    spawn_initiator_serve(conn.clone(), state.clone(), device, pooled_mux);
+                } else {
+                    // V4-2 T6 连接即对账(中继条目臂):中继连接不挂 serve,
+                    // 发起端的对账挂钩在此兜住中继拓扑(直连臂的挂钩在
+                    // spawn_initiator_serve 缝;单侧对账已双向收敛,被动侧
+                    // 中继臂无池条目、对端经自端连接事件各自驱动)。
+                    crate::clipboard::on_peer_ready(state, device);
+                }
             }
             drop(guard);
             // 发送模式:中继兜底命中 → 裸(连接不入标签模式,对端中继臂裸
@@ -1336,16 +1346,44 @@ impl CtrlPool {
         self.request(state, device, req).await
     }
 
-    /// 剪切板流式请求主路径(fetch;V4-2 T5 e2e 直驱面后端,与
-    /// [`Self::preview_streaming`] 同缝同语义——首帧后即回消费手柄;消费
-    /// 面同上注)。
-    pub(crate) async fn clipboard_streaming(
+    /// 剪切板 fetch 流式请求主路径(V4-2 T6 sync 的生产消费面):与
+    /// [`Self::preview_read_range`] 同缝同语义(离线预检/池命中/拨号/
+    /// 失败分派全复用 [`Self::preview_streaming`],首帧后即回消费手柄,
+    /// 逐块消费与重组归调用方 sync)。T5 的 e2e 直驱面
+    /// ([`Daemon::clipboard_ctrl_stream`] 经 [`Self::clipboard_streaming`])
+    /// 归并至此薄转发。
+    pub(crate) async fn clipboard_fetch_stream(
         &self,
         state: &Arc<DaemonState>,
         device: &str,
         req: CtrlRequest,
     ) -> Result<CtrlStreamOutcome, CtrlErr> {
         self.preview_streaming(state, device, req).await
+    }
+
+    /// 剪切板流式请求(V4-2 T5 e2e 直驱面后端,fetch 生产面归
+    /// [`Self::clipboard_fetch_stream`]):薄包转发。
+    pub(crate) async fn clipboard_streaming(
+        &self,
+        state: &Arc<DaemonState>,
+        device: &str,
+        req: CtrlRequest,
+    ) -> Result<CtrlStreamOutcome, CtrlErr> {
+        self.clipboard_fetch_stream(state, device, req).await
+    }
+
+    /// 池内活连接的设备清单(V4-2 T6 sync 的 broadcast_mutation 消费面
+    /// 「当前池内在线对端」):条目在池 ∧ 连接活([`conn_alive`])即入列
+    /// ——池条目只含对端(本机请求走短路,永不入池),死条目不滤出等待
+    /// 既有惰性驱逐,仅不进广播目标。
+    pub(crate) fn pooled_online_peers(&self) -> Vec<String> {
+        self.conns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| conn_alive(&p.conn))
+            .map(|(d, _)| d.clone())
+            .collect()
     }
 
     /// [`Self::preview_read_range`] 注)。
@@ -1913,8 +1951,15 @@ fn device_online(state: &DaemonState, device: &str) -> bool {
 /// CtrlPool 方法)→request 自身的 opaque 回指成环(E0391);置模块级后
 /// request 协程内型只含本次调用的实参类型,环剪断。`mux` = 入池 mux 位
 /// (协商 ∧ 直连):serve 分流见 [`serve_pooled`]。
+///
+/// V4-2 T6 连接即对账(发起端钩点):本缝是「本端拨号建立直连并挂 serve」
+/// 的四个收口点(request 新拨/preview 新拨/ensure_warm/验证缝换新)的
+/// 统一挂载面,在此触发该对端的 reconcile(冷却 + 单飞在 sync actor 内
+/// 收口,多钩点并发触发幂等)——预热路径(ensure_warm)是单侧主动的主
+/// 连接源,挂钩在缝内即覆盖,无须逐调用点插桩。
 fn spawn_initiator_serve(conn: quinn::Connection, state: Arc<DaemonState>, device: &str, mux: bool) {
     let device = device.to_string();
+    crate::clipboard::on_peer_ready(&state, &device);
     tokio::spawn(async move {
         serve_pooled(conn, state, &device, mux).await;
     });
@@ -2455,6 +2500,13 @@ async fn respond_session(
                 .ctrl()
                 .warm_insert(&from, ep.clone(), o.conn.clone(), None, mux);
             if inserted {
+                // V4-2 T6 连接即对账(被动侧钩点):accept 入池即触发本端
+                // 对该对端的 reconcile——大 pk 侧从不主动拨(单侧主动由公
+                // 钥序破缺),被动侧的对账由此缝驱动;发起端的挂钩在
+                // spawn_initiator_serve 缝(直连)/request 拨号臂(中继)。
+                // 单侧对账已双向收敛(fetch 全量 + 尾推),双侧触发是幂等
+                // 加速(冷却 + 单飞收口,不双跑)。
+                crate::clipboard::on_peer_ready(&state, &from);
                 serve_pooled(o.conn, state, &from, mux).await;
             } else {
                 let grace = warm_decline_grace();

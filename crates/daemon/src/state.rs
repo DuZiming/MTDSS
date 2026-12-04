@@ -162,6 +162,14 @@ pub(crate) struct DaemonState {
     /// 与 Task 6 sync / Task 7 api / Task 8 capture 共享本单份;shutdown
     /// 走 flush 屏障(见 lib.rs Daemon::shutdown)。
     clipboard: Arc<crate::clipboard::ClipboardStore>,
+    /// 剪切板同步 actor(V4-2 T6):连接即对账/在线增量广播/旧端跳过的
+    /// 簿记与计数单份(语义见 clipboard::sync)。随 state 常驻(进程内
+    /// 单份,双 daemon 测试态各持独立实例互不串扰)。
+    clipboard_sync: Arc<crate::clipboard::sync::ClipboardSyncActor>,
+    /// 剪切板 serve 旧端形态注错(V4-2 T6 e2e 专用,生产恒 false):
+    /// 置位即剪切板三臂回「缺 body INTERNAL」单帧(旧端线上形态),
+    /// sync 跳过集的实机断言面;经 doc(hidden) Daemon 缝翻转。
+    clipboard_old_peer_fault: AtomicBool,
     /// 更新服务(M4b Task 11):update.* RPC 的执行体与后台检查循环的状态。
     /// Windows = 真服务;非 Windows 单元占位(见 [`UpdateSvc`])。配置由
     /// Daemon::start 装配(生产 env 推导 / 测试注入),此处只持句柄。
@@ -291,6 +299,8 @@ impl DaemonState {
             jobs,
             tasks,
             clipboard,
+            clipboard_sync: Arc::new(crate::clipboard::sync::ClipboardSyncActor::new()),
+            clipboard_old_peer_fault: AtomicBool::new(false),
             update,
             guard: RwLock::new(Arc::new(RootGuard::new(authorized_roots))),
             photo,
@@ -581,6 +591,24 @@ impl DaemonState {
     /// 出借(store 无 &self 借用面;同 [`Self::tasks`] 模式)。
     pub(crate) fn clipboard(&self) -> Arc<crate::clipboard::ClipboardStore> {
         self.clipboard.clone()
+    }
+
+    /// 剪切板同步 actor(V4-2 T6):sync 面(on_peer_ready/note_dirty/
+    /// broadcast_mutation/reconcile)与 serve 旧端注错缝的共享句柄。
+    /// 克隆 Arc 出借(同 [`Self::clipboard`] 模式)。
+    pub(crate) fn clipboard_sync(&self) -> Arc<crate::clipboard::sync::ClipboardSyncActor> {
+        self.clipboard_sync.clone()
+    }
+
+    /// 剪切板 serve 旧端形态注错直读(serve 剪切板臂的注错缝;生产恒
+    /// false,e2e 经 doc(hidden) 缝翻转)。
+    pub(crate) fn clipboard_old_peer_fault(&self) -> bool {
+        self.clipboard_old_peer_fault.load(Ordering::SeqCst)
+    }
+
+    /// 剪切板 serve 旧端形态注错置位(e2e 注入面后端)。
+    pub(crate) fn set_clipboard_old_peer_fault(&self, on: bool) {
+        self.clipboard_old_peer_fault.store(on, Ordering::SeqCst);
     }
 
     /// 更新服务句柄(Task 11;仅 Windows 有真实现——后台循环经它 run,

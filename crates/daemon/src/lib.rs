@@ -932,6 +932,116 @@ impl Daemon {
             .map_err(|e| e.rpc().1)
     }
 
+    /// 剪切板带缩略图的文件条目注入(测试直驱面,V4-2 T6 e2e:blob 面
+    /// 的对账物化/孤儿断言原料——单文件条目 + 一张 blob;import RPC 面
+    /// 归 Task 7)。返回条目 id。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_upsert_file_entry(
+        &self,
+        name: &str,
+        ts_ms: u64,
+        device: &str,
+        thumb_jpeg: &[u8],
+    ) -> String {
+        let files = vec![crate::clipboard::ClipFile {
+            path: format!("C:\\sync-e2e\\{name}"),
+            name: name.to_string(),
+            size: 3,
+            mtime: ts_ms as i64,
+        }];
+        let thumb = self.state.clipboard().put_thumb(thumb_jpeg);
+        let entry = crate::clipboard::ClipEntry {
+            id: crate::clipboard::files_entry_id(device, &files),
+            is_files: true,
+            files,
+            thumbs: vec![thumb],
+            total_size: 3,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        let id = entry.id.clone();
+        self.state.clipboard().upsert(&entry);
+        id
+    }
+
+    /// 剪切板删除并录墓碑(T10 形态测试直驱面,V4-2 T6 e2e:store.delete
+    /// + 脏集记账 + 在线增量广播的生产接线形状——T10 的 api 臂即调本形)。
+    /// 返回是否变更。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_delete_entry(&self, id: &str, deleted_ms: u64, by: &str) -> bool {
+        let tomb = crate::clipboard::ClipTomb {
+            id: id.to_string(),
+            deleted_ms,
+            deleted_by: by.to_string(),
+        };
+        let changed = self.state.clipboard().delete(&tomb);
+        if changed {
+            crate::clipboard::sync::note_dirty(&self.state, &[id.to_string()]);
+            crate::clipboard::sync::broadcast_mutation(&self.state);
+        }
+        changed
+    }
+
+    /// 剪切板脏集记账(测试直驱面,V4-2 T6 e2e:广播前把本机变更 id 记入
+    /// 同步 actor;生产调用面归 T7/T8/T9 接线)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_note_mutation(&self, ids: &[String]) {
+        crate::clipboard::sync::note_dirty(&self.state, ids);
+    }
+
+    /// 剪切板在线增量广播(测试直驱面,V4-2 T6 e2e:对池内活连接对端发
+    /// clipboard_push;生产调用面归 T7/T8/T9/T10 接线)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_broadcast(&self) {
+        crate::clipboard::sync::broadcast_mutation(&self.state);
+    }
+
+    /// 剪切板连接即对账触发(测试直驱面,V4-2 T6 e2e:强制某对端的
+    /// reconcile——连接钩点(sync::on_peer_ready)的手动等价面;冷却 +
+    /// 单飞同生产语义)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_on_peer_ready(&self, device: &str) {
+        crate::clipboard::sync::on_peer_ready(&self.state, device);
+    }
+
+    /// 剪切板旧端形态注错开关(测试直驱面,V4-2 T6 e2e:置位即本机 serve
+    /// 剪切板三臂回「缺 body INTERNAL」单帧——旧端线上形态,对端的跳过
+    /// 集实机断言面;生产恒 false)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_set_old_peer_fault(&self, on: bool) {
+        self.state.set_clipboard_old_peer_fault(on);
+    }
+
+    /// 剪切板同步 actor 计数与跳过集快照(测试直驱面,V4-2 T6 e2e:
+    /// reconciles/pushSends/pushSkips 计数 + skipped 在册直读——无重试
+    /// 风暴与跳过集生效的可断言面)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_sync_stats(&self, device: &str) -> serde_json::Value {
+        let actor = self.state.clipboard_sync();
+        let (reconciles, push_sends, push_skips) = actor.counters();
+        serde_json::json!({
+            "reconciles": reconciles,
+            "pushSends": push_sends,
+            "pushSkips": push_skips,
+            "skipped": actor.is_skipped(device),
+        })
+    }
+
+    /// 剪切板墓碑 id 清单(测试直驱面,V4-2 T6 e2e:墓碑传播断言面——
+    /// 删除后 tombstone 应随广播/对账到对端)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_tombstone_ids(&self) -> Vec<String> {
+        self.state
+            .clipboard()
+            .tombstones()
+            .into_iter()
+            .map(|t| t.id)
+            .collect()
+    }
+
     /// 打洞失败记忆:armed 在册直读(测试直驱面,V3-6 T9 回切编舞的同步
     /// 点——armed 清即回切已发)。不进 RPC 契约。
     #[doc(hidden)]

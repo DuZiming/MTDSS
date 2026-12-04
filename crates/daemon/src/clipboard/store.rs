@@ -182,6 +182,16 @@ impl ClipboardStore {
     /// 删除一条并录墓碑(跨端墓碑传播的本地落地面):同步清该条目
     /// thumbs blob 与 clip-cache;同 id 已有墓碑保留较新;条目不在场也
     /// 录墓碑(压制未来对账回灌)。返回是否变更。
+    ///
+    /// **墓碑 vs 在场条目的时刻仲裁**(V4-2 T6 携带修,reconcile 全量
+    /// fetch 回放面的发散环收口):墓碑时刻**不早于**在场条目 = 删胜才
+    /// 摘除;**早于**在场条目(陈旧墓碑,典型 = 对端 fetch 全量回放里
+    /// 的旧删除撞上本端「复活晚于删除」的新态)只录墓碑不摘条目——无
+    /// 仲裁摘除会把较新条目错误抹掉,并在下次全量对账形成「条目被抹 →
+    /// digest 永不等 → 再 fetch 再抹」的发散环(apply 序条目先行、墓碑
+    /// 随行,陈旧墓碑会反向吞掉刚应用的条目)。等于删除时刻 = 墓碑胜
+    /// ([`super::merge::tomb_wins`] 同口径)。本机用户删除恒 now-ms >
+    /// 条目时刻,删除路径行为不变。
     pub(crate) fn delete(&self, t: &ClipTomb) -> bool {
         let mut inner = lock_ok(&self.inner);
         let mut changed = false;
@@ -196,9 +206,16 @@ impl ClipboardStore {
             }
             _ => {}
         }
-        if let Some(e) = inner.entries.remove(&t.id) {
-            purge_artifacts(&self.home, &e.id, &e.thumbs);
-            changed = true;
+        // 时刻仲裁(见方法注):删胜才摘除
+        let tomb_wins_locally = inner
+            .entries
+            .get(&t.id)
+            .is_some_and(|e| t.deleted_ms >= e.last_copied_ms);
+        if tomb_wins_locally {
+            if let Some(e) = inner.entries.remove(&t.id) {
+                purge_artifacts(&self.home, &e.id, &e.thumbs);
+                changed = true;
+            }
         }
         if changed {
             // 墓碑 30 天过期同写路径清扫
@@ -266,6 +283,39 @@ impl ClipboardStore {
     #[cfg(test)]
     fn write_count(&self) -> u64 {
         self.writes.load(Ordering::Relaxed)
+    }
+
+    /// 孤儿缩略图清扫(V4-2 T6 缓债②的余下半边):枚举
+    /// `clipboard-thumbs/` 盘上文件,删除**无活条目引用**的(名称差集)
+    /// ——serve push 臂只收口了「被压制/无变更条目本次新落件即撤」的
+    /// 一半;「upsert true 走折叠臂时既有条目保留旧 refs、本次新落 refs
+    /// 被弃」的另一半是 store 级缓债,差集清扫一并收口(全量对账收口
+    /// 处调一次,sync 消费;测试直驱)。返回删除数。尽力而为(读目录
+    /// 失败 = 目录未建,零孤儿;单件删除失败不拦)。竞态面:并发
+    /// put_thumb(捕获/对端应用)刚落未挂引用的窗内可被误扫——后果 =
+    /// 引用悬空取图 None(UI 无封面,条目照常),store 注既定口径,
+    /// 可丢便利数据下不成比例防御。
+    pub(crate) fn sweep_orphan_thumbs(&self) -> usize {
+        let referenced: std::collections::HashSet<String> = lock_ok(&self.inner)
+            .entries
+            .values()
+            .flat_map(|e| e.thumbs.iter().map(|t| t.file.clone()))
+            .collect();
+        let dir = self.home.join(THUMBS_DIR);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return 0; // 目录未建 = 零孤儿
+        };
+        let mut removed = 0usize;
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !referenced.contains(&name) && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            tracing::debug!(removed, "剪切板孤儿缩略图清扫(差集面)");
+        }
+        removed
     }
 
     /// 写路径收口:轮换三闸(条数/TTL/保险丝,经 [`merge::rotate`])+
@@ -1039,5 +1089,78 @@ mod tests {
         store.flush();
         let reopened = ClipboardStore::start(dir.path());
         assert_eq!(reopened.tombstones(), vec![fresh], "清扫随镜像持久");
+    }
+
+    /// delete 的墓碑 vs 在场条目时刻仲裁(V4-2 T6 携带修,reconcile 全量
+    /// 回放发散环收口):陈旧墓碑(早于在场条目)只录墓碑不摘条目;新鲜
+    /// 墓碑(不早于条目)照常摘除;条目不在场照常录墓碑。
+    #[test]
+    fn stale_tomb_keeps_newer_entry_fresh_tomb_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let base = now_ms();
+        let e = text_entry("revived", base + 100, "dev-a");
+        assert!(store.upsert(&e));
+        // 陈旧墓碑(早于条目 100ms):只录墓碑,条目保留(复活态不被抹)
+        let stale = ClipTomb {
+            id: e.id.clone(),
+            deleted_ms: base,
+            deleted_by: "dev-b".into(),
+        };
+        assert!(store.delete(&stale), "录墓碑 = 变更");
+        assert!(store.get(&e.id).is_some(), "陈旧墓碑不得摘除较新条目");
+        assert_eq!(store.tombstones(), vec![stale.clone()], "墓碑在场(压制后续迟到回灌)");
+        // 同 id 更新复制迟到(不晚于墓碑)仍被压制(仲裁面只管在场摘除,
+        // upsert 的 tomb_wins 面不变)
+        let mut stale_copy = e.clone();
+        stale_copy.last_copied_ms = base;
+        assert!(!store.upsert(&stale_copy), "迟到旧复制仍被墓碑压制");
+        assert!(store.get(&e.id).is_some(), "压制不摘除既存条目");
+        // 新鲜墓碑(晚于条目):照常摘除
+        let fresh = ClipTomb {
+            id: e.id.clone(),
+            deleted_ms: base + 200,
+            deleted_by: "dev-b".into(),
+        };
+        assert!(store.delete(&fresh));
+        assert!(store.get(&e.id).is_none(), "删胜摘除");
+        assert_eq!(store.tombstones(), vec![fresh], "较新墓碑覆盖");
+    }
+
+    /// 孤儿缩略图差集清扫(V4-2 T6 缓债②):无引用盘上件扫除,活条目
+    /// 引用件保留;目录未建 = 零孤儿零错。
+    #[test]
+    fn sweep_orphan_thumbs_removes_unreferenced_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        // 活条目 + 其引用 blob
+        let e = text_entry("with-thumb", now_ms(), "dev-a");
+        let keep = store.put_thumb(b"referenced-jpeg");
+        let mut with_thumb = e.clone();
+        with_thumb.thumbs = vec![keep.clone()];
+        store.upsert(&with_thumb);
+        // 孤儿两件:无主 put(返回引用即弃)+ 手造陌生名
+        store.put_thumb(b"never-referenced");
+        std::fs::write(
+            dir.path().join(THUMBS_DIR).join("stranger.jpg"),
+            b"orphan",
+        )
+        .unwrap();
+        let removed = store.sweep_orphan_thumbs();
+        assert_eq!(removed, 2, "恰两孤儿扫除: {removed}");
+        assert!(
+            dir.path().join(THUMBS_DIR).join(&keep.file).exists(),
+            "活条目引用件保留"
+        );
+        assert_eq!(
+            store.thumb_bytes(&keep).unwrap(),
+            b"referenced-jpeg",
+            "保留件字节完好"
+        );
+        // 再扫:稳态零删除(幂等)
+        assert_eq!(store.sweep_orphan_thumbs(), 0, "稳态再扫零删除");
+        // 目录未建的空 home:零孤儿零错
+        let empty = ClipboardStore::start(tempfile::tempdir().unwrap().path());
+        assert_eq!(empty.sweep_orphan_thumbs(), 0);
     }
 }
