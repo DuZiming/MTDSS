@@ -165,6 +165,8 @@ fn entry_bytes_estimate(e: &ClipEntry) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::clipboard::text_entry_id;
 
@@ -323,7 +325,7 @@ mod tests {
         // 条目/墓碑同值 (id, ms) 不互消(域标签分离)
         let ce = ClipEntry { id: "x".into(), last_copied_ms: 7, ..Default::default() };
         let ct = ClipTomb { id: "x".into(), deleted_ms: 7, deleted_by: String::new() };
-        assert_ne!(fold_hash(&[ce.clone()], &[]), fold_hash(&[], &[ct.clone()]), "域分离");
+        assert_ne!(fold_hash(from_ref(&ce), &[]), fold_hash(&[], from_ref(&ct)), "域分离");
         assert_ne!(fold_hash(&[ce], &[ct]), fold_hash(&[], &[]), "同值不互消");
     }
 

@@ -308,7 +308,7 @@ mod tests {
     fn big_noise_jpeg() -> Vec<u8> {
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(512, 512, |x, y| {
             // 确定性伪噪声(逐像素哈希;JPEG 最坏输入)
-            let v = (x.wrapping_mul(73856_093).wrapping_mul(31) ^ y.wrapping_mul(19349_663)) as u8;
+            let v = (x.wrapping_mul(73_856_093).wrapping_mul(31) ^ y.wrapping_mul(19_349_663)) as u8;
             image::Rgb([v, v.rotate_left(3), !v])
         }));
         let mut out = Vec::new();
@@ -422,7 +422,7 @@ mod tests {
     fn files_metadata_fields_and_capture_fields() {
         let (dir, store) = test_store();
         let p = tmp_file(dir.path(), "报告 最终版.txt", 123);
-        let e = build_files_entry(&store, "dev-b", &[p.clone()], 99).expect("在场");
+        let e = build_files_entry(&store, "dev-b", std::slice::from_ref(&p), 99).expect("在场");
         assert_eq!(e.files.len(), 1);
         let f = &e.files[0];
         assert_eq!(f.name, "报告 最终版.txt");

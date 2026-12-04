@@ -6,16 +6,17 @@
 //! 粘贴缓存 = `{home}/clip-cache/<entry_id>/`(本机粘贴面,随条目退役/
 //! 墓碑删除清理)。
 //!
-//! **写面**:内存 `Mutex<StoreInner>` 为权威;专属写线程(`std::thread`
-//! + mpsc 定时等待,**非 tokio worker**——store 由 async 调用但不得占用
-//! worker;brief 的「park_timeout 去抖」语义以 mpsc 原生 `recv_timeout`
-//! 承载:同为无忙等定时挂起,免 park/unpark 跨线程簿记)承担落盘:变更
-//! 把整镜像序列化后投递,线程按 [`WRITE_DEBOUNCE_MS`] **前沿去抖**合并
-//! (首个变更定窗,窗内后续变更覆盖式并入,一窗一写,捕获风暴不逐条刷
-//! 盘),落盘复用 [`crate::session::write_atomic`](同目录临时件 fsync 后
-//! rename,半写不可见)。[`ClipboardStore::flush`] 是同步屏障:Flush 与
-//! Dirty 同队列 FIFO,应答即此前全部变更已落盘(daemon shutdown 调;
-//! store 弃时写线程写尽待写体再退,尽力而为的临终补写)。
+//! **写面**:内存 `Mutex<StoreInner>` 为权威;专属写线程
+//! (`std::thread` + mpsc 定时等待,**非 tokio worker**——store 由 async
+//! 调用但不得占用 worker;brief 的「park_timeout 去抖」语义以 mpsc 原生
+//! `recv_timeout` 承载:同为无忙等定时挂起,免 park/unpark 跨线程簿记)
+//! 承担落盘:变更把整镜像序列化后投递,线程按 [`WRITE_DEBOUNCE_MS`]
+//! **前沿去抖**合并(首个变更定窗,窗内后续变更覆盖式并入,一窗一写,
+//! 捕获风暴不逐条刷盘),落盘复用 [`crate::session::write_atomic`](同
+//! 目录临时件 fsync 后 rename,半写不可见)。[`ClipboardStore::flush`]
+//! 是同步屏障:Flush 与 Dirty 同队列 FIFO,应答即此前全部变更已落盘
+//! (daemon shutdown 调;store 弃时写线程写尽待写体再退,尽力而为的临终
+//! 补写)。
 //!
 //! **损坏面**(沿 [`crate::taskstore`] 先例):解析失败/非 UTF-8 → 改名
 //! `clipboard.json.bad-<ts>` 留底后从空重开 + warn。与任务记录口径的
@@ -537,7 +538,7 @@ fn sweep_expired_tombs(tombs: &mut HashMap<String, ClipTomb>, now: u64) -> bool 
 
 /// 文件表规范化:按 path 升序(store 边界的 id 稳定面——files_entry_id
 /// 对文件序敏感,上游漏排序的载荷不得破去重;T2 评审携带要求)。
-fn canonicalize_files(files: &mut Vec<ClipFile>) {
+fn canonicalize_files(files: &mut [ClipFile]) {
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 }
 
