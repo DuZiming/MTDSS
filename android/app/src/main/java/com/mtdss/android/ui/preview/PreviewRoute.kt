@@ -20,11 +20,12 @@ object PreviewRoute {
     private val AUDIO_EXTS =
         setOf("mp3", "flac", "wav", "aac", "ogg", "m4a", "wma", "opus")
 
-    /** 文档扩展名词表(pdf/office/md/文本;preview.ts text 高亮语言域同源)。 */
+    /** 文档扩展名词表(pdf/md/文本;preview.ts text 高亮语言域同源)。office
+     *  族(doc/docx/xls/xlsx/csv/ppt/pptx)2026-12-01 裁定移除预览——不
+     *  在 DOC 表即落 UNSUPPORTED 类型页;MIME 表保留 open-as 面。 */
     private val DOC_EXTS =
         setOf(
             "pdf",
-            "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx",
             "md", "txt", "log",
             "rs", "ts", "tsx", "js", "mjs", "cjs", "jsx", "py", "go", "java", "kt", "kts",
             "swift", "c", "h", "cpp", "cc", "cxx", "hpp", "cs", "rb", "php", "sh", "bash",
@@ -32,14 +33,13 @@ object PreviewRoute {
             "conf", "xml", "html", "css", "sql",
         )
 
-    /** doc 扩展名 → previewer kind 词面(preview.ts KIND_BY_EXT office/md/text 段同源)。 */
+    /** doc 扩展名 → previewer kind 词面(preview.ts KIND_BY_EXT md/text 段
+     *  同源;office 族移除后不再入表——containerOf 已将其落 UNSUPPORTED,
+     *  本表仅对 DOC 容器内扩展生效)。 */
     private val DOC_KIND_BY_EXT: Map<String, String> = buildMap {
         put("pdf", "pdf")
-        put("doc", "docx"); put("docx", "docx")
-        put("xls", "xlsx"); put("xlsx", "xlsx"); put("csv", "xlsx")
-        put("ppt", "pptx"); put("pptx", "pptx")
         put("md", "md")
-        for (ext in DOC_EXTS - setOf("pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "md")) {
+        for (ext in DOC_EXTS - setOf("pdf", "md")) {
             put(ext, "text")
         }
     }

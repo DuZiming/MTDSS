@@ -491,9 +491,12 @@ struct BrowseView: View {
                 Button("重试") { Task { await vm.reload() } }
             }
         } else if vm.loading && vm.entries.isEmpty {
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 Spacer()
                 ProgressView()
+                Text("正在取数…")
+                    .font(.system(size: 13))
+                    .foregroundColor(.secondary)
                 Spacer()
             }
         } else {

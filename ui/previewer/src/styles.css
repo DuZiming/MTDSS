@@ -279,18 +279,6 @@
   font-size: 13px;
   line-height: 1.5;
 }
-.mtdss-preview__office-styles {
-  display: none;
-}
-.mtdss-preview__office-loading {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-}
 .mtdss-preview__spinner {
   width: 22px;
   height: 22px;
@@ -303,26 +291,6 @@
   to {
     transform: rotate(360deg);
   }
-}
-.mtdss-preview__office-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-}
-.mtdss-preview__office-page {
-  width: 100%;
-  max-width: 860px;
-  background: var(--_control-bg);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
-}
-.mtdss-preview__office-pptx {
-  width: 100%;
-  min-height: 240px;
 }
 .mtdss-preview__sheet-tabs {
   flex: none;
@@ -456,10 +424,6 @@
   inset: 0;
   overflow: hidden;
   pointer-events: none; /* 静态封面:零交互 */
-}
-.mtdss-cover__clip .mtdss-preview__office-loading,
-.mtdss-cover__clip .mtdss-preview__sheet-tabs {
-  display: none; /* 封面裁剪呈现:spinner/页签不入镜 */
 }
 /* ---- 文本查看器(field r15 #2 起;field r18 撤目录/minimap,搜索条留存)---- */
 .mtdss-preview__text-row {
@@ -636,4 +600,23 @@
   background: var(--_control-bg, #ffffff);
   border: 1px solid var(--_border, #d9d9d6);
   border-radius: 4px;
+}
+
+/* 全量取数在飞覆盖层(V4-1b T5):fetchWithTimeout 在飞期全屏 pending
+ * 面(spinner+「正在取数…」),45s 看门狗窗内等待反馈;body 级固定单件,
+ * 引用计数归零摘除。 */
+.mtdss-preview__fetch-pending {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: var(--_control-bg, #ffffff);
+  z-index: 9999;
+}
+.mtdss-preview__fetch-pending__note {
+  font-size: 13px;
+  color: var(--_fg, #333333);
 }

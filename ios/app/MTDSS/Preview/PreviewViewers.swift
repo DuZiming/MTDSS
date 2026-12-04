@@ -7,7 +7,7 @@
 ///   WKWebView previewer 播放框(autoPlay 旗;playsinline 双保险);
 /// - audio = previewer mountAudio(r51 #1:WKWebView `<audio controls>` http
 ///   直连,与视频同径;AVPlayer 直连真机系统性失败随撤);
-/// - doc(pdf/office/md/文本)= WKWebView 宿主页 + previewer bundle(自管
+/// - doc(pdf/md/文本)= WKWebView 宿主页 + previewer bundle(office 族 2026-12-01 移除,
 ///   scheme 同源面,boot 经 WKUserScript 注入,[PreviewBoot] 单点);
 /// - unsupported = 类型页 + 下载引导。真机解码/WebView 真渲染留冒烟。
 
@@ -272,7 +272,7 @@ final class PreviewWebViewBox {
 }
 
 /**
- * 文档容器(WKWebView;pdf/office/md/文本 = previewer bundle 真渲染):宿主
+ * 文档容器(WKWebView;pdf/md/文本 = previewer bundle 真渲染):宿主
  * 页 = mtdsspreview://localhost/preview.html(自管 scheme 同源面,见
  * ``PreviewProxySchemeHandler``——宿主页 + bundle 资产 + 回环代理同源,
  * fetch 零 CORS,previewer bundle 零改动)。boot(`{req, handle}` 形,
@@ -412,12 +412,18 @@ struct PreviewErrorFace: View {
 }
 
 /// 加载面(句柄开启在途;dark = 黑观看面白转圈,文档容器浅底传 false)。
+/// 2026-12-02 加载面统一:阻塞级 = spinner + 「正在取数…」三端同形。
 struct PreviewLoadingFace: View {
     var dark: Bool = true
 
     var body: some View {
-        ProgressView()
-            .tint(dark ? .white.opacity(0.7) : Color(uiColor: .systemGray))
+        VStack(spacing: 10) {
+            ProgressView()
+                .tint(dark ? .white.opacity(0.7) : Color(uiColor: .systemGray))
+            Text("正在取数…")
+                .font(.system(size: 13))
+                .foregroundColor(dark ? .white.opacity(0.7) : Color(uiColor: .systemGray))
+        }
     }
 }
 

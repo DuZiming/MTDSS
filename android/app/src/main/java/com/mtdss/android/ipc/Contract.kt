@@ -212,6 +212,10 @@ data class DirEntry(
     /** r62 #6:信息面板三时间(引擎 list 已发;iOS r24 #5 同源,缺省 0 = 不显)。 */
     val ctimeMs: Long = 0,
     val atimeMs: Long = 0,
+    /** V4-1b T10:媒体像素宽/高(增量可选面:>0 双键在册才非 null,信息
+     *  面板分辨率行;桌面扫描/旧对端恒 null = 不显)。 */
+    val width: Int? = null,
+    val height: Int? = null,
 )
 
 data class ListResult(val entries: List<DirEntry>, val truncated: Boolean)
@@ -738,6 +742,8 @@ object Contract {
         durationSecs = v.opt("duration_secs").asDoubleOrNull(),
         ctimeMs = v.opt("ctime_ms").asLongOrNull() ?: 0,
         atimeMs = v.opt("atime_ms").asLongOrNull() ?: 0,
+        width = v.opt("width").asLongOrNull()?.toInt(),
+        height = v.opt("height").asLongOrNull()?.toInt(),
     )
 
     internal fun parseTransferJob(v: JVal): TransferJob = TransferJob(

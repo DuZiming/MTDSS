@@ -119,6 +119,9 @@ class BrowseViewModel(
     private var history = listOf(rootPath)
     private var historyIndex = 0
 
+    /** 滚动位置记忆(field 终版:已移 ScrollMemory 单例——VM 也在 when
+     * 块类型变更时销毁,三修败因之二。)*/
+
     init {
         if (initialHistory.isNotEmpty() && initialHistoryIndex in initialHistory.indices) {
             history = initialHistory

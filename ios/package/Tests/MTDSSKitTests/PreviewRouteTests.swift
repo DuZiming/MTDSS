@@ -43,8 +43,17 @@ final class PreviewRouteTests: XCTestCase {
     }
 
     func testDocExtsRouteToDoc() {
+        // office 七扩展 2026-12-01 裁定移除预览 → unsupported(先钉)
+        for name in ["a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx"] {
+            XCTAssertEqual(
+                PreviewRoute.containerOf(name: name),
+                .unsupported,
+                "name=[\(name)] → unsupported(office 移除)",
+            )
+        }
+        // 其余文档扩展照旧 doc 容器
         for name in [
-            "a.pdf", "a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx",
+            "a.pdf",
             "a.md", "a.txt", "a.log",
             "a.rs", "a.ts", "a.tsx", "a.js", "a.mjs", "a.cjs", "a.jsx", "a.py", "a.go",
             "a.java", "a.kt", "a.kts", "a.swift", "a.c", "a.h", "a.cpp", "a.cc", "a.cxx",
@@ -104,17 +113,14 @@ final class PreviewRouteTests: XCTestCase {
         )
     }
 
-    // MARK: doc kind 词面(preview.ts KIND_BY_EXT office/md/text 段同源)
+    // MARK: doc kind 词面(preview.ts KIND_BY_EXT md/text 段同源;office 族
+    // 2026-12-01 移除预览——containerOf 落 unsupported,docKindOf 无键)
 
     func testDocKindOf() {
         XCTAssertEqual(PreviewRoute.docKindOf(name: "a.pdf"), "pdf")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.doc"), "docx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.docx"), "docx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.xls"), "xlsx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.xlsx"), "xlsx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.csv"), "xlsx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.ppt"), "pptx")
-        XCTAssertEqual(PreviewRoute.docKindOf(name: "a.pptx"), "pptx")
+        for n in ["a.doc", "a.docx", "a.xls", "a.xlsx", "a.csv", "a.ppt", "a.pptx"] {
+            XCTAssertNil(PreviewRoute.docKindOf(name: n), "\(n) office 移除后无 kind(unsupported 容器)")
+        }
         XCTAssertEqual(PreviewRoute.docKindOf(name: "a.md"), "md")
         XCTAssertEqual(PreviewRoute.docKindOf(name: "a.txt"), "text")
         XCTAssertEqual(PreviewRoute.docKindOf(name: "a.rs"), "text")

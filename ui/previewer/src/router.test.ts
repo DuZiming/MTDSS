@@ -86,7 +86,7 @@ describe("mountPreview kind 路由分发", () => {
     h2.destroy();
   });
 
-  it("未实现 kind(unsupported)→ 占位面板:该格式暂未支持+文件名(docx/xlsx/pptx 自 T18 起走 office 查看器,video/audio 自 T21 起真查看器,分发面各归其测试)", () => {
+  it("未实现 kind(unsupported)→ 占位面板:该格式暂未支持+文件名(office 族 doc/xls/ppt/docx/xlsx/pptx 2026-12-01 裁定移除预览,自本波落此面)", () => {
     const el = document.createElement("div");
     document.body.appendChild(el);
     const handle = mountPreview(el, req("unsupported", {}, "文件.bin"), () => {});

@@ -151,6 +151,11 @@ pub(crate) struct TaskRec {
     pub created_ms: u64,
     /// 终态落定时刻(epoch 毫秒;未终态 None)。
     pub finished_ms: Option<u64>,
+    /// 首字节到达时刻(epoch 毫秒;2026-12-03 field:终态均速分母改
+    /// 「仅传输时长」——created→finished 含排队/打洞/扫描全等待,均速
+    /// 被稀释显示偏慢;本字段记首个进度事件(引擎首条字节回调)的
+    /// epoch,None = 未收到字节(queued/打洞中)。
+    pub first_byte_ms: Option<u64>,
 }
 
 /// 任务记录持久层:内存 HashMap 为权威,`{home}/tasks.json` 为镜像。

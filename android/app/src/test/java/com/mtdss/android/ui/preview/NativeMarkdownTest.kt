@@ -59,4 +59,57 @@ class NativeMarkdownTest {
         assertTrue(blocks[0] is MdBlock.Quote)
         assertTrue(blocks[1] is MdBlock.Rule)
     }
+
+    // ── V4-1b T9:GFM 管道表(建票票源 r70l 降级票)──────────────────────
+
+    @Test
+    fun tableBasicTwoColumns() {
+        val blocks = parseMarkdown("| 名称 | 数量 |\n| --- | --- |\n| 甲 | 1 |\n| 乙 | 2 |\n")
+        assertEquals(1, blocks.size)
+        val t = blocks[0] as MdBlock.Table
+        assertEquals(2, t.header.size)
+        assertEquals("名称", t.header[0][0].text)
+        assertEquals(2, t.rows.size)
+        assertEquals("1", t.rows[0][1][0].text)
+    }
+
+    @Test
+    fun tableThreeColumnsWithAlignment() {
+        val blocks = parseMarkdown("| 甲 | 乙 | 丙 |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |\n")
+        val t = blocks[0] as MdBlock.Table
+        assertEquals(3, t.align.size)
+        assertEquals("左", 0, t.align[0])
+        assertEquals("中", 1, t.align[1])
+        assertEquals("右", 2, t.align[2])
+    }
+
+    @Test
+    fun tableEscapedPipeStaysInCell() {
+        val blocks = parseMarkdown("| 甲 | 乙 |\n| --- | --- |\n| a\\|b | c |\n")
+        val t = blocks[0] as MdBlock.Table
+        assertEquals(listOf("a|b", "c"), t.rows[0].map { it.joinToString("") { s -> s.text } })
+    }
+
+    @Test
+    fun tableRaggedRowPaddedToHeaderWidth() {
+        val blocks = parseMarkdown("| 甲 | 乙 | 丙 |\n| --- | --- | --- |\n| 只有 | 一格 |\n")
+        val t = blocks[0] as MdBlock.Table
+        assertEquals("ragged 行 pad 到表头宽", 3, t.rows[0].size)
+    }
+
+    @Test
+    fun pipeLineWithoutSeparatorFallsToPara() {
+        val blocks = parseMarkdown("普通段落 带 | 竖线\n")
+        assertEquals(1, blocks.size)
+        assertTrue("无分隔行 = 非表,落原文段落", blocks[0] is MdBlock.Para)
+    }
+
+    @Test
+    fun tableCellCarriesInlineStyles() {
+        val blocks = parseMarkdown("| 甲 | 乙 |\n| --- | --- |\n| **粗**与`码` | [链](http://x) |\n")
+        val t = blocks[0] as MdBlock.Table
+        assertTrue("格内粗体", t.rows[0][0][0].bold)
+        assertTrue("格内代码", t.rows[0][0].any { it.code })
+        assertTrue("格内链接", t.rows[0][1][0].link)
+    }
 }

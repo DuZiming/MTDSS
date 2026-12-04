@@ -137,27 +137,19 @@ describe("cover:pdf 首页 canvas(pdf.js 假工)", () => {
   });
 });
 
-describe("cover:office 裁剪呈现(尺寸门)", () => {
-  it("≤门 → mountPreview 进裁剪壳(destroy 透传);>门 → 文件图标", async () => {
+describe("cover:office 移除后落文件图标(2026-12-01 裁定)", () => {
+  it("docx/xlsx/pptx → 图标,零 mountPreview(不再整档挂载)", async () => {
     stubFetch({});
-    const ok = mount(req("docx", { meta: { name: "小.docx", size: 1024 } }));
+    const h = mount(req("docx", { meta: { name: "小.docx", size: 1024 } }));
     await settle();
-    expect(mountPreviewMock).toHaveBeenCalledTimes(1);
-    expect(mountPreviewMock.mock.calls[0][0].className).toContain("mtdss-cover__clip");
-    const inner = { destroy: vi.fn() };
-    mountPreviewMock.mockReturnValue(inner);
-    const h2 = mount(req("pptx", { meta: { name: "小.pptx", size: 2048 } }));
-    await settle();
-    h2.handle.destroy();
-    expect(inner.destroy).toHaveBeenCalledTimes(1);
-    ok.handle.destroy();
-
+    expect(h.host.querySelector(".mtdss-cover__icon")).not.toBeNull();
+    expect(mountPreviewMock).toHaveBeenCalledTimes(0);
+    h.handle.destroy();
     const big = mount(
       req("xlsx", { meta: { name: "巨.xlsx", size: 26 * 1024 * 1024 } }),
     );
     await settle();
     expect(big.host.querySelector(".mtdss-cover__icon")).not.toBeNull();
-    expect(mountPreviewMock).toHaveBeenCalledTimes(2); // 未增(超门不挂)
     big.handle.destroy();
   });
 });

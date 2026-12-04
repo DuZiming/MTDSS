@@ -15,6 +15,7 @@ import com.mtdss.android.send.SafFace
 import com.mtdss.android.transcode.AndroidRenditionTranscoder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.onSubscription
@@ -137,6 +138,11 @@ class RenditionResponder(
     /** 会话在册项(取消旗;管线闭包捕获直持,cancel 后表内摘除仍生效)。 */
     private class SessionJob(val cancelled: AtomicBoolean = AtomicBoolean(false))
 
+    /** 超时注入缝(测试面;生产恒常量——界/词面归 [SafBounded] 共享)。 */
+    internal var timeoutMsOverride: Long? = null
+
+    private fun safCallTimeoutMs(): Long = timeoutMsOverride ?: SAF_CALL_TIMEOUT_MS
+
     private suspend fun handleOpen(frame: EventFrame) {
         val requestId = requestId(frame) ?: return // 无路由键静默丢弃
         val path = frame.params.opt("path")?.asStringOrNull()
@@ -145,7 +151,16 @@ class RenditionResponder(
             ?: return refuse(requestId, "事件缺 start_at")
         // 源解析(共享单点):失败 = 拒答(daemon 落 unsupported → 查看端
         // 回退原流+海报;词面仅日志消费)
-        val src = BridgeSources.open(path, "转码", saf, inboxGrant, roots, photos).fold(
+        // 逐调用界(V4-1b 终审#1:三桥同面,T13 缝共享)——超时 refuse
+        // 稳定词(daemon 侧预算内得词面走 503 诚实面,不再死等)
+        val src = (kotlinx.coroutines.withTimeoutOrNull(safCallTimeoutMs()) {
+            scope.async(safPool("rendition")) {
+                BridgeSources.open(path, "转码", saf, inboxGrant, roots, photos)
+            }.await()
+        } ?: run {
+            refuse(requestId, SAF_CALL_TIMEOUT_WORD)
+            return
+        }).fold(
             onSuccess = { it },
             onFailure = { e -> return refuse(requestId, e.message ?: "App 无法开启转码会话") },
         )

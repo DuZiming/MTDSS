@@ -397,11 +397,26 @@ fn publish_timeout_override() -> Option<Duration> {
 const STORE_WRITE_MIN_GAP: Duration = Duration::from_secs(5);
 
 /// 是否终态(粘滞:落定后任何再翻转无操作)。
-/// 终态平均速度(2026-11-16 用户裁定):bytes_done / (finished-created)。
-/// created 含排队/建连时长=「全程均速」口径;未终态/时长为零 None。
+/// 终态平均速度(2026-12-03 field 二修:分母改为「仅传输时长」)。
+/// 旧口径 bytes_done/(finished-created) 含排队/打洞/扫描全等待——
+/// 均速被稀释显示偏慢(用户实机:传输中几百 KB/s,完成后显示仅几 MB/s
+/// 且远低于实际吞吐)。新口径:分母取 first_byte_ms(首字节到达)到
+/// finished 的时长;first_byte 缺席(零字节卡)回退旧口径。
 pub(crate) fn rec_avg_bps(r: &TaskRec) -> Option<u64> {
     let finished = r.finished_ms?;
-    (finished > r.created_ms).then(|| r.bytes_done * 1000 / (finished - r.created_ms))
+    let start = r.first_byte_ms.unwrap_or(r.created_ms);
+    let bps = (finished > start).then(|| r.bytes_done * 1000 / (finished - start));
+    // 诊断(field:均速口径验证——首次字节/建卡/终态三时刻 + 结果)
+    tracing::debug!(
+        id = %r.id,
+        bytes = r.bytes_done,
+        created_ms = r.created_ms,
+        first_byte_ms = ?r.first_byte_ms,
+        finished_ms = finished,
+        avg_bps = ?bps,
+        "终态均速诊断"
+    );
+    bps
 }
 
 fn is_terminal_state(s: &str) -> bool {
@@ -652,6 +667,10 @@ pub(crate) struct JobSnap {
     /// 跨命名空间不可比,重启加载历史时收件卡水位计数恒压发起端序号)。
     /// session 卡(无持久记录)None → list 排序按最新置尾、UI 反转置顶。
     pub created_ms: Option<u64>,
+    /// 传输相位(2026-12-03 field B:running 态细分,UI 可区分「准备中」
+    /// vs「传输中」)。false = 排队/打洞/扫描(无字节流);true = 字节
+    /// 在途。终态恒 true(到达终态前必有字节,零字节卡 false 无感)。
+    pub transferring: bool,
 }
 
 /// 驱动起步前的作业静态面(构造期一次定形:预扫计数与展示字段)。
@@ -719,6 +738,9 @@ struct JobMut {
     /// 中继兜底标记(v2-P1c T5;兜底生效即置位,直连恒 false)。
     relay: bool,
     started: Instant,
+    /// 首字节到达 epoch 毫秒(2026-12-03 field:终态均速分母改仅传输时长;
+    /// None = 尚无字节流 = 排队/打洞/扫描期)。
+    first_byte_ms: Option<u64>,
     last_progress_emit: Option<Instant>,
     /// 持久层进度回写的上次时刻(≥5s 节流,spec §4.1;FileDone 与状态
     /// 翻转不受此窗约束)。
@@ -778,6 +800,7 @@ impl JobCore {
                 skipped: 0,
                 relay: false,
                 started: Instant::now(),
+                first_byte_ms: None,
                 last_progress_emit: None,
                 last_store_write: None,
                 landed_base: 0,
@@ -819,6 +842,7 @@ impl JobCore {
             dst: self.meta.dst.clone(),
             error: m.error.clone(),
             created_ms: self.store.as_ref().and_then(|s| s.get(&self.id)).map(|r| r.created_ms),
+            transferring: m.first_byte_ms.is_some(),
         }
     }
 
@@ -841,6 +865,10 @@ impl JobCore {
                 "bytes_done": snap.bytes_done,
                 "bytes_total": snap.bytes_total,
                 "speed_bps": snap.speed_bps,
+                // 传输相位(2026-12-03 field B:running 态细分——false =
+                // 排队/打洞/扫描,UI 显「准备中」;true = 字节在途,UI 显
+                // 「传输中」)。旧端忽略此字段零影响(向后兼容)。
+                "transferring": snap.transferring,
                 // 终态帧携带全程平均速度(2026-11-16 用户裁定:完成后
                 // 仍可见均速):live 会话不依赖 list 重拉;非终态帧恒缺席,
                 // UI 保留前值
@@ -911,6 +939,8 @@ impl JobCore {
         rec.files_total = snap.files_total;
         rec.bytes_done = snap.bytes_done;
         rec.bytes_total = snap.bytes_total;
+        // 首字节到达时刻落 TaskRec(2026-12-03 field:终态均速分母原料)
+        rec.first_byte_ms = m.first_byte_ms;
         if is_terminal_state(&rec.state) {
             rec.finished_ms.get_or_insert_with(epoch_ms);
         }
@@ -1006,6 +1036,12 @@ impl JobCore {
         // 速度采样:单调时刻 + 累计字节;窗口/容量双重裁剪
         let ms = m.started.elapsed().as_millis() as u64;
         let bytes_now: u64 = m.file_bytes.values().map(|(d, _)| *d).sum();
+        // 首字节到达时刻(2026-12-03 field:终态均速分母改仅传输时长)——
+        // 首条进度事件即记 epoch;JobMut 的 first_byte_ms 持有,store_sync
+        // 时落 TaskRec。
+        if m.first_byte_ms.is_none() {
+            m.first_byte_ms = Some(epoch_ms());
+        }
         m.samples.push((ms, bytes_now));
         let last_ms = m.samples[m.samples.len() - 1].0;
         m.samples.retain(|(t, _)| last_ms.saturating_sub(*t) <= SPEED_WINDOW_MS);

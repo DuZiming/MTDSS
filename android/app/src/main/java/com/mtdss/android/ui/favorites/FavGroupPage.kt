@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -31,6 +32,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -125,6 +127,26 @@ internal fun FavGroupPage(
         // r70d:进页同步全局视图形态(设备浏览页可能在 VM 常驻期已切)
         vm.syncGroupViewModeFromStore()
         onDispose { vm.closeGroup() }
+    }
+
+    // ── 滚动位置记忆(field 终版:initial-position 出生)──────────────────
+    // iOS NavigationStack push/pop 保证列表从不离开视图层级(位置天然
+    // 保留);安卓 when 块替换 = 前页销毁 → 需要「从正确位置出生」。
+    // rememberLazyListState(initialFirstVisibleItemIndex) = 首帧即定位,
+    // 零闪烁(不是先渲染到 0 再 scrollToItem)。
+    val scrollScreenId = "favgroup:$favId"
+    val groupListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, "group"),
+    )
+
+    // 持续记录
+    LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { groupListState.firstVisibleItemIndex }
+            .collect { index ->
+                if (state.groupStates.isNotEmpty() && index >= 0) {
+                    com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, "group", index)
+                }
+            }
     }
     // 快捷被删(他端解除链接随 store 整单跟线)→ 弹回根页(iOS 同构)。
     // 见过才算:VM 壳级新造/进程恢复窗内清单未及(空单)不弹也不空转——
@@ -285,7 +307,7 @@ internal fun FavGroupPage(
                     onRefresh = { vm.refreshGroup(favId) },
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
-                    LazyColumn(Modifier.fillMaxSize()) {
+                    LazyColumn(Modifier.fillMaxSize(), state = groupListState) {
                         sections.forEach { section ->
                             val member = section.state.member
                             val deviceLabel = FavoritesTree.deviceName(state.devices, member.device)

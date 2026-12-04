@@ -429,6 +429,14 @@ impl RenditionSessionMgr {
         st.sessions.get(&session).map(|r| (r.segment_ms, r.mime))
     }
 
+    /// 测试缝:表内唯一会话 id(V4-1b T2 死会话拆台面——单会话用例的
+    /// 背会话取消锚;多会话用例不适用)。
+    #[cfg(test)]
+    pub(crate) fn only_session(&self) -> Option<u64> {
+        let st = self.inner.lock().unwrap();
+        st.sessions.keys().next().copied()
+    }
+
     /// 取段(index 0 = init;越界 = InvalidInput、会话不存在/已回收 =
     /// NotFound,应答臂映射稳定词)。拉段即刷新活动钟(空闲判定只看真
     /// 无人消费的窗)。
@@ -932,6 +940,13 @@ enum SegFace {
     Failed(String, String),
 }
 
+/// 死会话判定(V4-1b T2,建票#2 自愈原料):段应答 `NOT_FOUND` = 会话不
+/// 存在/已回收(源端 60s 空闲回收/崩溃重启面;`segment_err_response` 钉
+/// 死映射)。勿与段越界 Range 词混——越界 = 段尽分类,自愈会死循环。
+fn is_dead_session(code: &str) -> bool {
+    code == "NOT_FOUND"
+}
+
 /// 段请求失败形(seg 路由 → HTTP 面映射)。
 #[derive(Debug)]
 pub(crate) enum SegFail {
@@ -1228,23 +1243,31 @@ impl ViewerRendition {
         Ok(self.pulled_now())
     }
 
-    /// 跳段有界等待(T15;T15b 远跳重开):目标段直取,段未就绪按窗内轮
-    /// 询(全 tokio 计时,暂停钟可测);**窗过半([`RENDITION_SEG_REOPEN_AT`])
-    /// 仍未达 = 远跳重开**(spec §5.1「以 start_at 就近关键帧重启转码」:
-    /// cancel 当前会话 + 携 start_at = 目标段×段长 重开 + 余窗续等,总界
-    /// 10s 不变)——v1 死等整段转码时长的换道面。**init 段(0)除外**:
-    /// seg/0 是 MAP 面(每次 playlist 载入即请求),慢产 init 重开 = 携
-    /// start_at = 0×段长 = 0 重开,origin 落 0 毒化三映射不变量
-    /// (map_segment 的 0 分支遮蔽锚 / advance_pulled 停摆 / playlist
-    /// MAP+EXTINF 双列 seg/0)→ 永久空播无自愈——慢 init 走烧窗
-    /// 503+seg_retry 诚实面。每等待至多重开一枚(本地旗 + 代次判重双
-    /// 保险,见 [`Self::reopen_far`]);越界/失败面即时上抛(M5:分类先于
-    /// 等待,失败不入窗烧时);重开洞域段号 = 止步。
+    /// 跳段有界等待(T15;T15b 远跳重开;V4-1b T2 死会话自愈):目标段
+    /// 直取,段未就绪按窗内轮询(全 tokio 计时,暂停钟可测);**窗过半
+    /// ([`RENDITION_SEG_REOPEN_AT`])仍未达 = 远跳重开**(spec §5.1「以
+    /// start_at 就近关键帧重启转码」:cancel 当前会话 + 携 start_at =
+    /// 目标段×段长 重开 + 余窗续等,总界 10s 不变)——v1 死等整段转码时长
+    /// 的换道面。**init 段(0)除外**(远跳面):seg/0 是 MAP 面(每次
+    /// playlist 载入即请求),慢产 init 重开 = 携 start_at = 0×段长 = 0
+    /// 重开,origin 落 0 毒化三映射不变量(map_segment 的 0 分支遮蔽锚 /
+    /// advance_pulled 停摆 / playlist MAP+EXTINF 双列 seg/0)→ 永久空播
+    /// 无自愈——慢 init 走烧窗 503+seg_retry 诚实面。每等待至多重开一枚
+    /// (本地旗 + 代次判重双保险,见 [`Self::reopen_far`]);越界/失败面
+    /// 即时上抛(M5:分类先于等待,失败不入窗烧时);重开洞域段号 = 止步。
+    ///
+    /// **死会话自愈(V4-1b T2,建票#2)**:段读遇 `NOT_FOUND`(会话不存在
+    /// /已回收,见 [`is_dead_session`])= 每请求恰一次换道重建——cancel 旧
+    /// (幂等)+ 重开;init 段 target=1/start_at=0(毒化不变量:origin 恒
+    /// ≥1),内容段 target=index/start_at=index×段长。重开失败 = gen 照翻
+    /// (见 `reopen_far` 失败臂),下轮重取仍 NOT_FOUND → healed 已置 →
+    /// 失败面原样上抛(503 诚实面,无重开风暴)。
     async fn fetch_with_wait(&self, index: u32) -> Result<Vec<u8>, SegFace> {
         let started = tokio::time::Instant::now();
         let deadline = started + RENDITION_SEG_WAIT;
         let mut gen = self.gen_snapshot();
         let mut reopened = false;
+        let mut healed = false;
         loop {
             let Some((sid, seg)) = self.map_segment(index) else {
                 return Err(SegFace::Range); // 重开洞域:旧会话已弃,止步
@@ -1253,7 +1276,20 @@ impl ViewerRendition {
                 Ok(bytes) => return Ok(bytes),
                 Err(face) => match classify_seg_face(&face) {
                     SegFace::Range => return Err(SegFace::Range),
-                    SegFace::Failed(c, m) => return Err(SegFace::Failed(c, m)),
+                    SegFace::Failed(c, m) => {
+                        if !healed && is_dead_session(&c) {
+                            healed = true;
+                            let (target, start_at) = if index == 0 {
+                                (1u32, Some(0u64))
+                            } else {
+                                (index, None)
+                            };
+                            self.reopen_far(target, start_at, gen).await;
+                            gen = self.gen_snapshot();
+                            continue; // 换道重取(同 deadline,总界不放宽)
+                        }
+                        return Err(SegFace::Failed(c, m));
+                    }
                     SegFace::Pending => {
                         let now = tokio::time::Instant::now();
                         if now >= deadline {
@@ -1263,7 +1299,7 @@ impl ViewerRendition {
                             && index != 0
                             && now - started >= RENDITION_SEG_REOPEN_AT
                         {
-                            self.reopen_far(index, gen).await;
+                            self.reopen_far(index, None, gen).await;
                             gen = self.gen_snapshot();
                             reopened = true;
                         }
@@ -1274,15 +1310,19 @@ impl ViewerRendition {
         }
     }
 
-    /// 远跳重开(T15b,brief 钉死顺序 **cancel 先行**):远目标段旧会话窗
-    /// 内必达不了,先 cancel 释放 App 侧转码管线,再携 `start_at_ms =
-    /// 目标段×段长` 重开(App 侧就近关键帧重产,段索引空间沿用——新会话
-    /// 内容段 1 即查看端目标段,锚在 [`SessionState::origin`]);重开原料
-    /// = attach 留底的 path/mtime/size。串行门 + 代次判重:并发等待者同
-    /// 触发时后到者见代次已翻即让(一枚新会话收敛面);重开失败(源端离
-    /// 线/unsupported)= 旧会话已 cancel 的死面,代次照翻封闸(其余等待
-    /// 者不再重复 cancel+open;后续段读 NotFound = 503 诚实面)。
-    async fn reopen_far(&self, target: u32, observed_gen: u64) {
+    /// 远跳重开(T15b,brief 钉死顺序 **cancel 先行**;V4-1b T2 参数化供
+    /// 死会话自愈同用):远目标段旧会话窗内必达不了,先 cancel 释放 App
+    /// 侧转码管线,再携重开起点重开(App 侧就近关键帧重产,段索引空间
+    /// 沿用——新会话内容段 1 即查看端目标段,锚在 [`SessionState::origin`]);
+    /// 重开原料 = attach 留底的 path/mtime/size。**起点入参**(V4-1b T2):
+    /// `start_at_override` None = 远跳形(start_at = target×段长);Some =
+    /// 显式起点(死会话 init 臂 = Some(0)/target=1——origin 毒化不变量:
+    /// **target 恒 ≥1 由调用方保证**,init 臂禁入 target=0)。串行门 +
+    /// 代次判重:并发同目标的触发在锁内代次判重收敛为一枚新会话;重开
+    /// 失败(源端离线/unsupported)= 旧会话已 cancel 的死面,代次照翻封
+    /// 闸(其余等待者不再重复 cancel+open;后续段读 NotFound = 503 诚实
+    /// 面,V4-1b T2 起该面由调用方 healed 旗收敛为每请求恰一次自愈尝试)。
+    async fn reopen_far(&self, target: u32, start_at_override: Option<u64>, observed_gen: u64) {
         let _gate = self.reopen_gate.lock().await;
         {
             let st = self.state.lock().unwrap();
@@ -1294,7 +1334,8 @@ impl ViewerRendition {
             let st = self.state.lock().unwrap();
             (st.session_id, st.segment_ms)
         };
-        let start_at_ms = target as u64 * segment_ms as u64;
+        let start_at_ms =
+            start_at_override.unwrap_or_else(|| target as u64 * segment_ms as u64);
         tracing::info!(target, start_at_ms, "段等待过半未达,远跳重开转码会话");
         let _ = self.fetch.cancel(old_sid).await;
         match self

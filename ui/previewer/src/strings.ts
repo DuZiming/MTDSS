@@ -31,17 +31,6 @@ export interface PreviewStrings {
   textLoadMore: string;
   /// 文本(md/text):加载失败覆盖层/事件词。
   textLoadFailed: string;
-  /// office(docx/xlsx/pptx):整取/解析期间的加载面文案。
-  officeLoading: string;
-  /// office(docx):「查看更多」续渲钮。
-  officeLoadMore: string;
-  /// office(xlsx):「加载更多」续行钮。
-  xlsxLoadMore: string;
-  /// office:解析/渲染失败降级 unsupported 形时的 error 事件词(终态,无重试面)。
-  officeLoadFailed: string;
-  /// office(pptx):worker 创建/运行失败(PPTX_WORKER_FAILED)时的 error 事件词
-  /// (与通用降级词区分——容器/集成按词识别 CSP worker-src blob: 面)。
-  officeWorkerFailed: string;
   /// 视频:boot/零段轮询(M7)/段退避重试共用的等待面词(spinner 旁)。
   videoPreparing: string;
   /// 视频:致命态/源离线/轮询超时的覆盖层与 retry_needed 事件词。
@@ -54,7 +43,7 @@ export interface PreviewStrings {
   audioRetryNeeded: string;
 }
 
-/// 缺省文案(T16 image/占位原词逐字迁移;pdf/text 为 T17 新增;office 为 T18 新增)。
+/// 缺省文案(T16 image/占位原词逐字迁移;pdf/text 为 T17 新增;office 族 2026-12-01 移除)。
 export const defaultPreviewStrings: PreviewStrings = {
   retry: "重试",
   unavailableMessage: "无可用预览地址",
@@ -69,12 +58,7 @@ export const defaultPreviewStrings: PreviewStrings = {
   pdfLoadFailed: "PDF 加载失败",
   textLoadMore: "加载更多",
   textLoadFailed: "文本加载失败",
-  officeLoading: "正在加载…",
-  officeLoadMore: "查看更多",
-  xlsxLoadMore: "加载更多",
-  officeLoadFailed: "文档预览失败",
-  officeWorkerFailed: "PPTX 预览组件不可用(worker 被拦截或不可用)",
-  videoPreparing: "视频加载中…",
+  videoPreparing: "正在取数…", // 统一阻塞级文案(2026-12-01 加载面统一)
   videoLoadFailed: "视频加载失败",
   videoGuide: "无法播放?桌面可安装 HEVC 视频扩展,手机建议改用兼容编码,或下载后打开",
   audioLoadFailed: "音频加载失败",

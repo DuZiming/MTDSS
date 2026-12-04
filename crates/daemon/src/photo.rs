@@ -99,6 +99,10 @@ pub(crate) struct PhotoEntry {
     /// 媒体时长秒(V4-1 T21;App 在册元数据便宜处可得才填——视频行;
     /// 缺键/未知 0.0)。
     pub duration_secs: f64,
+    /// 媒体像素宽/高(V4-1b T10;App 在册元数据 MediaStore WIDTH/HEIGHT /
+    /// PHAsset pixelWidth/Height 可得才填;缺键/未知 0)。
+    pub width: u32,
+    pub height: u32,
 }
 
 #[cfg_attr(all(not(unix), not(test)), allow(dead_code))] // unix 交付面(parse 链);Windows 编译单元在 fdpass 门外
@@ -275,6 +279,8 @@ impl PhotoBridge {
                     is_dir: true,
                     children: Some(u32::try_from(entries.len()).unwrap_or(u32::MAX)),
                     duration_secs: 0.0,
+                    width: 0,
+                    height: 0,
                 };
                 self.cache.lock().unwrap().insert(
                     PHOTO_ROOT.into(),
@@ -362,6 +368,8 @@ impl PhotoBridge {
                         is_dir: e.is_dir,
                         children: e.children,
                         duration_secs: e.duration_secs,
+                        width: e.width,
+                        height: e.height,
                     },
                     photo_id: e.photo_id.clone(),
                 },
@@ -422,6 +430,8 @@ pub(crate) async fn list_vpath(
                     is_dir: e.is_dir,
                     children: e.children,
                     duration_secs: e.duration_secs,
+                    width: e.width,
+                    height: e.height,
                 })
                 .collect();
             // 目录优先 + 名称字节升序(fs sort_entries 同口径)
@@ -546,6 +556,17 @@ fn parse_list_reply(payload: &Value) -> Result<(Vec<PhotoEntry>, bool), String> 
                 .and_then(Value::as_f64)
                 .map(|d| d.max(0.0))
                 .unwrap_or(0.0),
+            // 像素宽/高可选(V4-1b T10;缺键 → 0 = 未知)
+            width: item
+                .get("width")
+                .and_then(Value::as_u64)
+                .and_then(|w| u32::try_from(w).ok())
+                .unwrap_or(0),
+            height: item
+                .get("height")
+                .and_then(Value::as_u64)
+                .and_then(|h| u32::try_from(h).ok())
+                .unwrap_or(0),
         });
     }
     let truncated = payload
@@ -631,6 +652,31 @@ mod tests {
         assert_eq!(rel_base(""), "照片图库");
         assert_eq!(rel_base("最近项目"), "最近项目");
         assert_eq!(rel_base("a/b"), "b");
+    }
+
+    /// T10 解析面(V4-1b;终审#3 补):0x06 条目 width/height 键携值进
+    /// PhotoEntry;缺键/畸形值 → 0 = 未知(机会主义口径)。
+    #[cfg(unix)]
+    #[test]
+    fn parse_list_reply_carries_width_height() {
+        let payload = serde_json::json!({
+            "entries": [
+                {"is_dir": false, "mtime_ms": 1, "name": "满形.jpg", "photo_id": "img:1",
+                 "size": 10, "width": 4032, "height": 3024},
+                {"is_dir": false, "mtime_ms": 2, "name": "缺键.jpg", "photo_id": "img:2", "size": 20},
+                {"is_dir": false, "mtime_ms": 3, "name": "畸形.jpg", "photo_id": "img:3",
+                 "size": 30, "width": -1, "height": "x"},
+            ],
+            "ok": true,
+        });
+        let (entries, truncated) = parse_list_reply(&payload).expect("解析成功");
+        assert!(!truncated);
+        assert_eq!(entries[0].width, 4032);
+        assert_eq!(entries[0].height, 3024);
+        assert_eq!(entries[1].width, 0, "缺键 = 0(未知)");
+        assert_eq!(entries[1].height, 0);
+        assert_eq!(entries[2].width, 0, "负值越界 = 0(try_from 兜底)");
+        assert_eq!(entries[2].height, 0);
     }
 
     /// 条目名防御:分隔符/保留段拒绝,常规中英名与 emoji 通过。

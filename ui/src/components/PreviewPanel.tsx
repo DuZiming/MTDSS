@@ -16,7 +16,7 @@
 /// PreviewRequest 起 Tauri WebWindow(窗关即释,面板关即释,多开允许)。
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { COVER_OFFICE_MAX_BYTES, mountCover } from "@mtdss/previewer";
+import { mountCover } from "@mtdss/previewer";
 
 import { fmtSize, type FsEntry } from "../lib/browse";
 import { previewClose, previewOpen, type PreviewOpenInfo } from "../lib/daemon";
@@ -230,7 +230,8 @@ export default function PreviewPanel({
     isDir ||
     kind === "audio" ||
     kind === "unsupported" ||
-    (["docx", "xlsx", "pptx"].includes(kind) && source.entry.size > COVER_OFFICE_MAX_BYTES);
+    /// office 三 kind 2026-12-01 移除预览:一律图标门(cover 面随 bundle 退役)
+    ["docx", "xlsx", "pptx"].includes(kind);
 
   return (
     <aside
@@ -350,7 +351,7 @@ export default function PreviewPanel({
             </div>
           </>
         ) : phase === "loading" ? (
-          <div className="preview-details-loading" role="status">{t("preview.loading")}</div>
+          <div className="preview-details-loading" role="status"><span className="spinner" aria-hidden="true" />{t("preview.loading")}</div>
         ) : (
           <div className="preview-failed" role="status">{t("preview.loadFailed")}</div>
         )}

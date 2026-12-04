@@ -23,15 +23,14 @@ describe("previewKindOf(扩展名映射表,报告钉面)", () => {
     }
   });
 
-  it("pdf/office/md", () => {
+  it("pdf/md + office 族(2026-12-01 移除预览→unsupported,分类保留供图标/open-as)", () => {
     expect(previewKindOf("说明书.pdf")).toBe("pdf");
-    expect(previewKindOf("合同_v3.docx")).toBe("docx");
-    expect(previewKindOf("老档.doc")).toBe("docx");
-    expect(previewKindOf("年度汇总.xlsx")).toBe("xlsx");
-    expect(previewKindOf("表格.xls")).toBe("xlsx");
-    expect(previewKindOf("数据.csv")).toBe("xlsx");
-    expect(previewKindOf("汇报.pptx")).toBe("pptx");
-    expect(previewKindOf("旧稿.ppt")).toBe("pptx");
+    for (const n of [
+      "合同_v3.docx", "老档.doc", "年度汇总.xlsx", "表格.xls",
+      "数据.csv", "汇报.pptx", "旧稿.ppt",
+    ]) {
+      expect(previewKindOf(n), n).toBe("unsupported");
+    }
     expect(previewKindOf("笔记.md")).toBe("md");
   });
 

@@ -47,6 +47,10 @@ export interface TransferFrame {
   bytes_done: number;
   bytes_total: number;
   speed_bps: number;
+  /// 传输相位(2026-12-03 field B):running 态细分——false = 排队/打洞/
+  /// 扫描(准备中),true = 字节在途(传输中)。旧 daemon 缺省 → 兜
+  /// false(视为准备中,与旧行为一致)。
+  transferring?: boolean;
   /// 中继兜底标记(v2-P1c):走了服务端中继即 true;旧 daemon 事件帧
   /// 缺省此字段,reducer 兜 false。
   relay?: boolean;
@@ -120,6 +124,7 @@ export function applyTransferEvents(
     bytes_done: evt.bytes_done,
     bytes_total: evt.bytes_total,
     speed_bps: evt.speed_bps,
+    transferring: evt.transferring,
     // 中继兜底标记:新 daemon 帧透传,旧 daemon 帧缺省 → false(不误显角标)。
     relay: evt.relay ?? false,
     error: evt.error ?? null,

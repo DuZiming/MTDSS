@@ -39,6 +39,8 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use std::io::Write as _;
+
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -755,6 +757,8 @@ fn raw_headers(status: StatusCode, content_range: Option<String>) -> Response {
 
 /// 分块产流状态(unfold;permit 随流终了归还——请求在途即占并发帽)。
 struct RawStreamState {
+    /// handle 串(盘缓存键;V4-1b T3 全量 tee 落账面)。
+    handle: String,
     entry: Arc<super::handles::Entry>,
     cache: Arc<Readahead>,
     /// 剩余闭区间端点(含);start > end 即流尽。
@@ -767,12 +771,50 @@ struct RawStreamState {
     /// 并发帽 permit(RAII 持帽面——字段无读取点,随流终了 Drop 归还)。
     #[allow(dead_code)]
     permit: tokio::sync::OwnedSemaphorePermit,
+    /// 盘命中块源(V4-1b T3;None = 注册表源既有语义)。
+    block_source: Arc<dyn FileSource>,
+    /// 盘缓存句柄(V4-1b T3 全量 tee 落账消费;None = 未接线)。
+    disk: Option<Arc<super::cache::PreviewDiskCache>>,
+    /// 全量 tee((守卫, 互斥写手);None = 非 tee 形)。
+    tee: Option<(FullTeeGuard, std::fs::File)>,
 }
 
 impl RawStreamState {
+    /// 全量 tee 收口:整文件送达 = spawn_blocking 落账(store 读中转件);
+    /// 早停 = 仅清理(Drop 删中转件)。流已完整送达后失败仅 warn(缓存可
+    /// 丢面,不损应答)。
+    async fn finish_tee(&mut self, delivered_whole: bool) {
+        if let Some((guard, file)) = self.tee.take() {
+            drop(file); // 关写手(读回前)
+            if delivered_whole {
+                if let Some(disk) = self.disk.clone() {
+                    let handle = self.handle.clone();
+                    let path = guard.path.clone();
+                    let stored = tokio::task::spawn_blocking(move || {
+                        std::fs::File::open(&path).and_then(|mut f| disk.store(&handle, &mut f))
+                    })
+                    .await;
+                    match stored {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(%e, handle = %self.handle, "全量 tee 落账失败(缓存可丢面)")
+                        }
+                        Err(join) => {
+                            tracing::warn!(%join, handle = %self.handle, "全量 tee 落账任务收尾失败")
+                        }
+                    }
+                }
+            }
+            drop(guard); // Drop 删中转件(双保险:store 成功路径同样无碍)
+        }
+    }
+
     async fn next_chunk(mut self) -> Option<(Result<axum::body::Bytes, io::Error>, Self)> {
         // 流尽 / close 即停 / 空源(size==0 全量 = 空体直出,不落块读)
         if self.start > self.end || self.entry.is_closed() || self.start >= self.entry.size {
+            // 整文件送达(start ≥ size 且非早停)= tee 落账;早停 = 仅清理
+            self.finish_tee(self.start >= self.entry.size && !self.entry.is_closed())
+                .await;
             return None;
         }
         // 逐块刷新空闲时钟(评审 Important #1):活动流每产一块即 touch,
@@ -788,7 +830,7 @@ impl RawStreamState {
                 // 有界重试(中继瞬断/连接抖动自愈——下次 ctrl 请求经池自动
                 // 剔死连重拨;此前一断即截断应答 = 中继大视频 30-40s 随机
                 // 「加载失败」根因)。退避 1s;余量耗尽才诚实截断。
-                let source = Arc::clone(&self.entry.source);
+                let source = Arc::clone(&self.block_source);
                 let mut attempt = 0u32;
                 loop {
                     match self
@@ -820,8 +862,59 @@ impl RawStreamState {
         let chunk = axum::body::Bytes::copy_from_slice(&block[boff as usize..boff as usize + take]);
         self.start += take as u64;
         self.entry.touch();
+        // 全量 tee(V4-1b T3):chunk 恰序全覆盖 [start..=end](Full = 整
+        // 文件),逐片写中转件(≤256KiB 顺序小写,thumb store 同纪律);
+        // 写失败即禁 tee(半截件随 Drop 清理,流不受损)。
+        if let Some((_, file)) = self.tee.as_mut() {
+            if let Err(e) = file.write_all(&chunk) {
+                tracing::warn!(%e, handle = %self.handle, "全量 tee 写失败(禁 tee,流不受损)");
+                self.tee = None;
+            }
+        }
         Some((Ok(chunk), self))
     }
+}
+
+/// 全量 tee 落盘帽(V4-1b T3,建票#1):对齐 T18 客户端整取门 256MB——
+/// 帽内全量请求 tee 落盘(spec §3「整取=静默后台拉全文件到 handle 私有
+/// 落盘缓存」),超帽不 tee(流照常)。env 注入仅测试面(帽锚测试)。
+pub(crate) const RAW_DISK_CACHE_MAX: u64 = 256 * 1024 * 1024;
+
+fn raw_disk_cache_max() -> u64 {
+    std::env::var("MTDSS_TEST_RAW_DISK_CACHE_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(RAW_DISK_CACHE_MAX)
+}
+
+/// tee 临时件序号(唯一名纪律:pid+进程内单调计数,cache.rs TMP_SEQ 同款)。
+static FULL_TEE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 全量 tee 中转件(系统临时目录;唯一名;Drop 清理 = 早停面不残留)。
+struct FullTeeGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for FullTeeGuard {
+    fn drop(&mut self) {
+        // promote 路径已 take 走 File 与路径所有权的删除面;此处兜底删
+        // (客户端早停/流中止/tee 失败半截件——系统临时区,不进缓存目录)
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// tee 临时件创建(env 注入失败面;系统临时区 + 唯一名)。
+fn full_tee_open(handle: &str) -> io::Result<(std::fs::File, std::path::PathBuf)> {
+    if std::env::var("MTDSS_TEST_FULL_TEE_FAIL").ok().as_deref() == Some("1") {
+        return Err(io::Error::other("测试注入:tee 创建失败"));
+    }
+    let path = std::env::temp_dir().join(format!(
+        "mtdss-full-{handle}-{}-{}",
+        FULL_TEE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::process::id()
+    ));
+    let f = std::fs::File::create(&path)?;
+    Ok((f, path))
 }
 
 /// `GET /f/{h}/raw`:Range → 206/200/416;handle 未知/过期 = 410;首块
@@ -860,6 +953,41 @@ async fn raw(
     let Ok(permit) = Arc::clone(&entry.range_permits).acquire_owned().await else {
         return (StatusCode::SERVICE_UNAVAILABLE, "并发帽信号量已闭").into_response();
     };
+    // 盘缓存臂(V4-1b T3,建票#1):handle 已整取落盘且盘上在场 → 自盘
+    // 文件装配流(零源读;Range 照走块 machinery,块源换盘文件)。存在性
+    // 消费时过(外力删除面,cache.rs 模块注同纪律);open 失败 = 降级源流。
+    // 盘缓存键 = handle 串(与 thumb 同面;内存块缓存键 = entry.id 数值,
+    // 两键空间独立)。
+    let disk = ctx.disk.clone();
+    let disk_source: Option<Arc<dyn FileSource>> = disk
+        .as_ref()
+        .and_then(|d| d.path_for(&h))
+        .filter(|p| p.exists())
+        .and_then(|p| super::source::FsFileSource::open(p).ok())
+        .map(|s| Arc::new(s) as Arc<dyn FileSource>);
+    // 全量 tee(V4-1b T3):未命中盘缓存 ∧ 全量请求 ∧ 帽内 → 流推进路径
+    // 逐 chunk 写中转件,整文件送达即 spawn_blocking 落账(store 同键替换
+    // 幂等;失败仅 warn,流已完整送达不受损)。Range 不 tee(部分数据不
+    // 入账);盘命中不 tee(已在账)。
+    let full_tee = if disk_source.is_none()
+        && matches!(range, Ok(RangeOutcome::Full))
+        && size > 0
+        && size <= raw_disk_cache_max()
+    {
+        match full_tee_open(&h) {
+            Ok((f, path)) => Some((FullTeeGuard { path }, f)),
+            Err(e) => {
+                tracing::warn!(%e, handle = %h, "全量 tee 中转件创建失败(缓存可丢面,流不受损)");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // 块源:盘命中 = 盘文件;否则 = 注册表源(既有语义)。
+    let block_source: Arc<dyn FileSource> = disk_source
+        .clone()
+        .unwrap_or_else(|| Arc::clone(&entry.source));
     // 首块应答前装货:首读失败 = 503(源不可达面,客户端回退/重试);
     // 空区间(start>end,含 size==0 全量)零块直出。
     let mut preloaded = None;
@@ -867,7 +995,7 @@ async fn raw(
         let block_idx = start / READAHEAD_BLOCK;
         match ctx
             .cache
-            .block(entry.id, block_idx, Arc::clone(&entry.source), size)
+            .block(entry.id, block_idx, Arc::clone(&block_source), size)
             .await
         {
             Ok(b) => preloaded = Some((block_idx, b)),
@@ -879,6 +1007,7 @@ async fn raw(
         }
     }
     let state = RawStreamState {
+        handle: h,
         entry,
         cache: Arc::clone(&ctx.cache),
         start,
@@ -886,6 +1015,9 @@ async fn raw(
         preloaded,
         block_retries: RAW_BLOCK_RETRY_MAX,
         permit,
+        block_source,
+        disk,
+        tee: full_tee,
     };
     let content_range =
         (status == StatusCode::PARTIAL_CONTENT).then(|| format!("bytes {start}-{end}/{size}"));
@@ -900,6 +1032,84 @@ async fn raw(
 
 /// `/f/{h}/thumb?w=` 默认宽(spec §2 路由示例 256;缺省/非法值同归此)。
 const THUMB_DEFAULT_WIDTH: u32 = 256;
+
+/// 远端转发单飞(V4-1b T1,建票#4):进程级一份,键 = `remote:{device}:{cache_key}`
+/// ——网格突发同键并发收敛为一枚 ctrl 转发(重复网络往返消除)。
+static REMOTE_THUMB_FLIGHT: std::sync::OnceLock<super::singleflight::KeyedFlight<String, Vec<u8>>> =
+    std::sync::OnceLock::new();
+
+fn remote_thumb_flight() -> &'static super::singleflight::KeyedFlight<String, Vec<u8>> {
+    REMOTE_THUMB_FLIGHT.get_or_init(super::singleflight::KeyedFlight::new)
+}
+
+/// 远端臂取数(V4-1b T1 抽出缝):查看端缓存查 → **单飞收敛**(同键并发
+/// 恰一次转发,键 = `remote:{device}:{cache_key}`)→ ctrl 转发(`forward`
+/// 闭包注入——路由臂喂真 ctrl 调用,单测喂计数假件)→ 非空入查看端缓存
+/// (键 = 与本地同口径 hash(path|mtime|size|w));空字节不入缓存(T7)。
+/// r50 #2 单发抖动有界重试(1s 退避恰一次)原样保留。
+pub(crate) async fn thumb_remote_cached<F, Fut>(
+    cache: &super::thumb::ThumbCache,
+    device: &str,
+    path: String,
+    mtime: i64,
+    size: u64,
+    w: u32,
+    forward: F,
+) -> Vec<u8>
+where
+    F: Fn(mtdss_proto::ctrl::ThumbRequest) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<mtdss_proto::ctrl::ThumbResponse, crate::ctrl::CtrlErr>,
+    >,
+{
+    let w = w.clamp(1, super::thumb::THUMB_MAX_WIDTH);
+    let key = super::thumb::cache_key(&path, mtime, size, w);
+    if let Some(hit) = cache.load(&key) {
+        return hit; // 缓存命中:零网络零 ctrl 往返
+    }
+    let dev2 = device.to_string();
+    let key2 = key.clone();
+    let path2 = path.clone();
+    let jpeg = remote_thumb_flight()
+        .run(format!("remote:{device}:{key}"), || async {
+            // 在飞重查:等待窗内他程已 store 即命中(单飞等待面,非首查)
+            if let Some(hit) = cache.load(&key2) {
+                return Ok(hit);
+            }
+            let req = mtdss_proto::ctrl::ThumbRequest {
+                path: path2,
+                mtime,
+                size: size as i64,
+                width: w,
+            };
+            let mut attempt = 0u8;
+            loop {
+                match forward(req.clone()).await {
+                    Ok(r) => {
+                        if !r.jpeg.is_empty() {
+                            cache.store(&key2, &r.jpeg);
+                        }
+                        return Ok(r.jpeg);
+                    }
+                    Err(e) if attempt == 0 => {
+                        attempt += 1;
+                        tracing::debug!(
+                            device = %dev2, err = e.rpc().1,
+                            "远端缩略图首败(抖动?),1s 后重试恰一次"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    Err(e) => {
+                        tracing::debug!(device = %dev2, err = e.rpc().1, "远端缩略图不可得,空字节回退");
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_default();
+    jpeg
+}
 
 /// `GET /f/{h}/thumb?w=`:缩略图透传(V4-1 T7)。语义(brief 钉死):
 /// 响应 = jpeg bytes 或**空 200**(失败/无后端恒 200 空体,客户端回退
@@ -945,45 +1155,16 @@ async fn thumb(
                 // 收到即入 preview_thumb_cache(键=与本地同口径
                 // hash(path|mtime|size|w));二次进视口零网络零 ctrl 往返
                 // (源端缓存只省源端生成,网络往返躲不掉的是此面)。空字节
-                // 不入缓存(T7 语义)。
-                let key = super::thumb::cache_key(&path, mtime, size, w);
+                // 不入缓存(T7 语义)。单飞缝 = [`thumb_remote_cached`]。
                 let cache = state.preview_thumb_cache();
-                if let Some(hit) = cache.load(&key) {
-                    hit // 缓存命中:零网络零 ctrl 往返
-                } else {
-                    let req = mtdss_proto::ctrl::ThumbRequest {
-                        path,
-                        mtime,
-                        size: size as i64,
-                        width: w,
-                    };
-                    // r50 #2:远端 thumb 单发抖动有界重试(1s 退避恰一次)。
-                    // 仅传输面错误进重试——空 jpeg 是「源端无缩略图」的成
-                    // 功应答,不烧重试;仍败 = 空字节回退图标(降级面不变)。
-                    let mut attempt = 0u8;
-                    loop {
-                        match state.ctrl().preview_thumb(&state, &device, req.clone()).await {
-                            Ok(r) => {
-                                if !r.jpeg.is_empty() {
-                                    cache.store(&key, &r.jpeg);
-                                }
-                                break r.jpeg;
-                            }
-                            Err(e) if attempt == 0 => {
-                                attempt += 1;
-                                tracing::debug!(
-                                    device = %device, err = e.rpc().1,
-                                    "远端缩略图首败(抖动?),1s 后重试恰一次"
-                                );
-                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            }
-                            Err(e) => {
-                                tracing::debug!(device = %device, err = e.rpc().1, "远端缩略图不可得,空字节回退");
-                                break Vec::new();
-                            }
-                        }
-                    }
-                }
+                let st = Arc::clone(&state);
+                let dev = device.clone();
+                thumb_remote_cached(&cache, &device, path, mtime, size, w, move |req| {
+                    let st = Arc::clone(&st);
+                    let dev = dev.clone();
+                    async move { st.ctrl().preview_thumb(&st, &dev, req).await }
+                })
+                .await
             }
         }
     };
@@ -1349,6 +1530,202 @@ mod tests {
     use crate::preview::source::FsFileSource;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::time::Duration;
+
+    /// raw 全量 tee 测试服务(带盘缓存接线;home 保活面返回)。走 gate
+    /// 惰性首启形(disk 经 OnceLock 流入 SrvCtx,与生产装配同缝)。
+    async fn disk_test_server() -> (
+        Arc<PreviewServer>,
+        Arc<HandleRegistry>,
+        Arc<crate::preview::cache::PreviewDiskCache>,
+        tempfile::TempDir,
+    ) {
+        let gate = Arc::new(PreviewGate::new());
+        let reg = gate.registry();
+        let home = tempfile::tempdir().unwrap();
+        let disk = Arc::new(crate::preview::cache::PreviewDiskCache::new(
+            home.path(),
+            reg.clone(),
+        ));
+        gate.set_disk_cache(disk.clone());
+        let srv = gate.server().await.expect("起服务");
+        (srv, reg, disk, home)
+    }
+
+    /// 图样数据件落盘 + 计数源(全量 tee 断言面:二取零源读)。
+    fn pattern_file(dir: &std::path::Path, name: &str, size: u64) -> (std::path::PathBuf, u64) {
+        let p = dir.join(name);
+        let mut buf = Vec::with_capacity(size as usize);
+        for i in 0..size {
+            buf.push(pattern(i));
+        }
+        std::fs::write(&p, &buf).unwrap();
+        (p, size)
+    }
+
+    /// T3(建票#1)全量 tee 落盘:第一次 Full 取数 = 源流 + tee 落账;
+    /// 第二次 Full = 盘命中零源读,字节一致,账面实长。
+    #[tokio::test]
+    async fn raw_full_fetch_tees_to_disk_and_rereads_without_source() {
+        let (srv, reg, disk, tmpdir) = disk_test_server().await;
+        let (p, size) = pattern_file(tmpdir.path(), "office.docx", 2 * READAHEAD_BLOCK + 777);
+        let src = CountingSource::open(&p);
+        let h = reg
+            .open("local", p.to_string_lossy().as_ref(), Some(1), Some(size), src.clone())
+            .unwrap();
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = bearer(&srv);
+        let client = reqwest::Client::new();
+        let url = format!("{base}/f/{h}/raw");
+
+        // 首取(全量,无 Range):200 + 图样逐字节
+        let r1 = client.get(&url).header("Authorization", &tok).send().await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = r1.bytes().await.unwrap();
+        assert_eq!(b1.len() as u64, size);
+        let reads1 = src.reads.load(AtomicOrdering::SeqCst);
+        assert!(reads1 > 0, "首取必走源");
+
+        // 落账:记账在场 + 盘件实长
+        let cached = disk.path_for(&h).expect("全量 tee 应落账");
+        assert_eq!(std::fs::metadata(&cached).unwrap().len(), size, "账面实长");
+
+        // 二取:200 + 字节一致 + **零源读**(盘命中)
+        let r2 = client.get(&url).header("Authorization", &tok).send().await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.bytes().await.unwrap(), b1, "二取字节一致");
+        assert_eq!(
+            src.reads.load(AtomicOrdering::SeqCst),
+            reads1,
+            "二取零源读(盘命中): {}",
+            src.reads.load(AtomicOrdering::SeqCst)
+        );
+    }
+
+    /// T3:Full 后同 handle 的 Range 取数亦自盘读(零源读;渐进续取免源)。
+    /// 文件 = 33 块(> 内存 LRU 64MiB 帽 = 32 块):Full 取数后块 0 已被
+    /// LRU 出清——Range 命中**只能**来自盘缓存(内存遮蔽面排除)。
+    #[tokio::test]
+    async fn raw_range_after_full_served_from_disk() {
+        let (srv, reg, _disk, tmpdir) = disk_test_server().await;
+        let blocks = 33u64; // 33×2MiB = 69,203,041 > 64MiB LRU
+        let (p, size) = pattern_file(tmpdir.path(), "big.jpg", blocks * READAHEAD_BLOCK + 97);
+        let src = CountingSource::open(&p);
+        let h = reg
+            .open("local", p.to_string_lossy().as_ref(), Some(1), Some(size), src.clone())
+            .unwrap();
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = bearer(&srv);
+        let client = reqwest::Client::new();
+
+        let r1 = client.get(format!("{base}/f/{h}/raw")).header("Authorization", &tok).send().await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let _ = r1.bytes().await.unwrap();
+        let reads1 = src.reads.load(AtomicOrdering::SeqCst);
+        assert!(reads1 >= blocks as usize, "Full 取数已逐块读源: {reads1}");
+
+        // Range 请求:块 0 已出内存 LRU → 盘命中零源读(206 前 100 字节)
+        let r2 = client
+            .get(format!("{base}/f/{h}/raw"))
+            .header("Authorization", &tok)
+            .header("Range", "bytes=0-99")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r2.bytes().await.unwrap().len(), 100);
+        assert_eq!(
+            src.reads.load(AtomicOrdering::SeqCst),
+            reads1,
+            "Range 自盘读零源读"
+        );
+    }
+
+    /// T3:tee 创建失败(测试注入)→ 流照常完整送达、账面无条目(缓存
+    /// 可丢面,源流不受损)。
+    #[tokio::test]
+    async fn raw_tee_failure_keeps_stream_intact() {
+        let (srv, reg, disk, tmpdir) = disk_test_server().await;
+        let (p, size) = pattern_file(tmpdir.path(), "doc.xlsx", READAHEAD_BLOCK + 5);
+        let src = CountingSource::open(&p);
+        let h = reg
+            .open("local", p.to_string_lossy().as_ref(), Some(1), Some(size), src.clone())
+            .unwrap();
+        std::env::set_var("MTDSS_TEST_FULL_TEE_FAIL", "1");
+        let r = client_full_get(&srv, &h).await;
+        std::env::remove_var("MTDSS_TEST_FULL_TEE_FAIL");
+        assert_eq!(r.status(), StatusCode::OK, "tee 失败流照常 200");
+        assert_eq!(r.bytes().await.unwrap().len() as u64, size, "字节完整");
+        assert!(
+            !disk.path_for(&h).map(|p| p.exists()).unwrap_or(false),
+            "tee 失败不落账"
+        );
+        assert!(src.reads.load(AtomicOrdering::SeqCst) > 0, "字节全部来自源");
+    }
+
+    /// T3:超帽件不落盘不 tee(env 注入帽 1KiB;4KiB 件 > 帽)→ 流完整,
+    /// 账面无条目。
+    #[tokio::test]
+    async fn raw_over_cap_no_tee() {
+        let (srv, reg, disk, tmpdir) = disk_test_server().await;
+        let (p, size) = pattern_file(tmpdir.path(), "big.bin", 4096);
+        let src = CountingSource::open(&p);
+        let h = reg
+            .open("local", p.to_string_lossy().as_ref(), Some(1), Some(size), src.clone())
+            .unwrap();
+        std::env::set_var("MTDSS_TEST_RAW_DISK_CACHE_MAX", "1024");
+        let r = client_full_get(&srv, &h).await;
+        std::env::remove_var("MTDSS_TEST_RAW_DISK_CACHE_MAX");
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.bytes().await.unwrap().len() as u64, size);
+        assert!(disk.path_for(&h).is_none(), "超帽不落账");
+    }
+
+    /// 全量 GET 小助(无 Range)。
+    async fn client_full_get(
+        srv: &Arc<PreviewServer>,
+        h: &str,
+    ) -> reqwest::Response {
+        reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/f/{h}/raw", srv.port()))
+            .header("Authorization", bearer(srv))
+            .send()
+            .await
+            .unwrap()
+    }
+
+
+    /// 远端臂单飞(T1,建票#4):8 路并发同键 thumb_remote_cached → 转发
+    /// 闭包恰调一次(无单飞现状 = 8);各路共享同一字节。
+    #[tokio::test]
+    async fn thumb_remote_cached_concurrent_same_key_single_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::preview::thumb::ThumbCache::new(dir.path()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut futs = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let calls = Arc::clone(&calls);
+            let cache = Arc::clone(&cache);
+            futs.push(async move {
+                b.wait().await;
+                thumb_remote_cached(&cache, "dev", "/远/图.jpg".into(), 7, 123, 64, |_req| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Ok(mtdss_proto::ctrl::ThumbResponse { jpeg: vec![1, 2, 3] })
+                    }
+                })
+                .await
+            });
+        }
+        let outs = futures_util::future::join_all(futs).await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1, "同键并发恰一次转发(单飞)");
+        for o in &outs {
+            assert_eq!(o, &vec![1u8, 2, 3], "各路共享同一结果");
+        }
+    }
 
     /// 图样(ctrl_e2e 同款,逐字节可复算)。
     fn pattern(i: u64) -> u8 {
@@ -3148,6 +3525,187 @@ mod tests {
             .get(&h)
             .map(|v| v.origin());
         assert_eq!(origin, Some(1), "重开锚未被毒化(origin=1)");
+    }
+
+    /// T15b-M1 自愈(建票#2):死会话(背会话拆台)内容段读 = NOT_FOUND
+    /// 稳定词 → 每请求恰一次自愈重开(start_at = 目标段×段长,origin =
+    /// 目标段)→ 字节到手(现状 = 503 诚实面无自愈,红)。自愈 cancel 对
+    /// 已拆台会话幂等(不再计数)。
+    #[tokio::test]
+    async fn video_route_dead_session_self_heals_on_content_seg() {
+        let (_gate, srv, reg, state, _home) = video_test_server().await;
+        let (factory, made, starts) =
+            crate::preview::rendition::test_factory_start_at(|_| FakeTranscoder::standard());
+        state.rendition_sessions().install_factory(factory);
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = reqwest::header::HeaderValue::from_str(&bearer(&srv)).unwrap();
+        let client = reqwest::Client::new();
+        let (_dir, _path, _size, h) = video_file_and_handle(&reg);
+
+        // 建会话:seg/1 到手(200)
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/1.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "首取建会话");
+        assert_eq!(starts.lock().unwrap().as_slice(), [0], "唯一一次 open");
+
+        // 背会话拆台(60s 空闲回收/源端崩溃的测试同形)
+        let sid = state
+            .rendition_sessions()
+            .only_session()
+            .expect("会话在场");
+        assert!(state.rendition_sessions().cancel(sid), "拆台取消成功");
+        assert_eq!(made.lock().unwrap()[0].cancels(), 1, "拆台 cancel 恰一次");
+
+        // 死会话段读:seg/2 → NOT_FOUND → 自愈重开(start_at = 2×4000)→ 200
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/2.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "死会话自愈后目标段到手");
+        assert_eq!(
+            r.bytes().await.unwrap(),
+            &PseudoTranscoder::segment_bytes(1)[..],
+            "重开会话段 1 = 查看端段 2(索引空间沿用)"
+        );
+        assert_eq!(
+            starts.lock().unwrap().as_slice(),
+            [0, 8_000],
+            "自愈恰一次重开(start_at = 目标段×段长)"
+        );
+        assert_eq!(
+            made.lock().unwrap()[0].cancels(),
+            1,
+            "自愈 cancel 对已拆台会话幂等(不再计数)"
+        );
+    }
+
+    /// T15b-M1 自愈 init 臂:死会话 init(0)读 → 自愈 target=1/start_at=0
+    /// (**origin 毒化不变量**:origin 恒 ≥1——init 臂若携 target=0 即毒化
+    /// 三映射不变量,永久空播);origin 直读 + seg/2 行为双证。
+    #[tokio::test]
+    async fn video_route_dead_init_session_self_heals_origin_safe() {
+        let (_gate, srv, reg, state, _home) = video_test_server().await;
+        let (factory, _made, starts) =
+            crate::preview::rendition::test_factory_start_at(|_| FakeTranscoder::standard());
+        state.rendition_sessions().install_factory(factory);
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = reqwest::header::HeaderValue::from_str(&bearer(&srv)).unwrap();
+        let client = reqwest::Client::new();
+        let (_dir, _path, _size, h) = video_file_and_handle(&reg);
+
+        // seg/1 到手(会话在场;init 未拉——vseg0 不入缓存)
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/1.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 背会话拆台
+        let sid = state
+            .rendition_sessions()
+            .only_session()
+            .expect("会话在场");
+        state.rendition_sessions().cancel(sid);
+
+        // 死会话 init 读:seg/0 → NOT_FOUND → 自愈(start_at=0)→ 200
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/0.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "死会话 init 自愈后到手");
+        assert_eq!(
+            r.bytes().await.unwrap(),
+            &PseudoTranscoder::init_bytes()[..],
+            "init = 新会话 MAP 面"
+        );
+        assert_eq!(
+            starts.lock().unwrap().as_slice(),
+            [0, 0],
+            "init 臂重开 start_at = 0(target=1,非 0——毒化即 [0,0] 且 origin=0)"
+        );
+
+        // origin 未毒化(行为证):seg/2 = 会话段 2(origin=1 正常映射;
+        // origin=0 毒化面 = map(2)→(sid,3)=段越界 → 404)
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/2.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "origin=1 行为证");
+        assert_eq!(r.bytes().await.unwrap(), &PseudoTranscoder::segment_bytes(2)[..]);
+
+        // 装配面直读:重开锚仍 1
+        let origin = _gate
+            .video_sessions()
+            .lock()
+            .unwrap()
+            .get(&h)
+            .map(|v| v.origin());
+        assert_eq!(origin, Some(1), "origin 毒化不变量保持");
+    }
+
+    /// T15b-M1 自愈风暴收敛:死会话下并发 3 路同段 → 代次判重收敛恰一枚
+    /// 新会话(三路各自尝试自愈,输者见代次已翻即让+按新会话重取),
+    /// 三路全 200 字节一致。
+    #[tokio::test]
+    async fn video_route_dead_session_concurrent_heal_converges() {
+        let (_gate, srv, reg, state, _home) = video_test_server().await;
+        let (factory, _made, starts) =
+            crate::preview::rendition::test_factory_start_at(|_| FakeTranscoder::standard());
+        state.rendition_sessions().install_factory(factory);
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = reqwest::header::HeaderValue::from_str(&bearer(&srv)).unwrap();
+        let client = reqwest::Client::new();
+        let (_dir, _path, _size, h) = video_file_and_handle(&reg);
+
+        // 建会话 + 拆台
+        let r = client
+            .get(format!("{base}/f/{h}/video/seg/1.m4s"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let sid = state
+            .rendition_sessions()
+            .only_session()
+            .expect("会话在场");
+        state.rendition_sessions().cancel(sid);
+
+        // 并发 3 路 seg/2(barrier 同刻放行;缓存空+死会话,全走自愈面)
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+        let mut futs = Vec::new();
+        for _ in 0..3 {
+            let b = std::sync::Arc::clone(&barrier);
+            let url = format!("{base}/f/{h}/video/seg/2.m4s");
+            let client = client.clone();
+            let tok = tok.clone();
+            futs.push(async move {
+                b.wait().await;
+                client.get(url).header("Authorization", &tok).send().await.unwrap()
+            });
+        }
+        let rs = futures_util::future::join_all(futs).await;
+        assert_eq!(starts.lock().unwrap().as_slice(), [0, 8_000], "并发自愈收敛恰一枚新会话");
+        for (i, r) in rs.into_iter().enumerate() {
+            assert_eq!(r.status(), StatusCode::OK, "第 {i} 路自愈后到手");
+            assert_eq!(
+                r.bytes().await.unwrap(),
+                &PseudoTranscoder::segment_bytes(1)[..],
+                "第 {i} 路字节一致"
+            );
+        }
     }
 
     /// T15-M2 一行修(MIME 毒值不崩):段 Content-Type 装配对非法 header

@@ -127,7 +127,10 @@ function dirOf(kind: string): { icon: DirKey; labelKey: DirLabelKey } {
 
 /// 状态文案键(queued/running 归并「进行中」,既有口径;排队中的槽位
 /// 文字另用 transfer.state.queued,见 DrawerRow 状态槽)。
-function stateKey(state: string): string {
+/// 2026-12-03 field B:running 态按 transferring 细分——false = 准备中
+/// (打洞/扫描),true = 传输中(字节在途);旧 daemon 无此字段 → 兜
+/// true(显示「传输中」,与旧行为一致)。
+function stateKey(state: string, transferring?: boolean): string {
   switch (state) {
     case "paused":
       return "drawer.state.paused";
@@ -139,6 +142,10 @@ function stateKey(state: string): string {
       return "drawer.state.done";
     case "cancelled":
       return "drawer.state.cancelled";
+    case "running":
+      return transferring === false
+        ? "drawer.state.preparing"
+        : "drawer.state.running";
     default:
       return "drawer.state.running";
   }
@@ -291,7 +298,7 @@ export function DrawerRow({
         .map((d) => (d ? (nameOf(d) ?? d) : t("drawer.dir.self")))
         .join(t("drawer.dir.sep"))
     : null;
-  const word = t(stateKey(job.state));
+  const word = t(stateKey(job.state, job.transferring));
   const reasonLike =
     job.state === "failed" || job.state === "interrupted" || job.state === "cancelled";
   const run = (a: RowAction) => {
@@ -601,7 +608,7 @@ export default function TransferDrawer({
           </>
         ) : collapsedTerminal ? (
           // 终态任务:状态词占进度条+百分比位(span 两栏)
-          <span className="c-state">{t(stateKey(collapsed.state))}</span>
+          <span className="c-state">{t(stateKey(collapsed.state, collapsed.transferring))}</span>
         ) : (
           <>
             <span className="c-bar">

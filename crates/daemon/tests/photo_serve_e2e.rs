@@ -338,13 +338,27 @@ impl FakeLibrary {
 
     /// 相册内照片(0x06 相册臂;mtime = 固定值,尺寸 = 原始字节长)。
     fn album_photos(&self, ids: &[&str]) -> Vec<Value> {
+        // T10(V4-1b;终审#3 补):首枚携像素双键(>0 才携口径),余枚缺省
+        // (缺键 = 0 未知面)
+        let dims = |i: usize| {
+            if i == 0 {
+                vec![("width", serde_json::json!(4032)), ("height", serde_json::json!(3024))]
+            } else {
+                vec![]
+            }
+        };
         ids.iter()
-            .map(|pid| {
+            .enumerate()
+            .map(|(i, pid)| {
                 let (name, data) = &self.photos[*pid];
-                json!({
+                let mut e = json!({
                     "is_dir": false, "mtime_ms": 1760000000000i64,
                     "name": name, "photo_id": pid, "size": data.len(),
-                })
+                });
+                for (k, v) in dims(i) {
+                    e[k] = v;
+                }
+                e
             })
             .collect()
     }
@@ -597,6 +611,10 @@ async fn photo_root_browse_download_full_chain() {
         assert_eq!(album_entries[0]["name"], json!("IMG_0001.JPG"));
         assert_eq!(album_entries[0]["size"], json!(img1.1.len() as u64));
         assert_eq!(album_entries[0]["path"], json!(format!("{photo_root}/最近项目/IMG_0001.JPG")));
+        // T10:像素双键随桥 → ctrl → DirEntry 全链透传(次枚缺键 = 无键)
+        assert_eq!(album_entries[0]["width"], json!(4032));
+        assert_eq!(album_entries[0]["height"], json!(3024));
+        assert!(album_entries[1].get("width").is_none(), "缺键条目 0 未知 → api JSON 整键缺省");
 
         // ④ stat:相册照片走缓存(命中不再发列表请求);miss 重列父目录
         let st = call(

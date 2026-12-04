@@ -17,6 +17,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 
@@ -73,6 +74,12 @@ class SeekResponder(
         private const val TAG = "SeekResponder"
     }
 
+    /** 超时注入缝(测试面;生产恒常量——界/词面/调度器缝归
+     *  [SafBounded.kt] 共享,V4-1b 终审#1 三桥同面)。 */
+    internal var timeoutMsOverride: Long? = null
+
+    private fun safCallTimeoutMs(): Long = timeoutMsOverride ?: SAF_CALL_TIMEOUT_MS
+
     init {
         scope.launch {
             ipc.events
@@ -91,7 +98,14 @@ class SeekResponder(
     /** 订阅落位闸(测试/复用方显式同步;运行时构造序已保证)。 */
     suspend fun awaitSubscribed() = subscribed.await()
 
-    /** 单事件处置(测试直驱面;阻塞 SAF/MediaStore 面在调用方线程)。 */
+    /** 单事件处置(测试直驱面;阻塞 SAF/MediaStore 面在调用方线程)。
+     *  **逐调用界(V4-1b T13,r70h 根修票)**:SAF/MediaStore 开链是不可
+     *  取消的阻塞面(ContentResolver 交叉点无 suspension/中断缝)——
+     *  withTimeoutOrNull 直包无效(超时只挂起不动阻塞体)。真界 = 竞面:
+     *  open 落受限调度器(r70q 照片调度器同款 2 并发),应答协程
+     *  withTimeoutOrNull(注入缝)竞;超时 = refuse 稳定词收口(挂死
+     *  工作线程自亡泄漏上界 2 枚,与通道饱和互斥;daemon 侧 300s 前
+     *  得词面可走导出回退,不再死等)。 */
     suspend fun handle(frame: EventFrame) {
         val requestId = try {
             frame.params.opt("request_id")?.asLongOrNull()
@@ -104,11 +118,15 @@ class SeekResponder(
         }
         val path = frame.params.opt("path")?.asStringOrNull()
             ?: return refuse(channel, requestId, "事件缺 path")
-        val opened = openSeek(path).fold(
-            onSuccess = { it },
-            onFailure = { e -> return refuse(channel, requestId, e.message ?: "App 拒开 seek 源") },
+        val opened = boundedSafCall(scope, safPool("seek"), safCallTimeoutMs()) { openSeek(path) }
+            ?: run {
+                refuse(channel, requestId, SAF_CALL_TIMEOUT_WORD)
+                return
+            }
+        opened.fold(
+            onSuccess = { deliver(channel, requestId, it) },
+            onFailure = { e -> refuse(channel, requestId, e.message ?: "App 拒开 seek 源") },
         )
-        deliver(channel, requestId, opened)
     }
 
     /**

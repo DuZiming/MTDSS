@@ -43,6 +43,9 @@ data class PhotoAsset(
     val size: Long,
     val mtimeMs: Long,
     val durationSecs: Double = 0.0,
+    /** V4-1b T10:像素宽/高(MediaStore WIDTH/HEIGHT 列在册;0 = 未知)。 */
+    val width: Int = 0,
+    val height: Int = 0,
 )
 
 /** 导出源:原始字节流 + 元数据宣称尺寸(尺寸守卫判据)+ 落盘显示名。 */
@@ -78,6 +81,9 @@ internal sealed interface PhotoEntry {
         val mtimeMs: Long,
         val photoId: String,
         val durationSecs: Double = 0.0,
+        /** V4-1b T10:像素宽/高(>0 双键在册;0 = 未知整键缺省)。 */
+        val width: Int = 0,
+        val height: Int = 0,
     ) : PhotoEntry
 }
 
@@ -253,6 +259,8 @@ class PhotoResponder(
                     mtimeMs = asset.mtimeMs,
                     photoId = asset.photoId,
                     durationSecs = asset.durationSecs,
+                    width = asset.width,
+                    height = asset.height,
                 )
             }
         }
@@ -274,14 +282,42 @@ class PhotoResponder(
 
     // ── 导出(0x07)────────────────────────────────────────────────────────
 
+    /** 导出预算分档(V4-1b T8,r70p 随行说明「与导出侧同款超时」落地):
+     *  基 10s + 1s/MiB,**帽 300s 对齐 daemon photo.rs EXPORT_TIMEOUT**(导
+     *  出含 iCloud/HMS 云拉取,比引擎 source.rs export_budget 60s 宽);
+     *  5s 死路探针(POOL_HIT_SEND_TIMEOUT 非照片族快检)不动。 */
+    internal fun exportBudgetMs(sizeBytes: Long): Long {
+        val base = 10_000L
+        val perMiB = 1_000L
+        val mib = 1024L * 1024L
+        val size = sizeBytes.coerceAtLeast(0)
+        return (base + size / mib * perMiB).coerceAtMost(300_000L)
+    }
+
     /** 导出一件:原始字节 → `photo-serve/<requestId>-<名>`;尺寸守卫(流实
-     *  读 vs 元数据宣称)不符删临时拒导。 */
-    fun exportAsset(photoId: String, requestId: Long): Result<File> {
+     *  读 vs 元数据宣称)不符删临时拒导。**App 侧有界(V4-1b T8)**:块间
+     *  查钟 + 看门狗到点 close(挂死 read 自亡不占通道,r70p #3 同款);
+     *  超界拒绝携稳定词「照片导出超时」。`budgetMs` 注入缝(测试面;<0 =
+     *  按元数据尺寸分档)。 */
+    fun exportAsset(photoId: String, requestId: Long, budgetMs: Long = -1): Result<File> {
         val src = photos.openExport(photoId)
             ?: return Result.failure(IllegalStateException("资产不可用: $photoId"))
         serveDir.mkdirs()
         // 请求级唯一名(request_id 引擎侧单调不复用;防在途同名覆写)
         val dest = File(serveDir, "$requestId-${src.displayName.substringAfterLast('/')}")
+        val budget = if (budgetMs >= 0) budgetMs else exportBudgetMs(src.size)
+        // 时钟 = nanoTime(纯 JVM;单测 isReturnDefaultValues 下 android.* 恒 0
+        // 不真,真机 monotonic 同语义——导出窗不跨深睡,nanoTime 足真)
+        val deadline = System.nanoTime() / 1_000_000 + budget
+        // 看门狗:到点 close 源流——挂死在单次 read 内的云拉取自亡(块间
+        // 查钟只卡「逐块都慢」形;两类都归超时词收口)。
+        val watchdog = java.util.Timer(true)
+        watchdog.schedule(object : java.util.TimerTask() {
+            override fun run() {
+                runCatching { src.input.close() }
+            }
+        }, budget)
+        val startedAt = System.nanoTime() / 1_000_000
         return try {
             src.use { source ->
                 FileOutputStream(dest).use { out ->
@@ -292,6 +328,9 @@ class PhotoResponder(
                         if (n < 0) break
                         out.write(buf, 0, n)
                         copied += n
+                        if (System.nanoTime() / 1_000_000 > deadline) {
+                            throw IOException("照片导出超时(${budget / 1000}s),请稍后重试")
+                        }
                     }
                     if (copied != source.size) {
                         throw IOException("导出尺寸不符(实拷 $copied 预期 ${source.size}): $photoId")
@@ -301,7 +340,17 @@ class PhotoResponder(
             Result.success(dest)
         } catch (e: Exception) {
             dest.delete()
-            Result.failure(e)
+            val elapsed = System.nanoTime() / 1_000_000 - startedAt
+            if (elapsed >= budget) {
+                // 看门狗 close / 块间查钟 / 云拉取挂死 —— 一律稳定词收口
+                Result.failure(
+                    IOException("照片导出超时(${budget / 1000}s),系统提供方响应缓慢,请稍后重试"),
+                )
+            } else {
+                Result.failure(e)
+            }
+        } finally {
+            watchdog.cancel()
         }
     }
 
@@ -323,6 +372,11 @@ class PhotoResponder(
         is PhotoEntry.Photo -> {
             val m = LinkedHashMap<String, JVal>()
             if (e.durationSecs > 0.0) m["duration_secs"] = JVal.Num(e.durationSecs.toString())
+            // V4-1b T10:像素双键(>0 才携;缺键 = daemon 侧 0 = 未知)
+            if (e.width > 0 && e.height > 0) {
+                m["width"] = JVal.num(e.width.toLong())
+                m["height"] = JVal.num(e.height.toLong())
+            }
             m["is_dir"] = JVal.bool(false)
             m["mtime_ms"] = JVal.num(e.mtimeMs)
             m["name"] = JVal.str(e.name)
@@ -385,6 +439,9 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
         /** 视频行在册时长毫秒(MediaStore DURATION 列;图片行/缺失 = 0)。
          *  V4-1 T21 duration_secs 原料——列表查询顺手携列,零逐件 retriever。 */
         val durationMs: Long,
+        /** V4-1b T10:像素宽/高(WIDTH/HEIGHT 列;缺失/图片无 = 0)。 */
+        val width: Int,
+        val height: Int,
     )
 
     // ── r70p #1/#2:桶表缓存 + BUCKET_ID 索引查询 ─────────────────────────
@@ -461,6 +518,9 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
             // 行恒 null → 0 = 未知,不做逐件 MediaMetadataRetriever——列表
             // 便宜性裁定优先)
             MediaStore.MediaColumns.DURATION,
+            // 像素宽/高(V4-1b T10:信息面板分辨率行;在册列,便宜处可得)
+            MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT,
         )
         // r70p #1:bucket_id = 索引列(显示名是虚拟列不下推——华为吊死根因)
         val selection = "${MediaStore.Images.ImageColumns.BUCKET_ID} IN (${bucketIds.joinToString(",")})"
@@ -482,6 +542,9 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
                     mtimeMs = if (c.isNull(4)) 0L else c.getLong(4) * 1000L,
                     // DURATION 列为 TEXT 型毫秒串(getString 事实口径;缺失/非数 → 0)
                     durationMs = if (c.isNull(5)) 0L else c.getString(5)?.toLongOrNull() ?: 0L,
+                    // WIDTH/HEIGHT 列(缺失 = 0)
+                    width = if (c.isNull(6)) 0 else c.getInt(6),
+                    height = if (c.isNull(7)) 0 else c.getInt(7),
                 )
             }
         }
@@ -510,6 +573,8 @@ class MediaStorePhotoLibrary(private val context: Context) : PhotoLibraryFace {
                 it.mtimeMs,
                 // 在册时长毫秒 → 秒(T21 duration_secs 原料;图片行恒 0)
                 durationSecs = it.durationMs / 1000.0,
+                width = it.width,
+                height = it.height,
             )
         }
     }

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -192,6 +193,7 @@ fun BrowseScreen(
         savedHistory = h
         savedIndex = i
     }
+
     // 选择模式 → 壳藏胶囊(T5 selectionHidden 消费面)
     LaunchedEffect(state.isSelecting) { onSelectionChange(state.isSelecting) }
 
@@ -252,6 +254,45 @@ fun BrowseScreen(
     // 种子经 load() 现查档(档值不冻结在 Graph 构造,fix round 1 #1——
     // 本屏推入前他屏切换过形态也立即同形)。
     var viewMode by rememberSaveable { mutableStateOf(graph.browseViewMode.load()) }
+
+    // ── 滚动位置记忆(field 2026-12-01:进目录再返回,列表回顶)────────────
+    // ── 滚动位置记忆(field 终版:initial-position 出生 + key(path))──────
+    // iOS NavigationStack push/pop 保证列表从不离开视图层级(位置天然
+    // 保留);安卓 when 块替换 = 前页销毁 → 需要「从正确位置出生」而非
+    // 「渲染到 0 再 scrollToItem 闪跳」(用户可见闪烁根因)。
+    // rememberLazyListState(initialFirstVisibleItemIndex) = 首帧即定位;
+    // key(path) = 路径变更新建 state(钻入=0 出生,返回=记忆位出生)。
+    val scrollScreenId = "browse:${device.deviceId}:${rootPath}"
+    val browseListState = androidx.compose.runtime.key(state.path) {
+        androidx.compose.foundation.lazy.rememberLazyListState(
+            initialFirstVisibleItemIndex = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, state.path),
+        )
+    }
+    val browseGridState = androidx.compose.runtime.key(state.path) {
+        androidx.compose.foundation.lazy.grid.rememberLazyGridState(
+            initialFirstVisibleItemIndex = com.mtdss.android.ui.common.ScrollMemory.restore(scrollScreenId, state.path),
+        )
+    }
+
+    // 持续记录(两形态各自;index ≥ 0 全记——滚回顶也覆写)
+    LaunchedEffect(state.path) {
+        if (viewMode == BrowseViewMode.TILES) {
+            androidx.compose.runtime.snapshotFlow { browseGridState.firstVisibleItemIndex }
+                .collect { index ->
+                    if (state.entries.isNotEmpty() && index >= 0) {
+                        com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, state.path, index)
+                    }
+                }
+        } else {
+            androidx.compose.runtime.snapshotFlow { browseListState.firstVisibleItemIndex }
+                .collect { index ->
+                    if (state.entries.isNotEmpty() && index >= 0) {
+                        com.mtdss.android.ui.common.ScrollMemory.save(scrollScreenId, state.path, index)
+                    }
+                }
+        }
+    }
+
 
     // 缩略图句柄池(V4-1 T22):行/磁贴逐条目 preview_open(在场)+ close
     // (离场),池随屏面 device 级 remember;卸载全量收口。远端浏览 = 对端
@@ -327,7 +368,19 @@ fun BrowseScreen(
                 state.loading && state.entries.isEmpty() -> Box(
                     Modifier.weight(1f).fillMaxWidth(),
                     contentAlignment = Alignment.Center,
-                ) { CircularProgressIndicator() }
+                ) {
+                    // 加载面统一(2026-12-02):阻塞级 = spinner + 「正在取数…」
+                    // 三端同形(桌面/iOS 同款文案+位置)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator()
+                        Text(
+                            "正在取数…",
+                            modifier = Modifier.padding(top = 10.dp),
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
 
                 else -> PullToRefreshBox(
                     isRefreshing = state.loading && state.entries.isNotEmpty(),
@@ -340,6 +393,7 @@ fun BrowseScreen(
                         // 投影含展开子级、排序/搜索/隐藏过滤全同,仅形态换)
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(BrowseThumbs.GRID_COLUMNS),
+                            state = browseGridState,
                             contentPadding = PaddingValues(
                                 start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp,
                             ),
@@ -363,7 +417,7 @@ fun BrowseScreen(
                             }
                         }
                     } else {
-                        LazyColumn(Modifier.fillMaxSize()) {
+                        LazyColumn(Modifier.fillMaxSize(), state = browseListState) {
                             items(rows, key = { it.id }) { row ->
                                 BrowseRowItem(
                                     row = row,
@@ -489,11 +543,13 @@ fun BrowseScreen(
         )
     }
 
-    // 删除完成(部分失败明细;全成静默)
+    // 删除完成(部分失败明细;全成静默)——标题按结果翻面(field 实证
+    // 2026-12-01:全数失败时标题仍「删除完成」= 误导)
     state.deleteNotice?.let { notice ->
+        val allFailed = notice.startsWith("已删除 0 项")
         AlertDialog(
             onDismissRequest = { vm.clearFeedback() },
-            title = { Text("删除完成") },
+            title = { Text(if (allFailed) "删除失败" else "删除完成") },
             text = { Text(notice) },
             confirmButton = {
                 TextButton(onClick = { vm.clearFeedback() }) { Text("好") }

@@ -1422,6 +1422,7 @@ fn job_json(j: &crate::jobs::JobSnap) -> Value {
         "bytes_done": j.bytes_done,
         "bytes_total": j.bytes_total,
         "speed_bps": j.speed_bps,
+        "transferring": j.transferring,
         "skipped": j.skipped,
         // 中继兜底标记(v2-P1c):与 event.transfer 同面,UI 角标数据源。
         "relay": j.relay,
@@ -1467,6 +1468,9 @@ fn task_rec_json(r: &crate::taskstore::TaskRec) -> Value {
         "bytes_done": r.bytes_done,
         "bytes_total": r.bytes_total,
         "speed_bps": 0,
+        // 传输相位(2026-12-03 field B;持久层无实时相位——live 快照
+        // 覆盖时由 snap 注入真值,持久行 false 兜底)
+        "transferring": r.first_byte_ms.is_some(),
         "speed_avg_bps": avg,
         "skipped": 0,
         "relay": false,
@@ -1855,6 +1859,11 @@ fn dir_entry_json(d: &mtdss_core::fs::DirEntryData) -> Value {
     }
     if d.duration_secs > 0.0 {
         v["duration_secs"] = json!(d.duration_secs);
+    }
+    // V4-1b T10:像素宽/高可选面(>0 才携;缺键 = UI 不显分辨率行)
+    if d.width > 0 && d.height > 0 {
+        v["width"] = json!(d.width);
+        v["height"] = json!(d.height);
     }
     v
 }
@@ -2285,6 +2294,8 @@ mod tests {
             is_dir: true,
             children: Some(2),
             duration_secs: 0.0,
+            width: 0,
+            height: 0,
         };
         assert_eq!(
             dir_entry_json(&dir),
@@ -2311,6 +2322,56 @@ mod tests {
     /// dir_entry_json 的 duration_secs 投影(V4-1 T21):媒体条目时长在场
     /// 携浮点键;未知(0/桌面扫描)**整键缺省**——UI 角标有则显无则不显,
     /// 与 children 同一 optional 语义。
+    /// V4-1b T10:像素宽/高可选面——>0 才携双键;未知整键缺省(UI 不显
+    /// 分辨率行);旧对端恒缺。
+    #[test]
+    fn dir_entry_json_width_height_optional_key() {
+        let photo = mtdss_core::fs::DirEntryData {
+            name: "契约 照片.jpg".into(),
+            path: "/照片图库/相册/契约 照片.jpg".into(),
+            size: 1 << 20,
+            mtime_ms: 1_760_000_000_000,
+            atime_ms: 0,
+            ctime_ms: 0,
+            is_dir: false,
+            children: None,
+            duration_secs: 0.0,
+            width: 4032,
+            height: 3024,
+        };
+        assert_eq!(
+            dir_entry_json(&photo),
+            json!({
+                "name": "契约 照片.jpg", "path": "/照片图库/相册/契约 照片.jpg",
+                "size": 1i64 << 20, "mtime_ms": 1_760_000_000_000i64,
+                "is_dir": false, "width": 4032, "height": 3024,
+            }),
+            "照片条目携像素双键"
+        );
+        let unknown = mtdss_core::fs::DirEntryData {
+            name: "桌面 文档.txt".into(),
+            path: r"C:\桌面 文档.txt".into(),
+            size: 3,
+            mtime_ms: 1_760_000_000_000,
+            atime_ms: 0,
+            ctime_ms: 0,
+            is_dir: false,
+            children: None,
+            duration_secs: 0.0,
+            width: 0,
+            height: 3024,
+        };
+        assert_eq!(
+            dir_entry_json(&unknown),
+            json!({
+                "name": "桌面 文档.txt", "path": r"C:\桌面 文档.txt",
+                "size": 3, "mtime_ms": 1_760_000_000_000i64,
+                "is_dir": false,
+            }),
+            "半未知(w=0/h>0)= 整对缺省(UI 不显)"
+        );
+    }
+
     #[test]
     fn dir_entry_json_duration_secs_optional_key() {
         let video = mtdss_core::fs::DirEntryData {
@@ -2323,6 +2384,8 @@ mod tests {
             is_dir: false,
             children: None,
             duration_secs: 91.5,
+            width: 0,
+            height: 0,
         };
         assert_eq!(
             dir_entry_json(&video),
@@ -2343,6 +2406,8 @@ mod tests {
             is_dir: false,
             children: None,
             duration_secs: 0.0,
+            width: 0,
+            height: 0,
         };
         assert_eq!(
             dir_entry_json(&unknown),

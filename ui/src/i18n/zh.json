@@ -90,7 +90,7 @@
       "type": "类型",
       "size": "大小"
     },
-    "loading": "加载中…",
+    "loading": "正在取数…",
     "empty": "此文件夹为空",
     "noMatch": "无匹配项",
     "error": "加载失败",
@@ -118,7 +118,8 @@
     "close": "关闭",
     "resize": "拖动调整预览面板宽度",
     "loadFailed": "无法打开预览",
-    "popOutFailed": "打开预览窗口失败"
+    "popOutFailed": "打开预览窗口失败",
+    "loading": "正在取数…"
   },
   "conflict": {
     "title": "存在同名冲突",
@@ -183,6 +184,7 @@
       "other": "其他"
     },
     "state": {
+      "preparing": "准备中",
       "running": "进行中",
       "paused": "已暂停",
       "interrupted": "中断",

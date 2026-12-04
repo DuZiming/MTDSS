@@ -1,4 +1,5 @@
 import java.io.File
+import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.android.application)
@@ -244,42 +245,8 @@ tasks.named("preBuild") {
     dependsOn("cargoDaemonDebug")
 }
 
-// ── previewer bundle 同步(V4-1 T23 预览屏文档容器)─────────────────────────
-// 桌面侧 `npm -C ui/previewer run build` 产 ui/previewer/dist/previewer.js
-// 与 previewer.css(2026-11-23 CSP 根因修:样式改静态 css 资产——服务面
-// CSP 拒运行时 <style> 注入,桌面弹窗未样式化同根因;移动壳必须随 js
-// 一起带 css 且 preview.html <link> 引用)。APK 提交位 =
-// src/main/assets/previewer/{previewer.js,previewer.css}(CI 无 node 步,
-// APK 自包含;该生成件入库随库走)。源 dist 更新后手工跑
-// `gradlew syncPreviewerBundle` 刷新提交位再一并提交;preBuild 挂存在性
-// 校验(缺件 fail-visible,防误删后打出无文档容器的包)。
-val previewerAssetDir: File = File(projectDir, "src/main/assets/previewer")
-val previewerAsset: File = File(previewerAssetDir, "previewer.js")
-val previewerCssAsset: File = File(previewerAssetDir, "previewer.css")
-
-tasks.register("checkPreviewerAsset") {
-    group = "mtdss"
-    description = "校验预览 bundle 资产在位(js+css,缺失即 fail-visible)"
-    doLast {
-        for (asset in listOf(previewerAsset, previewerCssAsset)) {
-            if (!asset.isFile) {
-                throw GradleException(
-                    "previewer bundle 资产缺失: ${asset.absolutePath} " +
-                        "刷新面:npm -C ui/previewer run build && gradlew :app:syncPreviewerBundle",
-                )
-            }
-        }
-    }
-}
-
-tasks.register<Copy>("syncPreviewerBundle") {
-    group = "mtdss"
-    description = "拷 ui/previewer/dist/previewer.{js,css} 到 assets/previewer/(CI 外手工刷新面)"
-    from(File(repoRoot, "ui/previewer/dist/previewer.js"))
-    from(File(repoRoot, "ui/previewer/dist/previewer.css"))
-    into(previewerAssetDir)
-}
-
-tasks.named("preBuild") {
-    dependsOn("checkPreviewerAsset")
-}
+// ── previewer bundle(2026-12-01 office 移除波退役)─────────────────────
+// 文档 WebView 容器随 office 预览移除整层拆除(老 WebView 物理屏不上屏
+// 根因 + 用户裁定不支持 office 预览)——安卓侧无 bundle 消费者,
+// assets/previewer 与同步/校验任务全部退役;iOS 拷贝仍走手工 cp +
+// vitest bundle-sync 守卫(ui/previewer/src/bundle-sync.test.ts)。

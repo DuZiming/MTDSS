@@ -265,6 +265,8 @@ fn root_listing_per_platform() {
                 // 既有语义只有 metadata——T5b 实测修正;UI 卷行退化纯日期)
                 children: None,
                 duration_secs: 0.0,
+                width: 0,
+                height: 0,
             }
         );
     }

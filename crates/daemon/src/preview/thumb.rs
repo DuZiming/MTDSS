@@ -27,10 +27,11 @@
 //! 回退类型图标)。生成全程 spawn_blocking(COM 与 fs 都是阻塞调用,T6
 //! 同款纪律)。测试计数器 [`GEN_CALLS`] 供「缓存命中零重生成」断言。
 //!
-//! 纪律:无单飞去重(同键并发 miss 双生成,末位胜替换计费——生成廉价,
-//! 注册簿式去重的复杂度不抵收益);store 同步阻塞,调用方在 spawn_blocking
-//! 之外的本函数已收口(生成在 blocking 池,store 在其后的异步面同步做,
-//! 量级 KB 级单文件,无挂 Worker 面)。
+//! 纪律(V4-1b T1 更新):同键并发经 [`local_thumb_flight`] 单飞收敛
+//! (建票#4——网格突发同键并发原为「双生成末位胜」,COM 生成在解码风暴
+//! 下非廉价,注册簿式去重由 [`super::singleflight`] 承担);store 同步
+//! 阻塞,调用方在 spawn_blocking 之外的本函数已收口(生成在 blocking
+//! 池,store 在其后的异步面同步做,量级 KB 级单文件,无挂 Worker 面)。
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -583,13 +584,23 @@ pub(crate) async fn thumb(
     thumb_keyed(cache, path, path, mtime, size, w).await
 }
 
+/// 本地生成单飞(V4-1b T1,建票#4):进程级一份,键 = `local:{cache_key}`
+/// ——网格突发同键并发收敛为一枚 Shell COM 生成(台账 T4-M3/T7-M4)。
+static LOCAL_THUMB_FLIGHT: std::sync::OnceLock<super::singleflight::KeyedFlight<String, Vec<u8>>> =
+    std::sync::OnceLock::new();
+
+fn local_thumb_flight() -> &'static super::singleflight::KeyedFlight<String, Vec<u8>> {
+    LOCAL_THUMB_FLIGHT.get_or_init(super::singleflight::KeyedFlight::new)
+}
+
 /// 键/源分离引擎面(评审 Important #1 回归面,桥 vpath 臂消费):缓存
 /// 键按 `key_path`(vpath 原词——跨请求稳定标识)铸,生成从 `gen_path`
 /// 读(桥臂 = 导出临时件,**每次导出路径不同**)。键若随临时件漂移,同
 /// 一 vpath 每次都是 miss + 新键落账,512 MiB LRU 被永不命中的唯一键
 /// 灌满——两参必须由调用方保持「同键同内容」语义。w 钳制与键铸在此单
 /// 点,两臂共享。(r26c 生成并发帽已随 r26e 撤——按需触发面恒并行,
-/// 用户裁定;此注为帽时代残档销案。)
+/// 用户裁定;此注为帽时代残档销案。V4-1b T1:同键并发经
+/// [`local_thumb_flight`] 收敛为一枚生成,失败/空字节不缓存即摘表。)
 pub(crate) async fn thumb_keyed(
     cache: &ThumbCache,
     key_path: &str,
@@ -603,14 +614,25 @@ pub(crate) async fn thumb_keyed(
     if let Some(bytes) = cache.load(&key) {
         return bytes;
     }
-    let path_buf = PathBuf::from(gen_path);
-    // 生成收阻塞池(COM/fs 阻塞;JoinError = 池收尾,映失败空字节)
-    let jpeg = tokio::task::spawn_blocking(move || generate(&path_buf, w))
+    let key2 = key.clone();
+    let jpeg = local_thumb_flight()
+        .run(format!("local:{key}"), || async {
+            // 在飞重查:等待窗内他程已 store 即命中(单飞等待面,非首查)
+            if let Some(bytes) = cache.load(&key2) {
+                return Ok(bytes);
+            }
+            let path_buf = PathBuf::from(gen_path);
+            // 生成收阻塞池(COM/fs 阻塞;JoinError = 池收尾,映失败空字节)
+            let jpeg = tokio::task::spawn_blocking(move || generate(&path_buf, w))
+                .await
+                .unwrap_or_default();
+            if !jpeg.is_empty() {
+                cache.store(&key2, &jpeg);
+            }
+            Ok(jpeg)
+        })
         .await
         .unwrap_or_default();
-    if !jpeg.is_empty() {
-        cache.store(&key, &jpeg);
-    }
     jpeg
 }
 
@@ -1261,6 +1283,44 @@ mod tests {
         assert!(!t3.is_empty());
         assert_eq!(gens(), g0 + 2, "异 vpath = 新键重生成");
         assert_eq!(cache.len(), 2);
+    }
+
+    /// 同键并发单飞(T1,建票#4):8 路并发同 key thumb_keyed → GEN_CALLS
+    /// 增量恰 1(无单飞现状 = 8 路各一 COM 生成);各路共享同一生成结果。
+    /// 路径隔离:全部自 barrier 同刻放行,先行完成者的缓存 store 落定前
+    /// 各路 load 已同刻 miss(单飞等待面收敛,非缓存命中面)。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumb_keyed_concurrent_same_key_single_flight() {
+        use std::sync::Arc;
+        let _serial = TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (p1, s1) = fixture_jpeg(dir.path(), "conc.jpg", 96, 64, [10, 20, 30]);
+        let cache = Arc::new(ThumbCache::new(home.path()));
+        let gens = || GEN_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let g0 = gens();
+        let vpath = "/桥根/conc.jpg";
+        let gen_path = Arc::new(p1.to_string_lossy().into_owned());
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut futs = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let cache = Arc::clone(&cache);
+            let gen_path = Arc::clone(&gen_path);
+            futs.push(async move {
+                b.wait().await;
+                thumb_keyed(&cache, vpath, &gen_path, 7, s1, 64).await
+            });
+        }
+        let outs = futures_util::future::join_all(futs).await;
+        let g1 = gens();
+        assert_eq!(g1 - g0, 1, "同键并发恰一次生成(单飞): {g1}-{g0}");
+        let first = outs[0].clone();
+        assert!(!first.is_empty(), "夹具生成非空");
+        for (i, o) in outs.iter().enumerate() {
+            assert_eq!(o, &first, "第 {i} 路共享同一生成结果");
+        }
     }
 
     /// 非 Windows(field r22 #1 起 = image 后端):真图像(PNG)→ 非空

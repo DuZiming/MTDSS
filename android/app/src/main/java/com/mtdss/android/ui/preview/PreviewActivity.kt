@@ -36,7 +36,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -115,8 +118,9 @@ import java.net.URL
  *   页点(mockup);
  * - 视频/音频 = Media3 ExoPlayer 原流直连(raw?t=;移动端原生解码不经
  *   转码——spec 裁定,标准控制器);
- * - 文档(pdf/office/md/文本)= WebView 宿主页 + previewer bundle(boot
- *   经 JS 注入,[PreviewBoot] 单点);
+ * - 文档(pdf/md/文本)= 原生渲染(r70i:NativePdfViewer/NativeTextViewer
+ *   ——老 WebView 物理屏不上屏根修);office 族 2026-12-01 裁定移除预览
+ *   (doc/docx/xls/xlsx/csv/ppt/pptx 落类型页);
  * - 不支持格式 = 类型页 + 下载引导(previewer unsupported 同词面)。
  *
  * 「···」菜单(全容器):下载 / 转发 / 用其他应用打开(在场句柄 raw 拷
@@ -327,6 +331,7 @@ internal fun PreviewScreen(
     var showForward by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
+    val openAsBusy = remember { OpenAsBusy() }
     LaunchedEffect(toast) {
         toast?.let {
             delay(2200)
@@ -363,8 +368,11 @@ internal fun PreviewScreen(
 
     fun doOpenAs() {
         // r64 #7:全类型常开(iOS r54 同象)——句柄自足:在场句柄直用;
-        // 不支持类型现开临时句柄,取毕即关
+        // 不支持类型现开临时句柄,取毕即关。V4-1b T11:全程挂 busy 面
+        // (r62 挂账「open-as 进度面」——取数期零反馈,大件无从感知)。
         scope.launch {
+            openAsBusy.begin()
+            try {
             val present = (handleUi as? HandleUi.Open)?.result
             val tempResult = if (present == null) {
                 graph.repo.previewOpen(
@@ -415,6 +423,9 @@ internal fun PreviewScreen(
                 },
                 onFailure = { actionError = "打开失败:" + BrowseViewModel.userErrorText(it) },
             )
+            } finally {
+                openAsBusy.end()
+            }
         }
     }
 
@@ -479,7 +490,15 @@ internal fun PreviewScreen(
 
     // ── 面(mockup Android 列:黑底沉浸 + 顶栏 + 画面 + 底部操作条)─────────
 
+    // V4-1b T12:根级 safeDrawing 单一缝(edge-to-edge 正路)——垫在
+    // Surface 内容面(终审#2:背景铺满含系统条后方,黑底不露窗底);
+    // 沉浸隐藏系统条时 insets 归零自动回落满屏。
     androidx.compose.material3.Surface(Modifier.fillMaxSize(), color = PreviewBlack) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
         // r67 #1:chrome 覆盖层化(iOS r48 同象)——内容恒满屏,顶/底栏
         // 浮于其上,显隐/进出沉浸不参与布局 = 图片大小位置纹丝不动。
         // 非图片容器的内容自垫 chrome 空间(顶栏高 + 底栏高)。
@@ -592,37 +611,28 @@ internal fun PreviewScreen(
                         val h = handleUi
                         when {
                             h is HandleUi.Open -> {
+                                // r70i:文本族/pdf 原生渲染(WebView 在
+                                // Chromium 83 级老 WebView 设备上物理屏不
+                                // 上屏,详见 NativeDocViewers.kt 注记)。
+                                // office 族 2026-12-01 裁定移除预览——
+                                // containerOf 已落 UNSUPPORTED,DOC 容器内
+                                // 只剩 text/md/pdf 三 kind(词表兜底 text)。
                                 val kind = PreviewRoute.docKindOf(current.name) ?: "text"
                                 val rawUrl = PreviewRoute.rawUrl(h.result.port, h.result.handle, h.result.token)
                                 when (kind) {
-                                    // r70i:文本族/pdf 原生渲染(WebView 在
-                                    // Chromium 83 级老 WebView 设备上物理屏不
-                                    // 上屏,详见 NativeDocViewers.kt 注记);
-                                    // office 族仍走 WebView(现代设备正常)
-                                    "text", "md" -> key(rawUrl) {
+                                    "md" -> key(rawUrl) {
                                         NativeTextViewer(
                                             rawUrl,
                                             current.size,
                                             Modifier.fillMaxSize(),
-                                            md = kind == "md",
+                                            md = true,
                                         )
                                     }
                                     "pdf" -> key(rawUrl) {
                                         NativePdfViewer(rawUrl, context.cacheDir, Modifier.fillMaxSize())
                                     }
-                                    else -> {
-                                        val js = PreviewBoot.injectionJs(
-                                            PreviewBoot.bootJson(
-                                                PreviewBoot.requestJson(
-                                                    kind = kind,
-                                                    rawUrl = rawUrl,
-                                                    name = current.name,
-                                                    size = current.size,
-                                                ),
-                                                h.result.handle,
-                                            ),
-                                        )
-                                        key(js) { PreviewDocViewer(js, Modifier.fillMaxSize()) }
+                                    else -> key(rawUrl) {
+                                        NativeTextViewer(rawUrl, current.size, Modifier.fillMaxSize())
                                     }
                                 }
                             }
@@ -699,9 +709,40 @@ internal fun PreviewScreen(
                 )
             }
         }
+        } // safeDrawing 垫盒收口(V4-1b T12;内容面垫,Surface 背景铺满条后方)
     }
 
     // ── 弹层群(信息/转发/动作失败)────────────────────────────────────────
+
+    // open-as 在飞覆盖层(V4-1b T11):全屏 scrim+spinner+「正在取数…」,
+    // 取毕 finally 摘除(与 info 弹层互斥不叠——busy 在飞时 info 菜单不触发)。
+    if (openAsBusy.active) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                // 终审#5:拦截触摸(不透传下层菜单/操作——在飞期取数不可重入)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            .changes.forEach { it.consume() }
+                    }
+                }
+                .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f)),
+            contentAlignment = androidx.compose.ui.Alignment.Center,
+        ) {
+            Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier.padding(bottom = 10.dp),
+                    color = androidx.compose.ui.graphics.Color.White,
+                )
+                Text(
+                    OPEN_AS_BUSY_NOTE,
+                    fontSize = 13.sp,
+                    color = androidx.compose.ui.graphics.Color.White,
+                )
+            }
+        }
+    }
 
     if (showInfo) {
         // r62 #6:实底 surface(黑底 Activity 上缺省容器色透明 = 可读性差
@@ -724,6 +765,10 @@ internal fun PreviewScreen(
                     InfoRow("修改时间", Format.mtime(current.mtimeMs))
                     if (current.ctimeMs > 0) InfoRow("创建时间", Format.mtime(current.ctimeMs))
                     if (current.atimeMs > 0) InfoRow("访问时间", Format.mtime(current.atimeMs))
+                    // 分辨率行(V4-1b T10;双维在册才显,桌面/旧对端不显)
+                    val w = current.width ?: 0
+                    val h = current.height ?: 0
+                    if (w > 0 && h > 0) InfoRow("分辨率", "$w×$h")
                 }
             },
             confirmButton = {
@@ -757,6 +802,28 @@ internal fun PreviewScreen(
 }
 
 /** 打开失败裸条目取数(用其他应用打开前无在场句柄时的兜底;恒 false 面)。 */
+/** open-as 在飞文案(V4-1b T11;holder 测试钉面,覆盖层同源)。 */
+internal const val OPEN_AS_BUSY_NOTE = "正在取数…"
+
+/** open-as 在飞态(r62 挂账「open-as 进度面」):取数期全屏 scrim+spinner,
+ *  取毕 finally 落定。**引用计数**(终审#5:并发双 doOpenAs 单布尔旗 =
+ *  先完成者 finally 摘走在飞覆盖层;计数归零才落定)。最小 holder 便于
+ *  纯单测(composable 内 remember 持有)。 */
+internal class OpenAsBusy {
+    private var count: Int by androidx.compose.runtime.mutableIntStateOf(0)
+
+    val active: Boolean
+        get() = count > 0
+
+    fun begin() {
+        count += 1
+    }
+
+    fun end() {
+        count = (count - 1).coerceAtLeast(0)
+    }
+}
+
 private suspend fun fetchToOpenAsFile(
     entry: DirEntry,
     handle: PreviewOpenResult,

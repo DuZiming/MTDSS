@@ -17,6 +17,7 @@ import com.mtdss.android.send.RootLookup
 import com.mtdss.android.send.SafFace
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
@@ -185,6 +186,11 @@ class ThumbResponder(
     suspend fun awaitSubscribed() = subscribed.await()
 
     /** 单事件处置(测试直驱面;阻塞 SAF/MediaStore/生成面在调用方线程)。 */
+    /** 超时注入缝(测试面;生产恒常量——界/词面归 [SafBounded] 共享)。 */
+    internal var timeoutMsOverride: Long? = null
+
+    private fun safCallTimeoutMs(): Long = timeoutMsOverride ?: SAF_CALL_TIMEOUT_MS
+
     suspend fun handle(frame: EventFrame) {
         val requestId = try {
             frame.params.opt("request_id")?.asLongOrNull()
@@ -203,7 +209,14 @@ class ThumbResponder(
             null
         } ?: return refuse(requestId, "事件缺 w")
         val w = wRaw.coerceIn(1L, THUMB_MAX_WIDTH.toLong()).toInt()
-        val src = openThumbSource(path).fold(
+        // 逐调用界(V4-1b 终审#1:三桥同面,T13 缝共享)——超时 refuse
+        // 稳定词(daemon 5-15s 预算内得词面走图标回退,不再死等)
+        val src = (kotlinx.coroutines.withTimeoutOrNull(safCallTimeoutMs()) {
+            scope.async(safPool("thumb")) { openThumbSource(path) }.await()
+        } ?: run {
+            refuse(requestId, SAF_CALL_TIMEOUT_WORD)
+            return
+        }).fold(
             onSuccess = { it },
             onFailure = { e -> return refuse(requestId, e.message ?: "App 无法生成缩略图") },
         )

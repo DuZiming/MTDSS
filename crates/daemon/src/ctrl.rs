@@ -110,7 +110,6 @@ pub const fn ctrl_relay_tuning() -> mtdss_core::transport::endpoint::TransportTu
 /// 发起端单次 ctrl 请求-响应往返上界(打洞已另算;覆盖慢盘大目录枚举的
 /// 合理余量,对端死链靠 QUIC 连接关闭/超时显形)。
 const CTRL_SEND_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// **池命中臂**的请求预算(V3-5 实机场发现①修复,2026-11-10):暖连接上的
 /// 请求正常是亚秒级(实机两万项目录枚举 338ms,15 倍余量);静默 1-2 分钟后
 /// 中间网络设备静默掐 UDP 流,首请求落在僵尸/冷路径上时烧满 15s 才触发验证
@@ -118,6 +117,17 @@ const CTRL_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// 路径探针,新连接秒通)——僵尸烧与冷路径重传两模式的首击代价都收敛到
 /// ~5s+拨号。新拨臂与验证缝重发维持 15s(慢盘大目录首列的余量归它们)。
 const POOL_HIT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 预览流**建立期**总闸(V4-1b T6,建票票源 r70g follow-up):远端读
+/// (preview_read_range/rendition open)的拨号+首帧 setup 段全程 ≤20s——
+/// 拨号链各段有界(REST 15s + CtrlAccept 3×2.5s + 打洞 10s + 中继兜底
+/// 链)但无总闸,端网 churn 下段间叠加可 >40s,客户端(安卓 45s 取数看
+/// 门狗)才兜住 = 引擎先败面缺位。总闸只罩 outcome 返回前,**流本体消费
+/// 不在窗内**(慢流/慢盘大段不受掐);照片 list 走 `request` 面非本缝,
+/// photo_list_budget 300s 分档面不受影响。锚测试 `preview_setup_budget_...`。
+pub(crate) const PREVIEW_SETUP_BUDGET: Duration = Duration::from_secs(20);
+/// 建立期超界稳定词(客户端错误面直显;勿与既有词共形)。
+const PREVIEW_SETUP_TIMEOUT_WORD: &str = "预览通道建立超界";
 
 /// r67 #6:照片虚拟根 list 请求的池命中预算——[/照片图库] 首段 = 300s
 /// (照片桥大列表,与 photo.rs LIST_TIMEOUT 同口径),其余 5s 快检不变。
@@ -383,6 +393,10 @@ pub(crate) struct CtrlPool {
     /// (keep-alive 保活 ⟹ 池命中零打洞)。生产面暂无消费;Relaxed 计数
     /// 廉价,不进任何判定路径。
     dial_count: std::sync::atomic::AtomicU64,
+    /// 拨号挂死注入(V4-1b T6 测试缝):true = dial_session 入口即永挂
+    /// (pending)——建立期总闸快败面的确定性注入;生产恒 false。
+    #[cfg(test)]
+    dial_hang: std::sync::atomic::AtomicBool,
 }
 
 impl CtrlPool {
@@ -393,6 +407,8 @@ impl CtrlPool {
             conns: Mutex::new(HashMap::new()),
             tuning,
             dial_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            dial_hang: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -537,11 +553,57 @@ impl CtrlPool {
         use mtdss_proto::ctrl::ctrl_request::Body as Req;
         use mtdss_proto::ctrl::ctrl_response::Body as Resp;
         if is_self(state, device) {
-            let paths = paths.to_vec();
-            let (deleted, recycled, failed) =
-                blocking_fs(move || mtdss_core::fs::delete_paths(&paths, force))
-                    .await
-                    .map_err(local_fs_err)?;
+            // 桥 vpath 分流(field 实证 2026-12-01:本机删除收件箱文件全数
+            // "No such file or directory" 根因 = 本机分支绕桥直打 fs,而
+            // 收件箱真身在 SAF 树;远端臂 handle_ctrl_request 有正确分流,
+            // 本机臂漏了同款——修 = 分流 bridge/fs 两路,桥路走 serve 桥
+            // 删(fs.serve_delete → App SAF),fs 路照旧)。
+            let mut bridge: Vec<(String, crate::roots::BridgeHit)> = Vec::new();
+            let mut fs_paths: Vec<String> = Vec::new();
+            {
+                let guard = state.guard();
+                for p in paths {
+                    match guard.bridge_route(p) {
+                        Some(hit) => bridge.push((p.clone(), hit)),
+                        None => fs_paths.push(p.clone()),
+                    }
+                }
+            }
+            let mut deleted: usize = 0;
+            let mut recycled = false;
+            let mut failed: Vec<mtdss_core::fs::PathOpFailure> = Vec::new();
+            if !bridge.is_empty() {
+                let Some(serve) = state.serve() else {
+                    return Err(CtrlErr::Internal(
+                        "服务桥未启用(无 bridge 根注册)".into(),
+                    ));
+                };
+                for (raw, hit) in &bridge {
+                    match serve.delete(&hit.root, &hit.sub).await {
+                        Ok(true) => deleted += 1,
+                        Ok(false) => failed.push(mtdss_core::fs::PathOpFailure {
+                            path: raw.clone(),
+                            code: "NOT_FOUND".into(),
+                            message: "文件不存在(可能已被删除)".into(),
+                        }),
+                        Err(e) => failed.push(mtdss_core::fs::PathOpFailure {
+                            path: raw.clone(),
+                            code: "INTERNAL".into(),
+                            message: format!("桥删失败: {e}"),
+                        }),
+                    }
+                }
+            }
+            if !fs_paths.is_empty() {
+                let (d, r, f) = blocking_fs(move || {
+                    mtdss_core::fs::delete_paths(&fs_paths, force)
+                })
+                .await
+                .map_err(local_fs_err)?;
+                deleted += d;
+                recycled = recycled || r;
+                failed.extend(f);
+            }
             return Ok(proto_delete_response(deleted, recycled, &failed));
         }
         let req = CtrlRequest {
@@ -1268,6 +1330,29 @@ impl CtrlPool {
         device: &str,
         creq: CtrlRequest,
     ) -> Result<CtrlStreamOutcome, CtrlErr> {
+        // 建立期总闸(V4-1b T6):setup 段(dial+首帧 outcome 前)≤20s;
+        // 超界 = Timeout 携稳定词(客户端错误面直显,引擎先败)。
+        match tokio::time::timeout(
+            PREVIEW_SETUP_BUDGET,
+            self.preview_streaming_setup(state, device, creq),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(CtrlErr::Timeout(format!(
+                "{PREVIEW_SETUP_TIMEOUT_WORD}({}s),对端可达性差,稍后重试",
+                PREVIEW_SETUP_BUDGET.as_secs()
+            ))),
+        }
+    }
+
+    /// 建立期本体(原 [`Self::preview_streaming`] 体;总闸内层)。
+    async fn preview_streaming_setup(
+        &self,
+        state: &Arc<DaemonState>,
+        device: &str,
+        creq: CtrlRequest,
+    ) -> Result<CtrlStreamOutcome, CtrlErr> {
         // 池命中臂(首帧 5s 预算,同 request;快照 std 锁内即返,不经单飞锁)
         let cached: Option<PooledConn> = {
             let conns = self.conns.lock().unwrap();
@@ -1533,6 +1618,11 @@ impl CtrlPool {
         // 不经此,计数即「真打过洞」的观测面。
         self.dial_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // 拨号挂死注入(V4-1b T6 测试缝;入口即计数,与真拨号同形)
+        #[cfg(test)]
+        if self.dial_hang.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
         let hub = state.hub();
         let local = |e: anyhow::Error| CtrlErr::Internal(format!("{e:#}"));
 
@@ -1960,6 +2050,9 @@ fn proto_dir_entry(e: &mtdss_proto::ctrl::DirEntry) -> mtdss_core::fs::DirEntryD
         is_dir: e.is_dir,
         children: e.children.map(|c| c.count),
         duration_secs: e.duration_secs,
+        // V4-1b T10:缺省 0 = 未知(旧对端不带,机会主义面)
+        width: e.width,
+        height: e.height,
     }
 }
 
@@ -2678,6 +2771,8 @@ pub(crate) async fn handle_ctrl_request(state: Arc<DaemonState>, req: CtrlReques
                                 children: e.children,
                                 // SAF 树无在册时长元数据:T21 机会主义裁定的不填面
                                 duration_secs: 0.0,
+                                width: 0,
+                                height: 0,
                             })
                             .collect();
                         // 目录优先 + 名称字节升序(fs sort_entries 同口径)
@@ -2965,6 +3060,8 @@ fn entry_proto(d: &mtdss_core::fs::DirEntryData) -> mtdss_proto::ctrl::DirEntry 
         is_dir: d.is_dir,
         children: d.children.map(|count| mtdss_proto::ctrl::DirChildren { count }),
         duration_secs: d.duration_secs,
+        width: d.width,
+        height: d.height,
     }
 }
 
@@ -4451,6 +4548,43 @@ mod tests {
 
     /// 慢预览(视频/段拉 = preview_streaming 池命中臂)在途时,同设备交互
     /// list 必须不被单飞锁挡住:耗时 << 慢窗,且先于慢应答完成。
+    /// T6 快败面(V4-1b):拨号挂死注入 → preview_read_range 在建立期
+    /// 总闸(20s,start_paused 注入钟)内 Timeout 上抛、体携稳定词;拨号
+    /// 计数恰 1(超界无整程重试风暴)。总闸只罩 outcome 前——流消费不受
+    /// 掐的断言由既有慢流用例(interactive_list_not_queued…族)承载。
+    #[tokio::test(start_paused = true)]
+    async fn preview_setup_budget_fails_fast_on_hung_dial() {
+        let state = test_state();
+        let peer = "peer-hung-dial".to_string();
+        state.set_devices(online_devices(&peer));
+        let pool = Arc::new(CtrlPool::new(ctrl_default_tuning()));
+        pool.dial_hang
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let t0 = tokio::time::Instant::now();
+        let err = match pool
+            .preview_read_range(&state, &peer, preview_request())
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("挂死拨号必失败"),
+        };
+        assert!(
+            t0.elapsed() >= PREVIEW_SETUP_BUDGET,
+            "建立期总闸内快败(注入钟): {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            format!("{err:?}").contains(PREVIEW_SETUP_TIMEOUT_WORD),
+            "稳定词直显: {err:?}"
+        );
+        assert_eq!(
+            pool.dial_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "拨号恰一次(超界无重试风暴)"
+        );
+    }
+
     #[tokio::test]
     async fn interactive_list_not_queued_behind_slow_preview_response() {
         let state = test_state();

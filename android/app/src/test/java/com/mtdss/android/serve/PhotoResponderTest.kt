@@ -50,17 +50,28 @@ class PhotoResponderTest {
         val exportNames = LinkedHashMap<String, String>()
         var exportSizes = LinkedHashMap<String, Long>()
         var sizeMismatch = false
+        /** V4-1b T8 注入面:read 逐字节延迟(慢拷面)/永挂(看门狗 close 解铃面)。 */
+        var exportSlowMs: Long = 0
+        var exportHung: Boolean = false
 
         override fun albums(): List<PhotoAlbum>? = albumRows
         override fun photos(albumName: String): List<PhotoAsset>? = photoRows[albumName]
         override fun openExport(photoId: String): PhotoExportSource? {
             val data = exportSources[photoId] ?: return null
             val size = exportSizes[photoId] ?: data.size.toLong()
+            val hungGate = java.util.concurrent.CountDownLatch(1)
             return PhotoExportSource(
                 input = object : InputStream() {
                     var pos = 0
-                    override fun read(): Int =
-                        if (pos >= data.size) -1 else data[pos++].toInt() and 0xFF
+                    override fun read(): Int {
+                        if (exportSlowMs > 0) Thread.sleep(exportSlowMs)
+                        if (exportHung) hungGate.await()
+                        return if (pos >= data.size) -1 else data[pos++].toInt() and 0xFF
+                    }
+
+                    override fun close() {
+                        hungGate.countDown()
+                    }
                 },
                 size = size,
                 displayName = exportNames[photoId] ?: "asset.bin",
@@ -193,6 +204,27 @@ class PhotoResponderTest {
                 """{"is_dir":false,"mtime_ms":333,"name":"VID.mp4","photo_id":"vid:3","size":300}""",
                 entries[2].toCanonicalJson(),
             )
+        } finally {
+            env.close()
+        }
+    }
+
+    /// V4-1b T10:像素双键(>0 才携;未知/缺省整键缺省)。
+    @Test
+    fun `照片行携 width_height 在册双键而未知整键缺省`() = runTest {
+        val env = Env()
+        try {
+            ackAll(env.server)
+            env.photos.photoRows["相机"] = listOf(
+                PhotoAsset("img:1", "IMG.png", 100, 111, width = 4032, height = 3024),
+                PhotoAsset("img:2", "IMG.png", 200, 222),
+            )
+            env.responder.handle(event("fs.photo_list", """{"request_id":7,"path":"相机"}"""))
+            val frame = env.server.connections[0].frames.single()
+            val entries = frame.payload.opt("entries")!!.asArray()
+            assertEquals("双键在册", 4032, entries[0].opt("width")!!.asLong().toInt())
+            assertEquals("双键在册", 3024, entries[0].opt("height")!!.asLong().toInt())
+            assertNull("未知整键缺省", entries[1].opt("width"))
         } finally {
             env.close()
         }
@@ -343,6 +375,61 @@ class PhotoResponderTest {
             env.responder.handle(event("fs.photo_list", """{"path":""}"""))
             env.responder.handle(event("fs.photo_其他", """{"request_id":1}"""))
             assertTrue(env.server.connections.isEmpty())
+        } finally {
+            env.close()
+        }
+    }
+
+
+    // ── V4-1b T8:照片导出 App 侧有界(建票票源 r70p 随行说明)──────────
+
+    /// 预算分档:基 10s + 1s/MiB,帽 300s(daemon EXPORT_TIMEOUT 同口径);
+    /// 负尺寸兜基窗。
+    @Test
+    fun exportBudgetMsTiers() {
+        val r = responderUnderTest()
+        assertEquals("零尺寸 = 基窗", 10_000L, r.exportBudgetMs(0))
+        assertEquals("负尺寸兜基窗", 10_000L, r.exportBudgetMs(-5))
+        assertEquals("50MiB = 基+50s", 60_000L, r.exportBudgetMs(50L * 1024 * 1024))
+        assertEquals("超帽收敛 300s", 300_000L, r.exportBudgetMs(1_000L * 1024 * 1024))
+        assertEquals("291MiB = 基+291s", 300_000L, r.exportBudgetMs(291L * 1024 * 1024))
+    }
+
+    private fun responderUnderTest(): PhotoResponder = Env().responder
+
+    /// 慢拷超界:块间查钟 → 稳定词「照片导出超时」+ 临时件删除。
+    @Test fun slowExportRefusesWithStableWord() = runTest {
+        val env = Env()
+        try {
+            env.photos.exportSources["p1"] = byteArrayOf(1, 2, 3, 4)
+            env.photos.exportSlowMs = 50
+            val r = env.responder.exportAsset("p1", 901, budgetMs = 100)
+            assertTrue("慢拷必拒", r.isFailure)
+            assertTrue(
+                "稳定词: ${r.exceptionOrNull()!!.message}",
+                r.exceptionOrNull()!!.message!!.contains("照片导出超时"),
+            )
+            assertEquals("临时件已删", 0, env.serveDir.listFiles()?.size ?: 0)
+        } finally {
+            env.close()
+        }
+    }
+
+    /// 挂死 read:看门狗到点 close 解铃 → 同稳定词收口(有界,不悬挂)。
+    @Test fun hungExportWatchdogClosesWithStableWord() = runTest {
+        val env = Env()
+        try {
+            env.photos.exportSources["p1"] = byteArrayOf(1, 2, 3)
+            env.photos.exportHung = true
+            val t0 = System.nanoTime()
+            val r = env.responder.exportAsset("p1", 902, budgetMs = 150)
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000
+            assertTrue("挂死必拒", r.isFailure)
+            assertTrue(
+                "稳定词: ${r.exceptionOrNull()!!.message}",
+                r.exceptionOrNull()!!.message!!.contains("照片导出超时"),
+            )
+            assertTrue("有界收口(看门狗解铃): ${elapsedMs}ms", elapsedMs < 10_000)
         } finally {
             env.close()
         }

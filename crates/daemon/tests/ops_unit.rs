@@ -131,3 +131,31 @@ fn ema_speed_window() {
     assert_eq!(ema_speed(&[(100, 55)], 1_000), 0);
     assert_eq!(ema_speed(&[(100, 5), (100, 9), (200, 209)], 1_000), 2_000);
 }
+
+#[test]
+fn ema_speed_burst_suppression() {
+    // field(field:TCP 缓冲灌入 → 1ms 差 + 1MB 增量 = 虚构 ~1GB/s):
+    // dt < 50ms 的采样对不承载可靠速率信号,跳过;仅留下正常间隔对。
+    let burst: Vec<(u64, u64)> = vec![
+        (0, 0),
+        (1, 1_048_576),      // 1ms 差 + 1MB:dt=1 < 50 → 跳过
+        (2, 2_097_152),      // 1ms 差 + 1MB:dt=1 < 50 → 跳过
+        (100, 2_097_152),    // dt=98 ≥ 50,bytes 差=0 → rate=0
+        (200, 2_197_152),    // dt=100 ≥ 50,delta=100_000 → rate=1_000_000
+    ];
+    // 只有两个有效对:rate=0(前段)和 rate=1_000_000(后段)
+    // EMA 介于两者之间,不被虚构的 1GB/s 拉高
+    let v = ema_speed(&burst, 5_000);
+    assert!(
+        v <= 1_000_000,
+        "burst 被抑制: EMA 不得超正常速率上界, got {v}"
+    );
+    assert!(
+        v > 0,
+        "至少一个有效对 → EMA > 0"
+    );
+
+    // 全部采样对 dt < 50 → 0(无可靠速率信息)
+    let all_burst: Vec<(u64, u64)> = vec![(0, 0), (1, 500_000), (2, 1_000_000), (10, 2_000_000)];
+    assert_eq!(ema_speed(&all_burst, 5_000), 0, "全微秒对 → 0");
+}

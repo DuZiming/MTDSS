@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -52,6 +53,14 @@ internal sealed class MdBlock {
     data class ListItem(val indent: Int, val marker: String, val spans: List<MdSpan>) : MdBlock()
     data class Quote(val spans: List<MdSpan>) : MdBlock()
     data class Code(val lines: List<String>) : MdBlock()
+    /** GFM 管道表(V4-1b T9,r70l 降级票退役):header/rows 均为格(span
+     *  列表,格内行内复用 parseInline);align:0=左/1=中/2=右(分隔行冒
+     *  号语义铸,渲染面映射 TextAlign)。ragged 行渲染面 pad 到表头宽。 */
+    data class Table(
+        val header: List<List<MdSpan>>,
+        val rows: List<List<List<MdSpan>>>,
+        val align: List<Int>,
+    ) : MdBlock()
     data object Rule : MdBlock()
 }
 
@@ -125,7 +134,7 @@ internal fun parseInline(src: String): List<MdSpan> {
     return out
 }
 
-/** 块级解析(行扫描;代码围栏优先,标题/引用/列表/分隔线/段落)。 */
+/** 块级解析(行扫描;代码围栏优先,标题/引用/列表/分隔线/表格/段落)。 */
 internal fun parseMarkdown(src: String): List<MdBlock> {
     val blocks = mutableListOf<MdBlock>()
     val lines = src.split('\n')
@@ -166,6 +175,29 @@ internal fun parseMarkdown(src: String): List<MdBlock> {
                 flushPara()
                 blocks.add(MdBlock.Rule)
             }
+            // GFM 管道表(V4-1b T9):本行含未转义管道 ∧ 次行 = 分隔行。
+            // 判据在前(仅次行为分隔行才入表),正文偶带竖线的段落不误收
+            // (缺分隔行 → 落 else 原文段落,见测试 pipeLineWithoutSeparator…)。
+            // 游标约定沿房形「臂内 i 指最后已消费行」(底部 +1 到下一行)。
+            hasUnescapedPipe(line) &&
+                i + 1 < lines.size &&
+                isTableSeparator(lines[i + 1]) -> {
+                flushPara()
+                val header = splitTableRow(line).map { parseInline(it) }
+                val align = parseTableAlign(splitTableRow(lines[i + 1]))
+                val rows = mutableListOf<MutableList<List<MdSpan>>>()
+                var j = i + 2
+                while (j < lines.size && isTableRow(lines[j])) {
+                    rows.add(splitTableRow(lines[j]).map { parseInline(it) }.toMutableList())
+                    j += 1
+                }
+                // ragged 行 pad 到表头宽(空格 span;渲染面 getOrNull 另存防御)
+                for (row in rows) {
+                    while (row.size < header.size) row.add(emptyList())
+                }
+                blocks.add(MdBlock.Table(header, rows, align))
+                i = j - 1 // 最后已消费行(有行 = 末行;无行 = 分隔行)
+            }
             else -> {
                 val t = line.trimStart()
                 val indent = (line.length - t.length) / 2
@@ -198,6 +230,78 @@ internal fun parseMarkdown(src: String): List<MdBlock> {
     flushPara()
     return blocks
 }
+
+// ── 表格判据与切格(V4-1b T9)──────────────────────────────────────────────
+
+/** 行内未转义管道检测(`\|` 跳过转义对)。 */
+private fun hasUnescapedPipe(line: String): Boolean {
+    var k = 0
+    while (k < line.length) {
+        when {
+            line[k] == '\\' -> k += 1
+            line[k] == '|' -> return true
+        }
+        k += 1
+    }
+    return false
+}
+
+/** 表行切格:首尾**空格包围的**框管道剥除(GFM),按未转义管道切分,
+ *  `\|` 还原为字面 `|`,格 trim。 */
+private fun splitTableRow(line: String): List<String> {
+    val trimmed = line.trim()
+    var s = 0
+    var e = trimmed.length
+    if (s < e && trimmed[s] == '|') s += 1
+    if (e > s && trimmed[e - 1] == '|' && !(e > s + 1 && trimmed[e - 2] == '\\')) e -= 1
+    val cells = mutableListOf<String>()
+    val cur = StringBuilder()
+    var k = s
+    while (k < e) {
+        when {
+            trimmed[k] == '\\' && k + 1 < e && trimmed[k + 1] == '|' -> {
+                cur.append('|')
+                k += 2
+            }
+            trimmed[k] == '|' -> {
+                cells.add(cur.toString().trim())
+                cur.clear()
+                k += 1
+            }
+            else -> {
+                cur.append(trimmed[k])
+                k += 1
+            }
+        }
+    }
+    cells.add(cur.toString().trim())
+    return cells
+}
+
+/** 分隔行判据:剥框管道后逐格 `:?-+:?`(允许格内空格)。 */
+private fun isTableSeparator(line: String): Boolean {
+    if (!hasUnescapedPipe(line)) return false
+    val cells = splitTableRow(line)
+    if (cells.isEmpty()) return false
+    return cells.all { Regex("^\\s*:?-+:?\\s*$").matches(it) }
+}
+
+/** 表内容行判据:非空 + 含未转义管道 + 非分隔行(分隔行已消费)。 */
+private fun isTableRow(line: String): Boolean {
+    val t = line.trim()
+    return t.isNotEmpty() && hasUnescapedPipe(line) && !isTableSeparator(line)
+}
+
+/** 对齐列(分隔行格形):`:---:`=中(1)、`---:`=右(2)、其余=左(0)。 */
+private fun parseTableAlign(sepCells: List<String>): List<Int> =
+    sepCells.map { cell ->
+        val c = cell.trim()
+        when {
+            c.startsWith(":") && c.endsWith(":") -> 1
+            c.endsWith(":") -> 2
+            else -> 0
+        }
+    }
 
 // ── 渲染面 ────────────────────────────────────────────────────────────────
 
@@ -301,6 +405,62 @@ internal fun MarkdownBody(src: String, modifier: Modifier = Modifier) {
                         .height(1.dp)
                         .background(CodeBgColor),
                 )
+
+                is MdBlock.Table -> TableBlock(block)
+            }
+        }
+    }
+}
+
+/** GFM 表渲染(V4-1b T9):表头行 + 内容行,等权列(表头列数;ragged 行
+ *  pad 空格);align 映射 TextAlign;表头粗体 + 分隔线。 */
+@Composable
+private fun TableBlock(t: MdBlock.Table) {
+    val cols = t.header.size.coerceAtLeast(1)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+    ) {
+        Row(Modifier.fillMaxWidth()) {
+            t.header.forEachIndexed { c, spans ->
+                Text(
+                    remember(spans) { buildAnnotated(spans) },
+                    Modifier.weight(1f),
+                    fontSize = 13.sp,
+                    color = InkColor,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = when (t.align.getOrNull(c)) {
+                        1 -> TextAlign.Center
+                        2 -> TextAlign.Right
+                        else -> TextAlign.Left
+                    },
+                )
+            }
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp)
+                .height(1.dp)
+                .background(CodeBgColor),
+        )
+        t.rows.forEach { row ->
+            Row(Modifier.fillMaxWidth()) {
+                for (c in 0 until cols) {
+                    val spans = row.getOrNull(c) ?: emptyList()
+                    Text(
+                        remember(spans) { buildAnnotated(spans) },
+                        Modifier.weight(1f),
+                        fontSize = 13.sp,
+                        color = InkColor,
+                        textAlign = when (t.align.getOrNull(c)) {
+                            1 -> TextAlign.Center
+                            2 -> TextAlign.Right
+                            else -> TextAlign.Left
+                        },
+                    )
+                }
             }
         }
     }

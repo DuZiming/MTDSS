@@ -71,6 +71,8 @@ fn fixed_entries() -> Vec<DirEntry> {
             is_dir: false,
             children: None,
             duration_secs: 0.0,
+            width: 0,
+            height: 0,
         },
         DirEntry {
             name: "b".into(),
@@ -82,6 +84,8 @@ fn fixed_entries() -> Vec<DirEntry> {
             is_dir: true,
             children: None,
             duration_secs: 0.0,
+            width: 0,
+            height: 0,
         },
         DirEntry {
             name: "c.txt".into(),
@@ -93,6 +97,8 @@ fn fixed_entries() -> Vec<DirEntry> {
             is_dir: false,
             children: None,
             duration_secs: 0.0,
+            width: 0,
+            height: 0,
         },
     ]
 }
