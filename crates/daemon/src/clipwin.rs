@@ -48,16 +48,33 @@
 //! `--update-page`(ui/src-tauri/src/lib.rs:39/54),带参二次启动仅
 //! 唤起聚焦既有主窗。
 //!
+//! ## 剪贴板所有权不变量(写 owner / 读 NULL;延迟渲染的生命线)
+//!
+//! - **写路径(SetText / SetDeferredFiles)= 以本泵窗 hwnd 打开**:
+//!   EmptyClipboard 后剪贴板属主 = 本窗——SetClipboardData 才有效
+//!   (MSDN:NULL 属主下 EmptyClipboard 使属主置 NULL,SetClipboardData
+//!   直接失败),且延迟渲染的投递面才成立:WM_RENDERFORMAT /
+//!   WM_RENDERALLFORMATS / WM_DESTROYCLIPBOARD 全部投递给**剪贴板属主
+//!   窗**,NULL 属主下 WM_RENDERFORMAT 无处可达,声明式壳结构性死
+//!   (fix round 1,关键修订)。
+//! - **读路径(WM_CLIPBOARDUPDATE / CaptureNow)= NULL 打开**:读不改
+//!   变属主、无所有权语义,只需进入剪贴板拿数据;以本窗打开反而会在
+//!   关闭时短暂持有属主面,无收益。
+//!
+//! **真机验证点(冒烟前置,冒烟清单消费)**:①SetText 后他 App 可粘
+//! (记事本 Ctrl+V 见文字);②SetDeferredFiles 后 Explorer Ctrl+V 触发
+//! 本窗 WM_RENDERFORMAT(断点/日志证投递面——本不变量成立的直接证据)。
+//!
 //! ## 延迟渲染壳(Task 10 的挂载点)
 //!
-//! SetDeferredFiles:OpenClipboard → EmptyClipboard →
-//! `SetClipboardData(CF_HDROP, null)` = **延迟渲染声明**(本进程成剪贴板
-//! 属主,不携任何字节),entry_id 收进 `pending_deferred` 单槽(重复
-//! 声明整槽置换,陈旧 id 不滞留)。他进程 GetClipboardData(CF_HDROP)
-//! 时系统对本窗发 WM_RENDERFORMAT——Task 9 恒回 0(渲染失败,对端得
-//! 空表),真实渲染体(按 entry_id 拉下载/读本机路径 → DROPFILES 宽表
-//! GlobalAlloc)归 Task 10,挂载点见 wndproc 内 TODO。SET 后的 seq 同样
-//! 入自写表(声明式写也触发回声事件)。写入前若是文件壳在场又被
+//! SetDeferredFiles:OpenClipboard(本窗 owner,见所有权不变量节)→
+//! EmptyClipboard → `SetClipboardData(CF_HDROP, null)` = **延迟渲染声明**
+//! (本窗成剪贴板属主,不携任何字节),entry_id 收进 `pending_deferred`
+//! 单槽(重复声明整槽置换,陈旧 id 不滞留)。他进程 GetClipboardData(
+//! CF_HDROP)时系统对本窗发 WM_RENDERFORMAT——Task 9 恒回 0(渲染失败,
+//! 对端得空表),真实渲染体(按 entry_id 拉下载/读本机路径 → DROPFILES
+//! 宽表 GlobalAlloc)归 Task 10,挂载点见 wndproc 内 TODO。SET 后的 seq
+//! 同样入自写表(声明式写也触发回声事件)。写入前若是文件壳在场又被
 //! SetText 清场(EmptyClipboard),pending 槽同步清空——壳没了 id 不滞留
 //! (WM_RENDERFORMAT 对幽灵 id 渲染空表的口径本就是 Task 9 允许面,但
 //! 槽记账保持诚实)。
@@ -440,9 +457,13 @@ unsafe fn create_message_window() -> Option<HWND> {
 
 /// 命令缝分派(泵循环空档逐条;每条在 PUMP 独占借用内完成,全程无
 /// DispatchMessage 重入——写剪贴板触发的 WM_CLIPBOARDUPDATE 是**投递**
-/// 而非发送,下一轮泵才到,自写表接住;唯一同步到窗的消息是
-/// EmptyClipboard 对前属主发的 WM_DESTROYCLIPBOARD(自清场场景即发本窗
-/// ),wndproc 的 try_borrow 兜底臂直通默认过程,无害)。
+/// 而非发送,下一轮泵才到,自写表接住)。**所有权不变量(模块注)**:
+/// 写臂(SetText/SetDeferredFiles)以 ctx.hwnd 打开剪贴板,EmptyClipboard
+/// 后属主 = 本窗(延迟渲染投递面);读臂(CaptureNow)NULL 打开。同步
+/// 到窗的消息面:本窗已是属主时(前次写在场),下一写臂的 EmptyClipboard
+/// 会**同步发** WM_DESTROYCLIPBOARD 给本窗(属主清场告知)——此刻
+/// dispatch_cmd 正持 PUMP 独占借用,wndproc 的 try_borrow 兜底臂直通
+/// 默认过程(默认 proc 对该消息零动作),无害且无死锁。
 fn dispatch_cmd(cmd: ClipCmd) {
     PUMP.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -460,7 +481,7 @@ fn dispatch_cmd(cmd: ClipCmd) {
                 }
                 ctx.last_seq = unsafe { GetClipboardSequenceNumber() };
             }
-            ClipCmd::SetText(text) => match unsafe { write_clipboard_text(&text) } {
+            ClipCmd::SetText(text) => match unsafe { write_clipboard_text(ctx.hwnd, &text) } {
                 SetTextOutcome::Written(seq) => {
                     ctx.pending_deferred = None; // EmptyClipboard 已清场,文件壳不复存在
                     ctx.self_writes.remember(seq);
@@ -479,7 +500,7 @@ fn dispatch_cmd(cmd: ClipCmd) {
                 }
             },
             ClipCmd::SetDeferredFiles { entry_id } => {
-                match unsafe { claim_deferred_files() } {
+                match unsafe { claim_deferred_files(ctx.hwnd) } {
                     ClaimOutcome::Claimed(seq) => {
                         tracing::debug!(id = %entry_id, "剪切板确认:文件延迟渲染壳已挂");
                         // 壳声明成功:整槽置换(陈旧 id 不滞留,重确认
@@ -584,14 +605,15 @@ fn now_ms() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// 读现行剪贴板(开 → 读 → 关配对;任何一步失败/超窗 = None,不放大为
-/// 错误——无可捕获本就是常态路径)。
+/// 错误——无可捕获本就是常态路径)。NULL owner 打开(所有权不变量:
+/// 读路径无所有权语义,读不改属主)。
 fn read_clipboard_entry(
     store: &Arc<crate::clipboard::ClipboardStore>,
     device: &str,
     now_ms: u64,
 ) -> Option<ClipEntry> {
     unsafe {
-        if !open_clipboard_with_retry() {
+        if !open_clipboard_with_retry(std::ptr::null_mut()) {
             return None;
         }
         let entry = read_open_clipboard(store, device, now_ms);
@@ -716,17 +738,20 @@ enum SetTextOutcome {
 /// 逐段镜像:Open 带短重试 → GlobalAlloc(GMEM_MOVEABLE) 装宽串(含
 /// 结尾 NUL)→ GlobalLock 拷贝 → GlobalUnlock → EmptyClipboard(使
 /// 剪贴板与当前任务关联,Set 才生效)→ SetClipboardData → Close。
+/// **写路径以 `hwnd`(本泵窗)打开**(所有权不变量,模块注):Empty-
+/// Clipboard 后属主 = 本窗,Set 才有效;本窗成属主后还接收
+/// WM_DESTROYCLIPBOARD(下次清场同步告知,wndproc 兜底臂无害直通)。
 /// **Set 成功后句柄归剪贴板所有,不得 GlobalFree**(仅分配/锁定/Set 失败
 /// 路径由本进程回收,且每条失败路径都与 Open 配对 Close,不吞成功前的
 /// 清理)。成功返回写后 seq(EmptyClipboard 与 Set 各自推进 seq,取
 /// Set 后值为准,自写表记账)。
 ///
 /// # Safety
-/// win32 剪贴板写 FFI;仅泵线程调用。
-unsafe fn write_clipboard_text(text: &str) -> SetTextOutcome {
+/// win32 剪贴板写 FFI;仅泵线程调用(`hwnd` = 泵窗句柄)。
+unsafe fn write_clipboard_text(hwnd: HWND, text: &str) -> SetTextOutcome {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0); // 结尾 NUL
-    if !open_clipboard_with_retry() {
+    if !open_clipboard_with_retry(hwnd) {
         return SetTextOutcome::FailedPreEmpty(
             "打开剪贴板失败(可能被其他程序长期占用)".into(),
         );
@@ -767,13 +792,15 @@ enum ClaimOutcome {
 
 /// 挂 CF_HDROP 延迟渲染壳(EmptyClipboard + SetClipboardData(CF_HDROP,
 /// null) = 声明式认领剪贴板,不携字节;他进程粘贴时系统以 WM_RENDERFORMAT
-/// 来取,Task 10 挂真渲染体,Task 9 恒回空)。零分配,无句柄回收面;
-/// Set 失败路径配对 Close。
+/// 来取,Task 10 挂真渲染体,Task 9 恒回空)。**壳的成立前提是 owner 窗
+/// 口化**:`hwnd` 必须是本泵窗——WM_RENDERFORMAT 投递给剪贴板属主窗,
+/// NULL 属主下声明无效、渲染消息无处可达(所有权不变量,模块注)。
+/// 零分配,无句柄回收面;Set 失败路径配对 Close。
 ///
 /// # Safety
-/// win32 剪贴板写 FFI;仅泵线程调用。
-unsafe fn claim_deferred_files() -> ClaimOutcome {
-    if !open_clipboard_with_retry() {
+/// win32 剪贴板写 FFI;仅泵线程调用(`hwnd` = 泵窗句柄)。
+unsafe fn claim_deferred_files(hwnd: HWND) -> ClaimOutcome {
+    if !open_clipboard_with_retry(hwnd) {
         return ClaimOutcome::FailedPreEmpty;
     }
     EmptyClipboard();
@@ -787,10 +814,16 @@ unsafe fn claim_deferred_files() -> ClaimOutcome {
 }
 
 /// OpenClipboard 带短重试(节奏见常量注):全部失败返回 false(放弃 =
-/// 本轮无可捕获/写入失败留痕,不放大)。
-unsafe fn open_clipboard_with_retry() -> bool {
+/// 本轮无可捕获/写入失败留痕,不放大)。`owner` = 打开者窗口:**写路径
+/// 传本泵窗 hwnd、读路径传 null**(所有权不变量,模块注)——写路径
+/// EmptyClipboard 后属主 = 本窗,SetClipboardData 才有效,WM_RENDERFORMAT
+/// 等属主消息才有投递面;读路径无所有权语义,null 直通。
+///
+/// # Safety
+/// win32 剪贴板 FFI;仅泵线程调用。
+unsafe fn open_clipboard_with_retry(owner: HWND) -> bool {
     for attempt in 0..OPEN_ATTEMPTS {
-        if OpenClipboard(std::ptr::null_mut()) != 0 {
+        if OpenClipboard(owner) != 0 {
             return true;
         }
         if attempt + 1 < OPEN_ATTEMPTS {
