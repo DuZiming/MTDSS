@@ -1,0 +1,365 @@
+/// 当前页(V4-2 Task 12,spec §5):叠卡(每 last_device 最新一张,最新在
+/// 最上)+ 滚轮翻面(仅浏览,不动系统剪切板)+ 右下「确 定」主钮(置顶:
+/// 文字写系统剪切板/文件挂延迟渲染壳,同一 confirmEntry RPC,kind 分叉在
+/// daemon 侧)。
+///
+/// 数据面:listClipboard("current")(daemon 已投影)进 **原始 entries**,
+/// 卡组经 currentCards(纯函数)客户端再投影——Task 14 mergeIncoming 增量
+/// 合并后同一管道复原投影,合并语义与刷新语义共用一条路。设备名/点色取
+/// devices 快照(daemonDevices;失败降级:id 直显/中性点色,不挡卡组)。
+/// refreshKey prop:父级(Task 14 live updates)翻转即整单重拉,本页自管
+/// 翻面索引与确认在途态。
+///
+/// 翻面:原生非 passive wheel 监听(React onWheel 根节点 passive 化,
+/// preventDefault 会失效)叠增量累计(触控板动量一条流翻一档,不逐事件
+/// 翻穿),只翻本地索引;卡面永不出 confirm 侧效应。
+/// 「确 定」:在途禁用;成→toast「已置顶」+重拉(置顶后卡序变化);
+/// 败→底栏内联错误行(4s 自清),不动卡序。
+///
+/// 样式:React 内联样式 + themes.css 令牌,零字面色(壳同款;叠缝条/卡面
+/// 细则见 EntryCard)。
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useTranslation } from "react-i18next";
+
+import EntryCard from "./EntryCard";
+import { currentCards } from "../lib/clipboardui";
+import { confirmEntry, listClipboard, type WireEntry } from "../lib/clipboardwire";
+import { daemonDevices } from "../lib/daemon";
+import type { DeviceInfo } from "../lib/derived";
+import { deviceColorMap } from "../lib/favorites";
+
+/// 叠卡几何:后卡露 12px 底边(spec §5),最多可视 4 层(更深的盖在层下,
+/// 淡出防重复边),叠位区底部留 4 层储备。
+const PEEK_STEP = 12;
+const MAX_PEEK = 4;
+const PEEK_RESERVE = PEEK_STEP * MAX_PEEK;
+
+/// 滚轮翻一档的增量阈值(dpi/ notch 折算:一格 notch ≈100,触控板单事件
+/// 常 1-20;累计过阈翻一档并清零,动量流自然限速)。
+const WHEEL_STEP = 24;
+
+/// 窗内小 toast / 内联错误自清时长(确认成功回执短驻;错误行稍长)。
+const TOAST_TTL_MS = 2000;
+const ERR_TTL_MS = 4000;
+
+// ---------- 样式(内联 + token) ----------
+
+const rootStyle: CSSProperties = {
+  position: "relative",
+  display: "flex",
+  flexDirection: "column",
+  height: "100%",
+  minHeight: 0,
+  background: "var(--surface)",
+};
+
+const stackStyle: CSSProperties = {
+  position: "relative",
+  flex: "1 1 auto",
+  minHeight: 0,
+  margin: "12px 12px 0",
+};
+
+const cardSlotStyle: CSSProperties = {
+  position: "absolute",
+  inset: 0,
+  bottom: PEEK_RESERVE,
+  transition: "transform 150ms ease",
+};
+
+const barStyle: CSSProperties = {
+  flexShrink: 0,
+  display: "flex",
+  alignItems: "center",
+  gap: 8,
+  height: 44,
+  padding: "0 12px",
+  borderTop: "1px solid var(--hair)",
+  background: "var(--chrome)",
+};
+
+const hintStyle: CSSProperties = {
+  fontSize: 11.5,
+  color: "var(--muted)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  minWidth: 0,
+};
+
+const errStyle: CSSProperties = {
+  ...hintStyle,
+  color: "var(--err)",
+};
+
+const confirmBtnStyle: CSSProperties = {
+  marginLeft: "auto",
+  flexShrink: 0,
+  border: "none",
+  borderRadius: "var(--rctl)",
+  padding: "6px 20px",
+  fontSize: 12.5,
+  fontWeight: 600,
+  background: "var(--accent)",
+  color: "var(--on-accent)",
+  cursor: "pointer",
+};
+
+const centerStyle: CSSProperties = {
+  position: "absolute",
+  inset: 0,
+  display: "flex",
+  flexDirection: "column",
+  alignItems: "center",
+  justifyContent: "center",
+  gap: 10,
+  padding: 24,
+};
+
+const emptyStyle: CSSProperties = {
+  fontSize: 12.5,
+  color: "var(--muted)",
+  lineHeight: 1.9,
+  textAlign: "center",
+  maxWidth: 300,
+};
+
+const mutedTextStyle: CSSProperties = {
+  fontSize: 12.5,
+  color: "var(--muted)",
+};
+
+const retryBtnStyle: CSSProperties = {
+  border: "1px solid var(--hair)",
+  borderRadius: "var(--rctl)",
+  padding: "4px 14px",
+  fontSize: 12,
+  background: "var(--surface)",
+  color: "var(--text)",
+  cursor: "pointer",
+};
+
+const toastStyle: CSSProperties = {
+  position: "absolute",
+  bottom: 54,
+  left: "50%",
+  transform: "translateX(-50%)",
+  zIndex: 200,
+  background: "var(--toast-bg)",
+  color: "var(--toast-fg)",
+  borderRadius: 999,
+  padding: "6px 16px",
+  fontSize: 12,
+  whiteSpace: "nowrap",
+  boxShadow: "var(--shadow-toast)",
+};
+
+// ---------- 主件 ----------
+
+export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number }) {
+  const { t } = useTranslation();
+  /// 原始 entries(daemon current 投影;null=首拉中)→ 卡组客户端再投影
+  /// (currentCards 幂等,Task 14 merge 后同管道复原投影)。
+  const [entries, setEntries] = useState<WireEntry[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
+  /// 相对时间基准(装载/刷新时刻;不逐帧 Date.now,免时间戳抖动)。
+  const [now, setNow] = useState(() => Date.now());
+  const [flip, setFlip] = useState(0);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [errLine, setErrLine] = useState<string | null>(null);
+
+  /// 首拉判位 ref:失败时无旧数据才落错误面;有旧数据静默保旧。
+  const loadedRef = useRef(false);
+  /// wheel 处理器读卡组长度用(ref 免重绑监听器)。
+  const countRef = useRef(0);
+  const stackRef = useRef<HTMLDivElement | null>(null);
+  const accRef = useRef(0);
+
+  const cards = useMemo(() => (entries != null ? currentCards(entries) : null), [entries]);
+  /// 翻面索引渲染期钳制(卡组缩水/重拉后不悬空)。
+  const idx = cards != null && cards.length > 0 ? Math.min(flip, cards.length - 1) : 0;
+  /// 卡组在场布尔(wheel 监听绑定的 effect 键;装载分支里 stackRef 尚空,
+  /// 挂载即绑会扑空,须待叠卡分支上屏后绑)。
+  const cardsPresent = cards != null;
+
+  /// 设备名/点色投影(devices 快照失败 → null,卡面回退 id/中性点)。
+  const nameById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const d of devices ?? []) m.set(d.device_id, d.name ?? d.device_id);
+    return m;
+  }, [devices]);
+  const colorById = useMemo(
+    () => (devices != null ? deviceColorMap(devices) : new Map<string, string>()),
+    [devices],
+  );
+  const badgeOf = useCallback(
+    (id: string): { name: string; color: string } => ({
+      name: nameById.get(id) ?? id,
+      color: colorById.get(id) ?? "var(--muted)",
+    }),
+    [nameById, colorById],
+  );
+
+  /// 整单重拉:entries + devices 并行(devices 失败不拖累卡组);成功清
+  /// 错误面。首拉失败落错误面(带重试钮),复拉失败保旧数据。
+  const reload = useCallback(async () => {
+    try {
+      const [page, devs] = await Promise.all([
+        listClipboard("current"),
+        daemonDevices().catch(() => null),
+      ]);
+      setDevices(devs?.devices ?? null);
+      setEntries(page.entries);
+      setNow(Date.now());
+      setLoadFailed(false);
+      loadedRef.current = true;
+    } catch {
+      if (!loadedRef.current) setLoadFailed(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+  }, [reload, refreshKey]);
+
+  /// 卡组长度镜像(effect 同步,不在渲染期写 ref);wheel 处理器事件期读。
+  useEffect(() => {
+    countRef.current = cards?.length ?? 0;
+  }, [cards]);
+
+  /// 滚轮翻面(原生非 passive;React 根面 wheel 监听 passive 化,
+  /// preventDefault 会失效——翻面绝不滚动壳页)。增量累计过阈翻一档,
+  /// 首尾钳制;0/1 张卡不响应。仅动本地索引,零剪贴板侧效应。依赖
+  /// cardsPresent:装载/错误分支上 stackRef 为空,叠卡上屏后才绑得上。
+  useEffect(() => {
+    if (!cardsPresent) return;
+    const el = stackRef.current;
+    if (el == null) return;
+    const onWheel = (e: WheelEvent): void => {
+      const n = countRef.current;
+      if (n <= 1) return;
+      const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (d === 0) return;
+      e.preventDefault();
+      accRef.current += d;
+      if (Math.abs(accRef.current) < WHEEL_STEP) return;
+      const dir = accRef.current > 0 ? 1 : -1;
+      accRef.current = 0;
+      setFlip((i) => Math.min(n - 1, Math.max(0, i + dir)));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [cardsPresent]);
+
+  /// toast / 内联错误自清(短驻回执,不堆叠——单槽后到换前)。
+  useEffect(() => {
+    if (toast == null) return;
+    const h = window.setTimeout(() => setToast(null), TOAST_TTL_MS);
+    return () => window.clearTimeout(h);
+  }, [toast]);
+  useEffect(() => {
+    if (errLine == null) return;
+    const h = window.setTimeout(() => setErrLine(null), ERR_TTL_MS);
+    return () => window.clearTimeout(h);
+  }, [errLine]);
+
+  /// 确 定(置顶):在途禁用防重入;成→toast + 重拉(卡序已变)+回顶;
+  /// 败→底栏内联错误行,卡序不动。
+  const onConfirm = (): void => {
+    const e = cards?.[idx];
+    if (e == null || confirmBusy) return;
+    setConfirmBusy(true);
+    void confirmEntry(e.id)
+      .then(() => {
+        setToast(t("clipcur.confirmed"));
+        return reload();
+      })
+      .then(() => setFlip(0))
+      .catch(() => setErrLine(t("clipcur.confirmFailed")))
+      .finally(() => setConfirmBusy(false));
+  };
+
+  // ---- 分态渲染:首拉错误 / 首拉中 / 空态 / 叠卡 ----
+  if (loadFailed) {
+    return (
+      <div style={rootStyle}>
+        <div style={centerStyle}>
+          <div style={mutedTextStyle}>{t("clipcur.loadFailed")}</div>
+          <button type="button" style={retryBtnStyle} onClick={() => void reload()}>
+            {t("common.retry")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (cards == null) {
+    return (
+      <div style={rootStyle}>
+        <div style={centerStyle}>
+          <div style={mutedTextStyle}>{t("clipcur.loading")}</div>
+        </div>
+      </div>
+    );
+  }
+  if (cards.length === 0) {
+    return (
+      <div style={rootStyle}>
+        <div style={centerStyle}>
+          <div style={emptyStyle}>{t("clipcur.empty")}</div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={rootStyle}>
+      <div style={stackStyle} ref={stackRef}>
+        {cards.map((e, j) => {
+          const isTop = j === idx;
+          const step = Math.min(Math.max(j - idx, 0), MAX_PEEK);
+          const badge = badgeOf(e.last_device);
+          return (
+            <div
+              key={e.id}
+              style={{
+                ...cardSlotStyle,
+                transform: `translateY(${step * PEEK_STEP}px)`,
+                zIndex: isTop ? cards.length + 1 : cards.length - j,
+                pointerEvents: isTop ? "auto" : "none",
+                opacity: j - idx > MAX_PEEK ? 0 : 1,
+              }}
+            >
+              <EntryCard entry={e} now={now} deviceName={badge.name} dotColor={badge.color} />
+            </div>
+          );
+        })}
+      </div>
+      <div style={barStyle}>
+        {errLine != null ? (
+          <span style={errStyle} role="alert">{errLine}</span>
+        ) : (
+          <span style={hintStyle}>{t("clipcur.cardHint", { count: cards.length })}</span>
+        )}
+        <button
+          type="button"
+          style={
+            confirmBusy
+              ? { ...confirmBtnStyle, opacity: 0.55, cursor: "default" }
+              : confirmBtnStyle
+          }
+          disabled={confirmBusy}
+          onClick={onConfirm}
+        >
+          {t("clipcur.confirm")}
+        </button>
+      </div>
+      {toast != null && (
+        <div role="status" style={toastStyle}>
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

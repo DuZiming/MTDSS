@@ -1,0 +1,324 @@
+/// 剪切板条目卡面(V4-2 Task 12):当前页叠卡的单张卡(文字/文件两形态)。
+/// 头部 = 设备徽章(64 色板点 + 名)+ 相对时间 + kind/size 徽章
+/// (entrySubtitle zh 单源);文字卡 = 多行预览(list 页 4 KiB 帽截断附
+/// 省略号);文件卡 = ≤4 缩略图(懒取 getThumb,会话级缓存)+「+N」块 +
+/// 文件名行 + 总大小行;底部叠缝条 = 设备 · 相对时间 · kind 一行小字——
+/// 卡在后面时只有这 12px 底边露出(叠卡深度/位移由 CurrentPage 摆,本件
+/// 只画满幅卡面)。
+///
+/// 样式纪律沿 ClipboardWindow 壳:React 内联样式 + themes.css 令牌,零新造
+/// 字面色;缩略图 `<img src=data:image/jpeg;base64,…>`(CSP img-src data:
+/// 已放行),取失败/缺位 → 类型淡染占位方块(fileTypeTintKey →
+/// --icon-tint-* color-mix 淡底 + IcFileTyped 页形,App.css color-mix 同炉;
+/// generic 无专属 token,回退页缘色,icons.tsx TINT_FILL 同款裁定)。
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+
+import { IcFileTyped, type IconTintKey } from "../components/icons";
+import { entrySubtitle, humanSize, kindText, relTime } from "../lib/clipboardui";
+import { getThumb, type WireEntry } from "../lib/clipboardwire";
+import { fileTypeTintKey, type FileTypeTintKey } from "../lib/filetype";
+
+/// 文件卡缩略图上限(spec §5「≤4 缩略图」)。
+const THUMB_MAX = 4;
+
+/// 文件名行最多点名数(超出走省略号;总数在徽章/大小行另有)。
+const NAME_PREVIEW = 3;
+
+/// tintKey → 淡染底色变量(generic/folder 无专属 --icon-tint-*,回退页缘
+/// 色——icons.tsx TINT_FILL generic 臂同源裁定;文件条目不涉 folder)。
+function tintVar(tint: FileTypeTintKey): string {
+  return tint === "generic" || tint === "folder"
+    ? "var(--icon-file-edge)"
+    : `var(--icon-tint-${tint})`;
+}
+
+// ---------- 缩略图懒取(会话级模块缓存) ----------
+
+/// 缓存(模块级,key=`${id}:${index}`):值 = dataURL 或 null(取失败)。
+/// 缩略图按 (id,index) 不可变(blob 引用计数在 daemon 侧),无失效面;
+/// 并发去重同 Promise。体量:每张几 KB base64 × 条目数×≤4,会话窗自清。
+const thumbCache = new Map<string, Promise<string | null>>();
+
+function fetchThumb(id: string, index: number): Promise<string | null> {
+  const key = `${id}:${index}`;
+  let p = thumbCache.get(key);
+  if (p == null) {
+    p = getThumb(id, index)
+      .then((r) => `data:image/jpeg;base64,${r.jpeg_b64}`)
+      .catch(() => null);
+    thumbCache.set(key, p);
+  }
+  return p;
+}
+
+/// 单格缩略图装载:挂载即取(叠卡每张 ≤4 格,窗 420px 可见面小,无需
+/// IntersectionObserver 门);迟火经 live 守卫丢弃,卸载不落态。
+function useThumb(id: string, index: number): string | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    void fetchThumb(id, index).then((u) => {
+      if (live) setUrl(u);
+    });
+    return () => {
+      live = false;
+    };
+  }, [id, index]);
+  return url;
+}
+
+// ---------- 样式(内联 + token) ----------
+
+const cardStyle: CSSProperties = {
+  width: "100%",
+  height: "100%",
+  display: "flex",
+  flexDirection: "column",
+  background: "var(--surface)",
+  borderRadius: 10,
+  border: "1px solid var(--hair)",
+  boxShadow: "var(--shadow-card)",
+  overflow: "hidden",
+};
+
+const bodyStyle: CSSProperties = {
+  flex: "1 1 auto",
+  minHeight: 0,
+  overflow: "hidden",
+  padding: "12px 14px 8px",
+  display: "flex",
+  flexDirection: "column",
+  gap: 8,
+};
+
+const headRowStyle: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 6,
+  minWidth: 0,
+};
+
+const dotStyle: CSSProperties = {
+  width: 8,
+  height: 8,
+  borderRadius: "50%",
+  flexShrink: 0,
+};
+
+const deviceNameStyle: CSSProperties = {
+  fontSize: 12.5,
+  fontWeight: 600,
+  color: "var(--text)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  minWidth: 0,
+};
+
+const timeStyle: CSSProperties = {
+  fontSize: 11.5,
+  color: "var(--muted)",
+  marginLeft: "auto",
+  flexShrink: 0,
+};
+
+const chipStyle: CSSProperties = {
+  alignSelf: "flex-start",
+  fontSize: 11,
+  color: "var(--muted)",
+  background: "var(--sel)",
+  borderRadius: 999,
+  padding: "2px 10px",
+  maxWidth: "100%",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+};
+
+const textPreviewStyle: CSSProperties = {
+  flex: "1 1 auto",
+  minHeight: 0,
+  margin: 0,
+  fontSize: 13,
+  lineHeight: 1.6,
+  color: "var(--text)",
+  whiteSpace: "pre-wrap",
+  wordBreak: "break-word",
+  overflow: "hidden",
+  display: "-webkit-box",
+  WebkitLineClamp: 6,
+  WebkitBoxOrient: "vertical",
+};
+
+const thumbRowStyle: CSSProperties = {
+  display: "flex",
+  gap: 8,
+  flexShrink: 0,
+  overflow: "hidden",
+};
+
+/// 格 64px:满配 5 格(4 图 +「+N」)在 420px 窗幅卡身(~366px 内容宽)
+/// 内恰可容(5×64+4×8=352);72px 会把「+N」裁出卡外。
+const tileSize = 64;
+const tileBaseStyle: CSSProperties = {
+  width: tileSize,
+  height: tileSize,
+  borderRadius: 8,
+  border: "1px solid var(--hair)",
+  overflow: "hidden",
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  flexShrink: 0,
+};
+
+const moreTileStyle: CSSProperties = {
+  ...tileBaseStyle,
+  background: "var(--rowhair)",
+  fontSize: 15,
+  fontWeight: 600,
+  color: "var(--muted)",
+};
+
+const namesLineStyle: CSSProperties = {
+  fontSize: 12,
+  color: "var(--muted)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  minWidth: 0,
+};
+
+const sizeLineStyle: CSSProperties = {
+  fontSize: 11.5,
+  color: "var(--muted)",
+  flexShrink: 0,
+};
+
+/// 叠缝条(卡底 12px):后面卡只露这条,一行小字「设备 · 时间 · kind」。
+const peekStyle: CSSProperties = {
+  flexShrink: 0,
+  height: 12,
+  lineHeight: "12px",
+  padding: "0 10px",
+  fontSize: 10,
+  color: "var(--muted)",
+  background: "var(--chrome)",
+  borderTop: "1px solid var(--rowhair)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+};
+
+// ---------- 子件 ----------
+
+/// 占位方块(缩略图缺位/缺图):对应文件类型淡染底 + 角标页形。
+function TintedTile({ name }: { name: string }) {
+  const tint = fileTypeTintKey(name, false);
+  return (
+    <span
+      style={{
+        ...tileBaseStyle,
+        background: `color-mix(in srgb, ${tintVar(tint)} 10%, var(--rowhair))`,
+      }}
+      title={name}
+    >
+      <IcFileTyped tintKey={tint as IconTintKey} size={22} />
+    </span>
+  );
+}
+
+/// 单格缩略图:得图出图,缺图落类型淡染占位方块。
+function ThumbTile({ id, index, name }: { id: string; index: number; name: string }) {
+  const url = useThumb(id, index);
+  if (url != null) {
+    return (
+      <span style={{ ...tileBaseStyle, background: "var(--rowhair)" }}>
+        <img
+          src={url}
+          alt=""
+          draggable={false}
+          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+        />
+      </span>
+    );
+  }
+  return <TintedTile name={name} />;
+}
+
+// ---------- 主件 ----------
+
+export default function EntryCard({
+  entry,
+  now,
+  deviceName,
+  dotColor,
+}: {
+  entry: WireEntry;
+  /// 相对时间基准(页面装载/刷新时刻,CurrentPage 下发;不取 Date.now()
+  /// 避免每次渲染抖动)。
+  now: number;
+  /// 设备显示名(devices 快照投影;未知设备回退 id,CurrentPage 装配)。
+  deviceName: string;
+  /// 设备徽章点色(64 色板 deviceColorMap;未知设备回退 --muted)。
+  dotColor: string;
+}) {
+  const time = relTime(entry.last_copied_ms, now);
+  const peek = `${deviceName} · ${time} · ${kindText(entry.kind)}`;
+
+  return (
+    <div style={cardStyle}>
+      <div style={bodyStyle}>
+        <div style={headRowStyle}>
+          <span style={{ ...dotStyle, background: dotColor }} aria-hidden="true" />
+          <span style={deviceNameStyle}>{deviceName}</span>
+          <span style={timeStyle}>{time}</span>
+        </div>
+        <span style={chipStyle}>{entrySubtitle(entry)}</span>
+        {entry.kind === "text" ? (
+          <p style={textPreviewStyle}>
+            {entry.text ?? ""}
+            {entry.text_truncated ? "…" : ""}
+          </p>
+        ) : (
+          <FileCardBody entry={entry} />
+        )}
+      </div>
+      <div style={peekStyle}>{peek}</div>
+    </div>
+  );
+}
+
+/// 文件卡身:≤4 缩略图(有图取图/缺图占位)++N 块 + 文件名行 + 总大小行。
+function FileCardBody({ entry }: { entry: WireEntry }) {
+  const tiles: ReactNode[] = [];
+  /// 可见格数 = 收录文件数帽 4(thumbs_n 恒 ≤ files.length——缩略图从
+  /// 收录文件生成;防御双卫:越界格按占位处理,不取不炸)。
+  const shown = Math.min(THUMB_MAX, entry.files.length);
+  for (let i = 0; i < shown; i += 1) {
+    const name = entry.files[i]?.name ?? "";
+    tiles.push(
+      i < entry.thumbs_n ? (
+        <ThumbTile key={i} id={entry.id} index={i} name={name} />
+      ) : (
+        <TintedTile key={i} name={name} />
+      ),
+    );
+  }
+  /// +N 块:总数(truncated_total 权威,缺省 thumbs_n)超出可见 4 格的
+  /// 余数——截断条目 thumbs_n 可能 ≤4 但总数上百,同样要露(spec §2 验收
+  /// 线 2b「复制 >64 个文件→卡片显截断『64/N』」的卡面落点)。
+  const total = entry.truncated_total ?? entry.thumbs_n;
+  const more = Math.max(0, total - THUMB_MAX);
+  if (more > 0) tiles.push(<span key="more" style={moreTileStyle}>{`+${more}`}</span>);
+  const names = entry.files.slice(0, NAME_PREVIEW).map((f) => f.name).join("、");
+  const namesLine =
+    names + (entry.files.length > NAME_PREVIEW || entry.truncated_total != null ? "…" : "");
+  return (
+    <>
+      <div style={thumbRowStyle}>{tiles}</div>
+      <div style={namesLineStyle}>{namesLine}</div>
+      <div style={sizeLineStyle}>{`共 ${humanSize(entry.total_size)}`}</div>
+    </>
+  );
+}

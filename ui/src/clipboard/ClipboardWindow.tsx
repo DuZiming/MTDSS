@@ -1,8 +1,11 @@
-/// 超级剪切板独立窗壳(V4-2 Task 11):标题栏(「超级剪切板」+ ⚙ 占位 +
-/// 关闭)+ 当前/历史两页签的空壳页。本任务只落窗壳,列表/卡片内容随
-/// 下一任务点亮;窗体由 ipc_bridge `open_clipboard_window` 运行时创建
-/// (label="clipboard" 单例置前),Esc/✕ 经 `close_clipboard_window`
-/// 收口(Rust destroy,自定义命令面免 capabilities)。
+/// 超级剪切板独立窗(V4-2):标题栏(「超级剪切板」+ ⚙ 占位 + 关闭)+
+/// 当前/历史两页签。Task 11 落窗壳;Task 12 点亮当前页(CurrentPage 叠
+/// 卡)+ 热键唤起自听(主窗已关时 `daemon://open-clipboard` 只达本窗,自
+/// 听补位开/置前——ACL 面 capabilities default.json windows 已补
+/// "clipboard");历史页仍占位(Task 13)。窗体由 ipc_bridge
+/// `open_clipboard_window` 运行时创建(label="clipboard" 单例置前),
+/// Esc/✕ 经 `close_clipboard_window` 收口(Rust destroy,自定义命令面免
+/// capabilities)。
 ///
 /// 样式纪律:全部走 React 内联样式 + themes.css 令牌(零字面色)——
 /// field r14 #2 教训:运行时 <style> 注入会被服务面 CSP 拒,内联样式
@@ -13,9 +16,10 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 
-import { closeClipboardWindow, type ClipTab } from "../lib/clipboardwire";
+import { closeClipboardWindow, clipboardPageRequested, openClipboardWindow, type ClipTab } from "../lib/clipboardwire";
 import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
 import { IcGear, IcX } from "../components/icons";
+import CurrentPage from "./CurrentPage";
 
 /// 标题栏:chrome 面 + 发丝底缘,左题右钮(单行 40px,420px 窗宽不折行)。
 const titleBarStyle: CSSProperties = {
@@ -83,16 +87,24 @@ const tabActiveStyle: CSSProperties = {
   fontWeight: 600,
 };
 
-/// 内容占位面(flex 1 撑满;居中灰字,列表随下一任务点亮)。
+/// 内容面(flex 1 撑满):当前页 = CurrentPage 叠卡(Task 12 点亮,自管
+/// 装载/翻面/确认);历史页 = 居中占位(Task 13 点亮)。
 const contentStyle: CSSProperties = {
   flex: "1 1 auto",
   minHeight: 0,
-  overflowY: "auto",
+  display: "flex",
+  flexDirection: "column",
+  overflow: "hidden",
+  background: "var(--surface)",
+};
+
+const placeholderWrapStyle: CSSProperties = {
+  flex: "1 1 auto",
+  minHeight: 0,
   display: "flex",
   alignItems: "center",
   justifyContent: "center",
   padding: 12,
-  background: "var(--surface)",
 };
 
 const placeholderStyle: CSSProperties = {
@@ -116,6 +128,19 @@ export default function ClipboardWindow() {
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  /// 热键唤起自听(V4-2 Task 12 carried fix):daemon Alt+Shift+V 拉起
+  /// ui.exe --clipboard-page → 单实例回调转发 `daemon://open-clipboard`。
+  /// 主窗在场时主窗监听器开窗(既有);**主窗已关**(托盘模式)时转发
+  /// 只达本窗——自听补位,同样走 openClipboardWindow(窗在场=单例置前,
+  /// 缺席不可能——本监听器就活在该窗里)。ACL 面:capabilities
+  /// default.json windows 数组已补 "clipboard",event.listen 方可达。
+  useEffect(() => {
+    const un = clipboardPageRequested(() => void openClipboardWindow().catch(() => {}));
+    return () => {
+      void un.then((u) => u());
+    };
   }, []);
 
   /// 主题跟随(尽力面):主窗切换主题落 localStorage,同源 storage 事件
@@ -176,9 +201,15 @@ export default function ClipboardWindow() {
           {t("clipboardwin.tabHistory")}
         </button>
       </div>
-      {/* 壳占位内容(本任务纯视觉):两签各一枚空占位,内容随下一任务 */}
+      {/* 当前页=叠卡(Task 12);历史页仍占位(Task 13 点亮) */}
       <div style={contentStyle} role="tabpanel">
-        <div style={placeholderStyle}>{t("clipboardwin.placeholder")}</div>
+        {tab === "current" ? (
+          <CurrentPage />
+        ) : (
+          <div style={placeholderWrapStyle}>
+            <div style={placeholderStyle}>{t("clipboardwin.placeholder")}</div>
+          </div>
+        )}
       </div>
     </div>
   );

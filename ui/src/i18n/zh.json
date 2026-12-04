@@ -80,6 +80,15 @@
     "tabHistory": "历史",
     "placeholder": "内容随下一任务点亮"
   },
+  "clipcur": {
+    "cardHint": "{{count}} 张卡 · 滚轮翻面",
+    "confirm": "确 定",
+    "confirmed": "已置顶",
+    "empty": "在任意应用按 Ctrl+C,或点右上「导入系统剪切板」;开启自动捕获请点 ⚙",
+    "loading": "加载中…",
+    "loadFailed": "加载失败",
+    "confirmFailed": "确定失败"
+  },
   "devices": {
     "column": {
       "name": "名称",
