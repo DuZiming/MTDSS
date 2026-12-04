@@ -11,7 +11,10 @@
 //! - **在线增量**([`broadcast_mutation`] + [`note_dirty`]):本机 store
 //!   变更后(import/capture/confirm/delete 调用面归 T7/T8/T9/T10 接线)
 //!   向池内活连接的在线对端发 clipboard_push(脏集按 id 记账,broadcast
-//!   排干一次;载荷按 id 从 store 现读,含删除 id 的墓碑);
+//!   排干一次;载荷按 id 从 store 现读,含删除 id 的墓碑);推失败按
+//!   [`PushFail`] 分派([`on_push_failed`]):旧端记跳过集,其余(连通但
+//!   超时/被拒)**脏集回队**待下程广播重试——长命池内对端不靠连接事件
+//!   收敛;
 //! - **旧端跳过**:对端回「缺 body INTERNAL」形态(旧端不识剪切板变体,
 //!   prost 未知变体落 body=None → 既有缺 body 臂,判定缝
 //!   [`is_old_peer_form`])→ 记入本代际跳过集,增量推不再发(计数照记),
@@ -210,19 +213,32 @@ pub(crate) fn broadcast_mutation(state: &Arc<DaemonState>) {
         let ids = ids.clone();
         tokio::spawn(async move {
             if let Err(fail) = push_ids_to(&st, &dev, &ids).await {
-                match fail {
-                    PushFail::OldPeer(m) => {
-                        // 旧端形态:记跳过集(本代际不再推,对账成功清出)
-                        let actor = st.clipboard_sync();
-                        actor.inner.lock().unwrap().skip.insert(dev.clone());
-                        tracing::info!(device = %dev, "对端为旧端(缺 body INTERNAL),记入跳过集,增量推停发: {m}");
-                    }
-                    PushFail::Other(m) => {
-                        tracing::debug!(device = %dev, err = %m, "剪切板增量推未达(下一程对账自愈)");
-                    }
-                }
+                on_push_failed(&st, &dev, &ids, fail);
             }
         });
+    }
+}
+
+/// 增量推失败处置(广播 spawn 任务收尾;终审修两臂分派):
+/// - OldPeer 臂([`PushFail::OldPeer`]):记跳过集(本代际不再推,对账
+///   成功清出)——跳过集语义不变;
+/// - Other 臂([`PushFail::Other`]):连通但超时/被拒——排干的 id **回填
+///   脏集**,待下程广播(任一新 store 变更触发)重试。此前排干即弃,长
+///   命池内对端只能等下一连接事件的对账兜底,可无限期滞后;回队后重发
+///   幂等(upsert max-wins),脏集按 id 记账不增长,重试由事件驱动无风
+///   暴。
+fn on_push_failed(state: &Arc<DaemonState>, device: &str, ids: &[String], fail: PushFail) {
+    match fail {
+        PushFail::OldPeer(m) => {
+            let actor = state.clipboard_sync();
+            actor.inner.lock().unwrap().skip.insert(device.to_string());
+            tracing::info!(device = %device, "对端为旧端(缺 body INTERNAL),记入跳过集,增量推停发: {m}");
+        }
+        PushFail::Other(m) => {
+            let actor = state.clipboard_sync();
+            actor.inner.lock().unwrap().dirty.extend(ids.iter().cloned());
+            tracing::debug!(device = %device, err = %m, "剪切板增量推未达,脏集回队待下程广播");
+        }
     }
 }
 
@@ -262,7 +278,17 @@ async fn reconcile(state: &Arc<DaemonState>, device: &str) -> ReconcileOutcome {
         _ => return ReconcileOutcome::Failed(format!("digest 应答体不符: {resp:?}")),
     };
     if peer.count == local.count && peer.fold == local.fold {
-        tracing::info!(device = %device, count = local.count, "剪切板对账:digest 一致,无需同步");
+        // 孤儿缩略图清扫(终审修 1a):**每程对账完成都扫**,一致早返臂
+        // 照扫——此前只在 fetch 全量臂收口,fold 弃片的孤儿在 digest 相等
+        // 的纯稳态(无差异触发全量)永远滞留;扫除幂等廉价(差集面,
+        // store 注),OldPeerMarked/失败臂不扫(未到应用面,无新弃片)。
+        let swept = store.sweep_orphan_thumbs();
+        tracing::info!(
+            device = %device,
+            count = local.count,
+            swept_thumbs = swept,
+            "剪切板对账:digest 一致,无需同步"
+        );
         return ReconcileOutcome::Done;
     }
     // ② fetch 流式拉全量(长度前缀帧序重组,契约见 FETCH_REASSEMBLY_CAP 注)
@@ -323,7 +349,8 @@ async fn reconcile(state: &Arc<DaemonState>, device: &str) -> ReconcileOutcome {
             pushed = r.applied as usize;
         }
     }
-    // ⑤ 孤儿缩略图清扫(整场全量对账收口;缓债②,store 注)
+    // ⑤ 孤儿缩略图清扫(每程对账完成收口,一致臂同扫见早返臂注;缓债②,
+    //    store 注)
     let swept = store.sweep_orphan_thumbs();
     tracing::info!(
         device = %device,
@@ -530,6 +557,81 @@ fn classify_ctrl_err(e: CtrlErr) -> PushFail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    /// 测试态(独立临时 home;capture.rs tests 同款装配面)。
+    fn test_state(home: &Path) -> Arc<DaemonState> {
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        #[cfg(windows)]
+        let update = Arc::new(crate::update::UpdateService::new(
+            crate::update::UpdateConfig::default(),
+            events.clone(),
+            tokio::sync::watch::channel(false).0,
+        ));
+        #[cfg(not(windows))]
+        let update = ();
+        Arc::new(
+            DaemonState::load(
+                home,
+                home.join("inbox"),
+                None,
+                crate::inbox_dest::staging_dir(home),
+                false,
+                false,
+                Default::default(),
+                Default::default(),
+                crate::ctrl::ctrl_default_tuning(),
+                events,
+                update,
+            )
+            .expect("测试态装配"),
+        )
+    }
+
+    /// 推送失败处置面(终审修):Other 臂脏集回队——长命池内对端不靠下
+    /// 一连接事件收敛,排干的 id 回填待任一新变更的下程广播重试(重发幂
+    /// 等,事件驱动无风暴);OldPeer 臂记跳过集、脏集不动(跳过集语义不
+    /// 变)。
+    #[test]
+    fn push_fail_other_requeues_dirty_old_peer_marks_skip() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        // Other:回队,不记跳过集
+        on_push_failed(
+            &state,
+            "dev-x",
+            &["a".to_string(), "b".to_string()],
+            PushFail::Other("push 往返失败: 超时".to_string()),
+        );
+        {
+            let actor = state.clipboard_sync();
+            let g = actor.inner.lock().unwrap();
+            assert!(
+                g.dirty.contains("a") && g.dirty.contains("b"),
+                "Other 必回队脏集: {:?}",
+                g.dirty
+            );
+            assert!(!g.skip.contains("dev-x"), "Other 不得记跳过集");
+        }
+        // OldPeer:记跳过集,脏集不动(既有的 Other 回队不受扰)
+        on_push_failed(
+            &state,
+            "dev-y",
+            &["c".to_string()],
+            PushFail::OldPeer("INTERNAL: ctrl 请求缺 body".to_string()),
+        );
+        {
+            let actor = state.clipboard_sync();
+            let g = actor.inner.lock().unwrap();
+            assert!(g.skip.contains("dev-y"), "OldPeer 记跳过集");
+            assert!(!g.dirty.contains("c"), "OldPeer 不回队(跳过集语义不变)");
+            assert!(
+                g.dirty.contains("a") && g.dirty.contains("b"),
+                "既有回队不受扰: {:?}",
+                g.dirty
+            );
+        }
+    }
 
     /// 旧端形态判定合取面:INTERNAL + 缺 body 才是旧端;其余 INTERNAL
     /// (真实内部错误)与其它 code 不误判。

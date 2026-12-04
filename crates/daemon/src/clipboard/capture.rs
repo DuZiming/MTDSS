@@ -117,6 +117,25 @@ pub(crate) fn build_files_entry(
         return None;
     }
     files.truncate(FILES_PER_ENTRY_CAP);
+    // 同内容重捕去重(终审修 1b):id 在截帽后的规范化表上铸(与核心同
+    // 口径——核心对已排序表再排序不变,id 恒等);store 已有同 id 条目且
+    // 带 thumbs → 整表复用既有引用,缩略图生成与落 blob 全跳过。否则 fold
+    // 同 id 折叠只翻 last_*,本次新落 refs 被弃 → 每次同内容重复制都孤儿
+    // 一批 blob(spec §1#9 去重是核心流,泄漏随重复制次数线性增长)。
+    // 无 thumbs 的既有条目照常走生成臂(此前生成失败的合法重试面)。
+    let id = files_entry_id(origin_device, &files);
+    if let Some(existing) = store.get(&id) {
+        if !existing.thumbs.is_empty() {
+            let mut e = existing;
+            e.last_copied_ms = now_ms;
+            e.origin_ms = now_ms;
+            e.last_device = origin_device.to_string();
+            // 截断可见面照常重算(同 id 同集合,值恒等;显式赋值防漂移)
+            e.truncated_total = (total > FILES_PER_ENTRY_CAP)
+                .then(|| u32::try_from(total).unwrap_or(u32::MAX));
+            return Some(e);
+        }
+    }
     // 缩略图:前 ≤4 张图片类文件(截帽后的保留面)本机生成。
     let thumb_paths: Vec<PathBuf> = files.iter().map(|f| PathBuf::from(&f.path)).collect();
     let thumbs: Vec<Vec<u8>> = pick_thumb_paths(&thumb_paths)
@@ -565,6 +584,56 @@ mod tests {
         assert_eq!(e1.id, e2.id, "核心先排序再铸 id");
         assert_eq!(e1.id, files_entry_id("dev-a", &fwd), "规范化序 = 手排升序");
         assert_eq!(e1.files, fwd);
+    }
+
+    /// 同内容重捕复用(终审修 1b):store 已有同 id 条目(带 thumbs)→
+    /// 包装跳过缩略图生成与落 blob(盘上 blob 数稳定、refs 原样复用),
+    /// 只翻时刻面。夹具经纯核心入库绕开平台缩略图缝(COM 不进单测纪律,
+    /// 见模块注拆分裁定);id 由 device+path+size+mtime 决定(model 注),
+    /// 同文件重读同元数据必同 id。
+    #[test]
+    fn files_recopy_same_id_reuses_thumbs_no_new_blobs() {
+        let (dir, store) = test_store();
+        let p = tmp_file(dir.path(), "照片.png", 64);
+        // 与包装同口径读元数据,铸首捕条目经核心入库(带一张 blob);时刻
+        // 面补现实时标再入库(核心恒 0,零值必触 90 天 TTL 轮换退役——store
+        // 单测同款纪律)
+        let meta = std::fs::metadata(&p).unwrap();
+        let files_meta = vec![ClipFile {
+            path: p.to_string_lossy().into_owned(),
+            name: p.file_name().unwrap().to_string_lossy().into_owned(),
+            size: meta.len(),
+            mtime: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_millis()).ok())
+                .unwrap_or(0),
+        }];
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut first = build_files_entry_with_thumbs(&store, "dev-a", files_meta, vec![tiny_jpeg()]);
+        first.last_copied_ms = base;
+        first.origin_ms = base;
+        store.upsert(&first);
+        let blob_count = |root: &Path| -> usize {
+            std::fs::read_dir(root.join("clipboard-thumbs"))
+                .map(|rd| rd.filter_map(|e| e.ok()).count())
+                .unwrap_or(0)
+        };
+        assert_eq!(blob_count(dir.path()), 1, "首捕恰一张 blob");
+        assert_eq!(first.thumbs.len(), 1);
+
+        // 同内容重捕(同路径同 size/mtime → 同 id):refs 复用,blob 数稳定
+        let e = build_files_entry(&store, "dev-a", &[p], 777).expect("在场");
+        assert_eq!(e.id, first.id, "同内容重捕同 id");
+        assert_eq!(e.thumbs, first.thumbs, "复用既有 refs,不落新 blob");
+        assert_eq!(blob_count(dir.path()), 1, "重捕不得产生新 blob(孤儿源)");
+        assert_eq!(e.last_copied_ms, 777, "时刻面翻新");
+        assert_eq!(e.origin_ms, 777);
+        assert_eq!(e.last_device, "dev-a", "重捕 = 最近复制者");
     }
 
     // ---------- remote_thumbs(离线快错面) ----------

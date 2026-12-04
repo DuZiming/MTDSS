@@ -388,6 +388,29 @@ async fn sync_reconcile_increment_tomb_and_idempotent() {
             "④收敛后双侧 digest 全等"
         );
 
+        // ④b digest 一致臂同样收口孤儿清扫(终审修):等 digest 稳态下,
+        // A 侧手造无主 blob → 强制对账走 digest 一致早返臂 → 孤儿照样扫
+        // 除、活引用件保留(此前一致臂早返漏扫,弃片孤儿只能等下次
+        // digest 差异的全量对账,纯稳态永远滞留)。
+        let thumbs_dir_a = p._home_a.path().join("clipboard-thumbs");
+        std::fs::create_dir_all(&thumbs_dir_a).unwrap();
+        let stranger = thumbs_dir_a.join("stranger.jpg");
+        std::fs::write(&stranger, b"orphan").unwrap();
+        let referenced_before = thumb_count(p._home_a.path());
+        tokio::time::sleep(COOLDOWN_SETTLE).await;
+        p.daemon_a.clipboard_on_peer_ready(&p.dev_b);
+        wait_until(
+            15,
+            || !stranger.exists(),
+            "④b digest 一致臂对账须清扫孤儿 blob",
+        )
+        .await;
+        assert_eq!(
+            thumb_count(p._home_a.path()),
+            referenced_before - 1,
+            "④b 只扫孤儿,活引用件保留"
+        );
+
         p.shutdown().await;
     });
     run.await.expect("sync ①-④ e2e exceeded 180s");
