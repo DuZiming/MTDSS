@@ -11,6 +11,8 @@ import type { WireEntry } from "./clipboardwire";
 import {
   currentCards,
   entrySubtitle,
+  filterEntries,
+  groupByDay,
   humanSize,
   kindText,
   relTime,
@@ -175,5 +177,109 @@ describe("kindText(叠缝小字 kind 词,zh 单源)", () => {
   it("text→文字 / files→文件", () => {
     expect(kindText("text")).toBe("文字");
     expect(kindText("files")).toBe("文件");
+  });
+});
+
+describe("filterEntries(kind 闸 + q 子串,镜像 daemon clipboard_filter_entries)", () => {
+  const t1 = ent({ id: "t1", kind: "text", text: "Hello World" });
+  const t2 = ent({ id: "t2", kind: "text", text: "会议纪要:周五评审" });
+  const f1 = ent({
+    id: "f1",
+    kind: "files",
+    files: [
+      { name: "Report.PDF", size: 1 },
+      { name: "b.png", size: 2 },
+    ],
+    total_size: 3,
+  });
+  const f2 = ent({ id: "f2", kind: "files", files: [{ name: "会议纪要.txt", size: 5 }], total_size: 5 });
+  const all = [t1, f1, t2, f2];
+
+  it("三态:all 全保序 / text 只文字 / files 只文件;返回新数组不改入参", () => {
+    expect(filterEntries(all, "all", "").map((e) => e.id)).toEqual(["t1", "f1", "t2", "f2"]);
+    expect(filterEntries(all, "text", "").map((e) => e.id)).toEqual(["t1", "t2"]);
+    expect(filterEntries(all, "files", "").map((e) => e.id)).toEqual(["f1", "f2"]);
+    const out = filterEntries(all, "text", "");
+    expect(out).not.toBe(all);
+    expect(all).toHaveLength(4); // 纯函数:入参不动
+  });
+
+  it("q 命中:text 对内容、files 对任一文件名;空白 q 按字面子串(不 trim,daemon 同语义)", () => {
+    expect(filterEntries(all, "all", "hello").map((e) => e.id)).toEqual(["t1"]);
+    expect(filterEntries(all, "all", "纪要").map((e) => e.id)).toEqual(["t2", "f2"]); // 内容+文件名双臂
+    expect(filterEntries(all, "all", "report.pdf").map((e) => e.id)).toEqual(["f1"]);
+    expect(filterEntries(all, "all", "不存在").map((e) => e.id)).toEqual([]);
+    expect(filterEntries(all, "all", " ").map((e) => e.id)).toEqual(["t1"]); // "Hello World" 含字面空格
+  });
+
+  it("大小写不敏感(needle 与被搜面双向下)", () => {
+    expect(filterEntries(all, "all", "HELLO").map((e) => e.id)).toEqual(["t1"]);
+    expect(filterEntries(all, "all", "REPORT").map((e) => e.id)).toEqual(["f1"]);
+  });
+
+  it("双闸取交:kind 闸先行,q 后行", () => {
+    expect(filterEntries(all, "text", "纪要").map((e) => e.id)).toEqual(["t2"]);
+    expect(filterEntries(all, "files", "纪要").map((e) => e.id)).toEqual(["f2"]);
+    expect(filterEntries(all, "files", "hello")).toEqual([]);
+  });
+
+  it("空输入 → 空数组", () => {
+    expect(filterEntries([], "all", "x")).toEqual([]);
+  });
+});
+
+describe("groupByDay(本地日历日分组:今天/昨天/YYYY-MM-DD)", () => {
+  const now = localMs(2026, 12, 5, 12, 0, 0);
+  const eToday = ent({ id: "d1", kind: "text", last_copied_ms: localMs(2026, 12, 5, 9, 30, 0) });
+  const eToday2 = ent({ id: "d2", kind: "text", last_copied_ms: localMs(2026, 12, 5, 8, 0, 0) });
+  const eYest = ent({ id: "d3", kind: "text", last_copied_ms: localMs(2026, 12, 4, 23, 50, 0) });
+  const eOld = ent({ id: "d4", kind: "text", last_copied_ms: localMs(2026, 11, 30, 10, 0, 0) });
+
+  it("三组:今天/昨天/更早;组间日历日倒序(今天在前),乱序入参不影响", () => {
+    const g = groupByDay([eOld, eYest, eToday, eToday2], now);
+    expect(g.map((x) => x.label)).toEqual(["今天", "昨天", "2026-11-30"]);
+    expect(g[0].entries.map((e) => e.id)).toEqual(["d1", "d2"]); // 组内序保持
+    expect(g[1].entries.map((e) => e.id)).toEqual(["d3"]);
+    expect(g[2].entries.map((e) => e.id)).toEqual(["d4"]);
+  });
+
+  it("跨午夜边界:now 刚过午夜,昨日深夜仍归昨天组(now-24h 日历日,relTime 同炉)", () => {
+    const now2 = localMs(2026, 12, 5, 0, 30, 0);
+    const late = ent({ id: "n1", kind: "text", last_copied_ms: localMs(2026, 12, 4, 23, 59, 0) });
+    const early = ent({ id: "n2", kind: "text", last_copied_ms: localMs(2026, 12, 5, 0, 10, 0) });
+    const g = groupByDay([late, early], now2);
+    expect(g.map((x) => x.label)).toEqual(["今天", "昨天"]);
+    expect(g[0].entries.map((e) => e.id)).toEqual(["n2"]);
+    expect(g[1].entries.map((e) => e.id)).toEqual(["n1"]);
+  });
+
+  it("与 relTime 的关系:分组按日历日,relTime 时长档(<24h)不影响归属", () => {
+    // 23:30 复制,次日 09:00 看:relTime 是「9 小时前」,分组仍归昨天
+    const now2 = localMs(2026, 12, 5, 9, 0, 0);
+    const late = ent({ id: "n3", kind: "text", last_copied_ms: localMs(2026, 12, 4, 23, 30, 0) });
+    expect(groupByDay([late], now2).map((x) => x.label)).toEqual(["昨天"]);
+    expect(relTime(late.last_copied_ms, now2)).toBe("9 小时前");
+  });
+
+  it("空组省略:只有两天的条目 → 两组", () => {
+    const g = groupByDay([eOld, eToday], now);
+    expect(g.map((x) => x.label)).toEqual(["今天", "2026-11-30"]);
+  });
+
+  it("空输入 → 空数组;纯函数不改入参", () => {
+    expect(groupByDay([], now)).toEqual([]);
+    const input = [eToday, eYest];
+    groupByDay(input, now);
+    expect(input.map((e) => e.id)).toEqual(["d1", "d3"]);
+  });
+
+  it("同日多条全落同组,组内序保持(不重排)", () => {
+    const a = ent({ id: "z", kind: "text", last_copied_ms: localMs(2026, 12, 4, 8, 0, 0) });
+    const b = ent({ id: "a", kind: "text", last_copied_ms: localMs(2026, 12, 4, 20, 0, 0) });
+    const c = ent({ id: "m", kind: "text", last_copied_ms: localMs(2026, 12, 4, 12, 0, 0) });
+    const g = groupByDay([a, b, c], now); // 故意乱序入参
+    expect(g).toHaveLength(1);
+    expect(g[0].label).toBe("昨天");
+    expect(g[0].entries.map((e) => e.id)).toEqual(["z", "a", "m"]);
   });
 });

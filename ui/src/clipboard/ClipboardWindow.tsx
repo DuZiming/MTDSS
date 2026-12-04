@@ -2,10 +2,10 @@
 /// 当前/历史两页签。Task 11 落窗壳;Task 12 点亮当前页(CurrentPage 叠
 /// 卡)+ 热键唤起自听(主窗已关时 `daemon://open-clipboard` 只达本窗,自
 /// 听补位开/置前——ACL 面 capabilities default.json windows 已补
-/// "clipboard");历史页仍占位(Task 13)。窗体由 ipc_bridge
-/// `open_clipboard_window` 运行时创建(label="clipboard" 单例置前),
-/// Esc/✕ 经 `close_clipboard_window` 收口(Rust destroy,自定义命令面免
-/// capabilities)。
+/// "clipboard");Task 13 点亮历史页(HistoryPage:过滤/搜索/按天分组/
+/// 行展开/删除/续载)。窗体由 ipc_bridge `open_clipboard_window` 运行时
+/// 创建(label="clipboard" 单例置前),Esc/✕ 经 `close_clipboard_window`
+/// 收口(Rust destroy,自定义命令面免 capabilities)。
 ///
 /// 样式纪律:全部走 React 内联样式 + themes.css 令牌(零字面色)——
 /// field r14 #2 教训:运行时 <style> 注入会被服务面 CSP 拒,内联样式
@@ -20,6 +20,7 @@ import { closeClipboardWindow, clipboardPageRequested, openClipboardWindow, type
 import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
 import { IcGear, IcX } from "../components/icons";
 import CurrentPage from "./CurrentPage";
+import HistoryPage from "./HistoryPage";
 
 /// 标题栏:chrome 面 + 发丝底缘,左题右钮(单行 40px,420px 窗宽不折行)。
 const titleBarStyle: CSSProperties = {
@@ -87,8 +88,8 @@ const tabActiveStyle: CSSProperties = {
   fontWeight: 600,
 };
 
-/// 内容面(flex 1 撑满):当前页 = CurrentPage 叠卡(Task 12 点亮,自管
-/// 装载/翻面/确认);历史页 = 居中占位(Task 13 点亮)。
+/// 内容面(flex 1 撑满):当前页 = CurrentPage 叠卡(Task 12,自管装载/
+/// 翻面/确认);历史页 = HistoryPage(Task 13,自管过滤/搜索/续载)。
 const contentStyle: CSSProperties = {
   flex: "1 1 auto",
   minHeight: 0,
@@ -96,22 +97,6 @@ const contentStyle: CSSProperties = {
   flexDirection: "column",
   overflow: "hidden",
   background: "var(--surface)",
-};
-
-const placeholderWrapStyle: CSSProperties = {
-  flex: "1 1 auto",
-  minHeight: 0,
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  padding: 12,
-};
-
-const placeholderStyle: CSSProperties = {
-  color: "var(--muted)",
-  fontSize: 12.5,
-  textAlign: "center",
-  lineHeight: 1.7,
 };
 
 export default function ClipboardWindow() {
@@ -201,15 +186,9 @@ export default function ClipboardWindow() {
           {t("clipboardwin.tabHistory")}
         </button>
       </div>
-      {/* 当前页=叠卡(Task 12);历史页仍占位(Task 13 点亮) */}
+      {/* 当前页=叠卡(Task 12);历史页=过滤/搜索/分组列表(Task 13) */}
       <div style={contentStyle} role="tabpanel">
-        {tab === "current" ? (
-          <CurrentPage />
-        ) : (
-          <div style={placeholderWrapStyle}>
-            <div style={placeholderStyle}>{t("clipboardwin.placeholder")}</div>
-          </div>
-        )}
+        {tab === "current" ? <CurrentPage /> : <HistoryPage />}
       </div>
     </div>
   );

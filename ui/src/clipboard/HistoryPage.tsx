@@ -1,0 +1,947 @@
+/// 历史页(V4-2 Task 13,spec §5):过滤片(全部/文字/文件,单选)+ 搜索
+/// 输入(300ms 尾沿去抖)+ 按天分组列表(今天/昨天/YYYY-MM-DD 粘性组头)+
+/// 行展开(文字全文/文件清单+懒缩略格)+ 展开/悬停两路删除 + 确 定 +
+/// 滚动续载(页长 60,loaded≥total 截停)。
+///
+/// **过滤/搜索分工(钉面)**:kind 片=客户端,对已装载切片即时切换
+/// (filterEntries 纯函数,**q 恒传 ""**——本函数的 q 臂对 list 页 4 KiB
+/// 预览匹配,而 daemon 对全文匹配;对截断条目客户端复滤会错杀命中落在预
+/// 览帽之外的条目);q=daemon 侧,非空才随 listClipboard 下发并从 offset 0
+/// 整单重拉(全量 1000 条史内搜,客户端搜不到未装载面)。代价:kind 片只
+/// 作用已装载切片,切片深处可能有未装载命中——补**自动续载**:过滤后无
+/// 可见行且 loaded<total 时自动拉下一页,直到见命中或耗尽(total≤1000 有
+/// 界,零增量置 exhausted 闸防死循环);「无匹配条目」只在真耗尽后落。
+///
+/// 删除=一键直达(行悬停 ✕ / 展开内 删除钮同 deleteEntry,无确认框——
+/// 墓碑跨端生效是产品语义)→ 本地摘行 + total-1,不整单重拉(免滚动跳
+/// 位)。确 定=confirmEntry(同当前页置顶语义:成功 toast「已置顶」+整单
+/// 重拉+收起展开+回顶——条目 last_copied_ms 已翻新,置顶后可见)。
+///
+/// 悬停面:本窗不引 App.css(壳纪律=内联样式+themes.css 令牌),行悬停
+/// ✕ 显隐走 JS hover 态(onMouseEnter/Leave,visibility 槽位常驻免跳动)。
+/// 滚动位置:续载=尾部追加浏览器不跳;整单重拉仅在 q 变化/确 定后回顶,
+/// refreshKey 触发的后台刷新不回顶(不扰阅读)。全文 getEntry 仅对
+/// text_truncated 条目发(非截断 list 页 text 即全文),模块级 FIFO 缓存
+/// 帽 50(EntryCard thumbCache 同炉:成功才长驻,展开往返不重取)。
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
+import { useTranslation } from "react-i18next";
+
+import { ThumbTile, TintedTile } from "./EntryCard";
+import {
+  CLIP_LIST_DEFAULT_LIMIT,
+  confirmEntry,
+  deleteEntry,
+  getEntry,
+  listClipboard,
+  type ClipFilter,
+  type WireEntry,
+} from "../lib/clipboardwire";
+import { entrySubtitle, filterEntries, groupByDay, humanSize, relTime } from "../lib/clipboardui";
+import { daemonDevices } from "../lib/daemon";
+import type { DeviceInfo } from "../lib/derived";
+import { deviceColorMap } from "../lib/favorites";
+import { IcFileTyped, IcX, type IconTintKey } from "../components/icons";
+import { fileTypeTintKey } from "../lib/filetype";
+
+/// 搜索去抖(尾沿):输入停 300ms 才落 effective q → 重拉。
+const SEARCH_DEBOUNCE_MS = 300;
+/// 滚动续载触发余量(距底 ≤48px 即拉)。
+const LOAD_MORE_MARGIN = 48;
+/// 全文缓存帽(FIFO):50 条 ≈ 常用往返全覆盖,窗口常开不累积超此。
+const FULL_TEXT_CACHE_CAP = 50;
+/// 展开正文/文件名单滚动块高帽(spec:全文块 ~200px 内滚)。
+const FULL_BLOCK_MAX_PX = 200;
+/// 收起行文件摘要点名数(超出走省略;EntryCard NAME_PREVIEW 同档)。
+const NAME_PREVIEW = 3;
+/// 页内 toast / 内联错误自清时长(当前页同档)。
+const TOAST_TTL_MS = 2000;
+const ERR_TTL_MS = 4000;
+
+/// 全文缓存(模块级,key=entry id):getEntry 结果按 id 不可变,成功才入
+/// 缓;Map 迭代序=插入序,超帽删最旧。
+const fullTextCache = new Map<string, string>();
+
+// ---------- 样式(内联 + token,壳纪律) ----------
+
+const rootStyle: CSSProperties = {
+  position: "relative",
+  display: "flex",
+  flexDirection: "column",
+  height: "100%",
+  minHeight: 0,
+  background: "var(--surface)",
+};
+
+const toolStyle: CSSProperties = {
+  flexShrink: 0,
+  display: "flex",
+  alignItems: "center",
+  gap: 6,
+  padding: "8px 12px",
+  borderBottom: "1px solid var(--hair)",
+  background: "var(--surface)",
+};
+
+const chipBaseStyle: CSSProperties = {
+  flexShrink: 0,
+  border: "none",
+  borderRadius: 999,
+  padding: "3px 12px",
+  fontSize: 12,
+  background: "transparent",
+  color: "var(--muted)",
+  cursor: "pointer",
+};
+
+const chipActiveStyle: CSSProperties = {
+  ...chipBaseStyle,
+  background: "var(--sel)",
+  color: "var(--accent)",
+  fontWeight: 600,
+};
+
+const searchStyle: CSSProperties = {
+  flex: "1 1 auto",
+  minWidth: 0,
+  height: 26,
+  border: "1px solid var(--hair)",
+  borderRadius: "var(--rctl)",
+  padding: "0 8px",
+  fontSize: 12.5,
+  background: "var(--surface)",
+  color: "var(--text)",
+};
+
+const scrollStyle: CSSProperties = {
+  flex: "1 1 auto",
+  minHeight: 0,
+  overflowY: "auto",
+};
+
+const dayHeadStyle: CSSProperties = {
+  position: "sticky",
+  top: 0,
+  zIndex: 2,
+  padding: "7px 14px 4px",
+  fontSize: 11,
+  fontWeight: 600,
+  color: "var(--muted)",
+  background: "var(--chrome)",
+  borderBottom: "1px solid var(--hair)",
+};
+
+const rowsWrapStyle: CSSProperties = {
+  padding: "4px 8px 8px",
+};
+
+const rowHeadStyle: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 8,
+  padding: "7px 8px",
+  borderRadius: 8,
+  cursor: "pointer",
+  minWidth: 0,
+};
+
+const rowHeadHoverStyle: CSSProperties = {
+  ...rowHeadStyle,
+  background: "var(--hover)",
+};
+
+const rowHeadOpenStyle: CSSProperties = {
+  ...rowHeadStyle,
+  background: "var(--sel)",
+  cursor: "default",
+};
+
+const rowBodyStyle: CSSProperties = {
+  margin: "0 8px 6px",
+  padding: "8px 10px",
+  borderRadius: 8,
+  background: "var(--sel-deep)",
+  display: "flex",
+  flexDirection: "column",
+  gap: 8,
+  minWidth: 0,
+};
+
+const iconSlotStyle: CSSProperties = {
+  flexShrink: 0,
+  display: "inline-flex",
+  color: "var(--muted)",
+};
+
+const snippetStyle: CSSProperties = {
+  flex: "1 1 auto",
+  minWidth: 0,
+  fontSize: 12.5,
+  color: "var(--text)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+};
+
+const rowDotStyle: CSSProperties = {
+  width: 7,
+  height: 7,
+  borderRadius: "50%",
+  flexShrink: 0,
+};
+
+const rowDeviceStyle: CSSProperties = {
+  flexShrink: 0,
+  maxWidth: 96,
+  fontSize: 11.5,
+  color: "var(--muted)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+};
+
+const rowTimeStyle: CSSProperties = {
+  flexShrink: 0,
+  fontSize: 11,
+  color: "var(--muted)",
+};
+
+/// ✕ 槽位常驻(22px),非悬停 opacity 0 + 指针穿透——免悬停显隐致行内
+/// 布局跳动;展开行藏 ✕(展开内已有 删除 钮,双入口冗余)。
+const rowXBaseStyle: CSSProperties = {
+  flexShrink: 0,
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  width: 22,
+  height: 22,
+  border: "none",
+  borderRadius: 6,
+  padding: 0,
+  background: "transparent",
+  color: "var(--muted)",
+  cursor: "pointer",
+};
+
+const metaLineStyle: CSSProperties = {
+  fontSize: 11,
+  color: "var(--muted)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+};
+
+const textBlockStyle: CSSProperties = {
+  margin: 0,
+  maxHeight: FULL_BLOCK_MAX_PX,
+  overflowY: "auto",
+  padding: "8px 10px",
+  borderRadius: 6,
+  background: "var(--surface)",
+  fontSize: 12.5,
+  lineHeight: 1.6,
+  color: "var(--text)",
+  whiteSpace: "pre-wrap",
+  wordBreak: "break-word",
+};
+
+const thumbStripStyle: CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  gap: 8,
+};
+
+const nameListStyle: CSSProperties = {
+  maxHeight: FULL_BLOCK_MAX_PX,
+  overflowY: "auto",
+  padding: "2px 2px 2px 0",
+  display: "flex",
+  flexDirection: "column",
+};
+
+const nameRowStyle: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 8,
+  padding: "3px 0",
+  minWidth: 0,
+};
+
+const nameSpanStyle: CSSProperties = {
+  flex: "1 1 auto",
+  minWidth: 0,
+  fontSize: 12,
+  color: "var(--text)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+};
+
+const nameSizeStyle: CSSProperties = {
+  flexShrink: 0,
+  fontSize: 11,
+  color: "var(--muted)",
+};
+
+const actionRowStyle: CSSProperties = {
+  display: "flex",
+  justifyContent: "flex-end",
+  gap: 8,
+};
+
+const deleteBtnStyle: CSSProperties = {
+  flexShrink: 0,
+  border: "1px solid var(--hair)",
+  borderRadius: "var(--rctl)",
+  padding: "4px 14px",
+  fontSize: 12,
+  background: "transparent",
+  color: "var(--text)",
+  cursor: "pointer",
+};
+
+const confirmBtnStyle: CSSProperties = {
+  flexShrink: 0,
+  border: "none",
+  borderRadius: "var(--rctl)",
+  padding: "4px 18px",
+  fontSize: 12,
+  fontWeight: 600,
+  background: "var(--accent)",
+  color: "var(--on-accent)",
+  cursor: "pointer",
+};
+
+const btnBusyStyle = (base: CSSProperties): CSSProperties => ({
+  ...base,
+  opacity: 0.55,
+  cursor: "default",
+});
+
+const footStyle: CSSProperties = {
+  padding: "8px 12px 14px",
+  fontSize: 11,
+  color: "var(--muted)",
+  textAlign: "center",
+};
+
+const footErrStyle: CSSProperties = {
+  ...footStyle,
+  color: "var(--err)",
+};
+
+const bodyHintStyle: CSSProperties = {
+  fontSize: 11,
+  color: "var(--muted)",
+};
+
+const bodyErrStyle: CSSProperties = {
+  ...bodyHintStyle,
+  color: "var(--err)",
+};
+
+const centerStyle: CSSProperties = {
+  flex: "1 1 auto",
+  minHeight: 0,
+  display: "flex",
+  flexDirection: "column",
+  alignItems: "center",
+  justifyContent: "center",
+  gap: 10,
+  padding: 24,
+};
+
+const emptyStyle: CSSProperties = {
+  fontSize: 12.5,
+  color: "var(--muted)",
+  textAlign: "center",
+};
+
+const mutedTextStyle: CSSProperties = {
+  fontSize: 12.5,
+  color: "var(--muted)",
+};
+
+const retryBtnStyle: CSSProperties = {
+  border: "1px solid var(--hair)",
+  borderRadius: "var(--rctl)",
+  padding: "4px 14px",
+  fontSize: 12,
+  background: "var(--surface)",
+  color: "var(--text)",
+  cursor: "pointer",
+};
+
+const toastStyle: CSSProperties = {
+  position: "absolute",
+  bottom: 18,
+  left: "50%",
+  transform: "translateX(-50%)",
+  zIndex: 200,
+  background: "var(--toast-bg)",
+  color: "var(--toast-fg)",
+  borderRadius: 999,
+  padding: "6px 16px",
+  fontSize: 12,
+  whiteSpace: "nowrap",
+  boxShadow: "var(--shadow-toast)",
+};
+
+// ---------- 子件 ----------
+
+/// 行首 kind 角标:文字条目钉 txt 染色页形;文件条目取首文件类型 tint
+/// (EntryCard 同款 cast:文件条目不涉 folder)。
+function RowKindIcon({ entry }: { entry: WireEntry }) {
+  const tint: IconTintKey =
+    entry.kind === "text"
+      ? "txt"
+      : (fileTypeTintKey(entry.files[0]?.name ?? "", false) as IconTintKey);
+  return (
+    <span style={iconSlotStyle}>
+      <IcFileTyped tintKey={tint} size={16} />
+    </span>
+  );
+}
+
+/// 懒缩略格:视口(rootMargin 120px)未及前只落类型淡染占位(零 IPC),
+/// 交会后换 ThumbTile(模块缓存去重取图)。展开行长清单(thumbs_n 至 64)
+/// 不再整屏并发取图——叠卡 ≤4 格无需门(EntryCard 注),此处需要。
+function LazyThumbTile({ id, index, name }: { id: string; index: number; name: string }) {
+  const ref = useRef<HTMLSpanElement | null>(null);
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (el == null) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setShown(true); // 观测面缺席:退化为即载(正确性不靠它)
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((x) => x.isIntersecting)) {
+          setShown(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "120px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return (
+    <span ref={ref}>
+      {shown ? <ThumbTile id={id} index={index} name={name} /> : <TintedTile name={name} />}
+    </span>
+  );
+}
+
+/// 文字展开身:getEntry 仅 text_truncated 时发(缓存命中零发),全文
+/// ~200px 内滚块;取数中/失败以小字缀在块下(预览文本始终在场兜底)。
+function TextExpandedBody({ entry }: { entry: WireEntry }) {
+  const { t } = useTranslation();
+  const [full, setFull] = useState<string | null>(() => fullTextCache.get(entry.id) ?? null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!entry.text_truncated) return;
+    const cached = fullTextCache.get(entry.id);
+    if (cached != null) {
+      setFull(cached);
+      return;
+    }
+    let live = true;
+    void getEntry(entry.id)
+      .then((r) => {
+        const text = r.text ?? "";
+        fullTextCache.set(entry.id, text);
+        while (fullTextCache.size > FULL_TEXT_CACHE_CAP) {
+          const oldest = fullTextCache.keys().next().value;
+          if (oldest == null || oldest === entry.id) break; // 自卫:不删本条
+          fullTextCache.delete(oldest);
+        }
+        if (live) setFull(text);
+      })
+      .catch(() => {
+        if (live) setFailed(true);
+      });
+    return () => {
+      live = false;
+    };
+  }, [entry.id, entry.text_truncated]);
+  const shown = entry.text_truncated ? full : (entry.text ?? "");
+  const hint =
+    entry.text_truncated && full == null
+      ? failed
+        ? t("cliphist.fullLoadFailed")
+        : t("cliphist.fullLoading")
+      : null;
+  return (
+    <>
+      <pre style={textBlockStyle}>{shown}</pre>
+      {hint != null && <div style={failed ? bodyErrStyle : bodyHintStyle}>{hint}</div>}
+    </>
+  );
+}
+
+/// 文件展开身:元行(entrySubtitle zh 单源:N 个文件 · 大小[ · 已收录比])+
+/// 懒缩略格带(≤thumbs_n)+ 全名单(≤64,daemon 收录帽;~200px 内滚)+
+/// 每名带人读大小。
+function FileExpandedBody({ entry }: { entry: WireEntry }) {
+  const shown = Math.min(entry.thumbs_n, entry.files.length);
+  const tiles: ReactNode[] = [];
+  for (let i = 0; i < shown; i += 1) {
+    tiles.push(
+      <LazyThumbTile key={i} id={entry.id} index={i} name={entry.files[i]?.name ?? ""} />,
+    );
+  }
+  return (
+    <>
+      <div style={metaLineStyle}>{entrySubtitle(entry)}</div>
+      {tiles.length > 0 && <div style={thumbStripStyle}>{tiles}</div>}
+      <div style={nameListStyle}>
+        {entry.files.map((f, i) => (
+          <div key={`${i}:${f.name}`} style={nameRowStyle}>
+            <span style={nameSpanStyle}>{f.name}</span>
+            <span style={nameSizeStyle}>{humanSize(f.size)}</span>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+/// 历史行:收起面(kind 角标+一行摘要+设备点名+相对时间+悬停 ✕)/展开面
+/// (sel-deep 身:全文或文件清单+动作行)。展开单行互斥由父级 expandedId
+/// 保证;头行点击翻展开,身区无点击面(按钮直发,不翻)。
+function HistoryRow({
+  entry,
+  now,
+  deviceName,
+  dotColor,
+  expanded,
+  hovered,
+  busy,
+  onToggle,
+  onHover,
+  onDelete,
+  onConfirm,
+}: {
+  entry: WireEntry;
+  /// 相对时间基准(页面装载/刷新时刻;CurrentPage 同款,不逐帧抖)。
+  now: number;
+  deviceName: string;
+  dotColor: string;
+  expanded: boolean;
+  hovered: boolean;
+  /// 任一动作(删除/确定)在途:本行按钮全禁(单槽,展开唯一故够用)。
+  busy: boolean;
+  onToggle: (id: string) => void;
+  onHover: (id: string | null) => void;
+  onDelete: (id: string) => void;
+  onConfirm: (id: string) => void;
+}) {
+  const { t } = useTranslation();
+  const snippet =
+    entry.kind === "text"
+      ? (entry.text ?? "")
+      : (() => {
+          const names = entry.files
+            .slice(0, NAME_PREVIEW)
+            .map((f) => f.name)
+            .join("、");
+          const more = entry.files.length > NAME_PREVIEW || entry.truncated_total != null;
+          return `${entry.files.length} 个文件 · ${names}${more ? "…" : ""}`;
+        })();
+  const onKey = (e: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onToggle(entry.id);
+    }
+  };
+  return (
+    <div>
+      <div
+        style={expanded ? rowHeadOpenStyle : hovered ? rowHeadHoverStyle : rowHeadStyle}
+        role="button"
+        tabIndex={0}
+        aria-expanded={expanded}
+        onClick={() => onToggle(entry.id)}
+        onKeyDown={onKey}
+        onMouseEnter={() => onHover(entry.id)}
+        onMouseLeave={() => onHover(null)}
+      >
+        <RowKindIcon entry={entry} />
+        <span style={snippetStyle}>{snippet}</span>
+        <span style={{ ...rowDotStyle, background: dotColor }} aria-hidden="true" />
+        <span style={rowDeviceStyle}>{deviceName}</span>
+        <span style={rowTimeStyle}>{relTime(entry.last_copied_ms, now)}</span>
+        <button
+          type="button"
+          style={{
+            ...rowXBaseStyle,
+            opacity: hovered && !expanded ? 1 : 0,
+            pointerEvents: hovered && !expanded ? "auto" : "none",
+          }}
+          disabled={busy}
+          aria-label={t("cliphist.delete")}
+          title={t("cliphist.delete")}
+          onClick={(e) => {
+            e.stopPropagation(); // ✕ 直删,不翻展开
+            onDelete(entry.id);
+          }}
+        >
+          <IcX size={13} />
+        </button>
+      </div>
+      {expanded && (
+        <div style={rowBodyStyle}>
+          <div style={metaLineStyle}>{entrySubtitle(entry)}</div>
+          {entry.kind === "text" ? <TextExpandedBody entry={entry} /> : <FileExpandedBody entry={entry} />}
+          <div style={actionRowStyle}>
+            <button
+              type="button"
+              style={busy ? btnBusyStyle(deleteBtnStyle) : deleteBtnStyle}
+              disabled={busy}
+              onClick={() => onDelete(entry.id)}
+            >
+              {t("cliphist.delete")}
+            </button>
+            <button
+              type="button"
+              style={busy ? btnBusyStyle(confirmBtnStyle) : confirmBtnStyle}
+              disabled={busy}
+              onClick={() => onConfirm(entry.id)}
+            >
+              {t("cliphist.confirm")}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- 主件 ----------
+
+export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number }) {
+  const { t } = useTranslation();
+  /// 原始 entries(daemon history 投影,降序;null=首拉中)→ kind 片客户端
+  /// 过滤 → 按天分组。total=daemon 过滤后计数(q 面,kind 片不作用)。
+  const [entries, setEntries] = useState<WireEntry[] | null>(null);
+  const [total, setTotal] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [chip, setChip] = useState<ClipFilter>("all");
+  const [qInput, setQInput] = useState("");
+  const [q, setQ] = useState("");
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  /// 行悬停态(✕ 显隐;本窗无 App.css,:hover 走 JS 态,见模块注)。
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [fetching, setFetching] = useState(false);
+  const [exhausted, setExhausted] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [errLine, setErrLine] = useState<string | null>(null);
+
+  /// 续载/重拉互斥闸(同步布尔,滚动连发事件不重复发请求)。
+  const busyRef = useRef(false);
+  /// 过期回应闸(单调序号:q 变化重拉在场时,旧 q 续载/重拉的回应丢弃)。
+  const seqRef = useRef(0);
+  /// 首拉判位:失败时无旧数据才落错误面,复拉失败保旧(CurrentPage 同款)。
+  const loadedRef = useRef(false);
+  /// 回顶判据:上次装载的 q(refreshKey/确 定重拉同 q 不回顶)。
+  const lastQRef = useRef<string | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  /// kind 片客户端过滤(q 恒传 "",理由见模块注钉面)。
+  const visible = useMemo(
+    () => (entries != null ? filterEntries(entries, chip, "") : null),
+    [entries, chip],
+  );
+  const groups = useMemo(
+    () => (visible != null ? groupByDay(visible, now) : null),
+    [visible, now],
+  );
+
+  /// 设备名/点色投影(devices 快照失败 → null,行面回退 id/中性点;
+  /// CurrentPage badgeOf 同款)。
+  const nameById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const d of devices ?? []) m.set(d.device_id, d.name ?? d.device_id);
+    return m;
+  }, [devices]);
+  const colorById = useMemo(
+    () => (devices != null ? deviceColorMap(devices) : new Map<string, string>()),
+    [devices],
+  );
+
+  /// 整单重拉(offset 0):q 经闭包进请求;回应按 seq 判新,q 变更的装载
+  /// 完成后回顶一次(refreshKey/确 定同 q 不回顶)。
+  const reload = useCallback(async () => {
+    const my = ++seqRef.current;
+    busyRef.current = true;
+    setFetching(true);
+    try {
+      const [page, devs] = await Promise.all([
+        listClipboard("history", "all", q, 0, CLIP_LIST_DEFAULT_LIMIT),
+        daemonDevices().catch(() => null),
+      ]);
+      if (my !== seqRef.current) return; // 过期回应丢弃
+      setDevices(devs?.devices ?? null);
+      setEntries(page.entries);
+      setTotal(page.total);
+      setNow(Date.now());
+      setExhausted(false);
+      setLoadFailed(false);
+      loadedRef.current = true;
+      const resetScroll = lastQRef.current !== q;
+      lastQRef.current = q;
+      if (resetScroll) listRef.current?.scrollTo({ top: 0 });
+    } catch {
+      if (!loadedRef.current) setLoadFailed(true);
+    } finally {
+      if (my === seqRef.current) {
+        busyRef.current = false;
+        setFetching(false);
+      }
+    }
+  }, [q]);
+
+  /// 滚动续载(offset=已载数):id 去重追加(daemon 只支持 offset 语义,
+  /// 列表中途有插入时窗口重叠,去重防重复行;欠账由下一轮/整拉自愈);
+  /// 零增量置 exhausted 闸(自动续载防死循环;手动滚动仍可重试)。
+  const loadMore = useCallback(async () => {
+    if (busyRef.current || entries == null || entries.length >= total) return;
+    const my = ++seqRef.current;
+    busyRef.current = true;
+    setFetching(true);
+    try {
+      const page = await listClipboard(
+        "history",
+        "all",
+        q,
+        entries.length,
+        CLIP_LIST_DEFAULT_LIMIT,
+      );
+      if (my !== seqRef.current) return; // 过期回应丢弃
+      const seen = new Set(entries.map((e) => e.id));
+      const fresh = page.entries.filter((e) => !seen.has(e.id));
+      setEntries([...entries, ...fresh]);
+      setTotal(page.total);
+      if (fresh.length === 0) setExhausted(true);
+    } catch {
+      // 续载失败静默:已载面不动,再滚到底可重试
+    } finally {
+      if (my === seqRef.current) {
+        busyRef.current = false;
+        setFetching(false);
+      }
+    }
+  }, [entries, total, q]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload, refreshKey]);
+
+  /// 搜索去抖(尾沿 300ms):停键才落 effective q → reload 依 q 身份重拉。
+  useEffect(() => {
+    const h = window.setTimeout(() => setQ(qInput), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(h);
+  }, [qInput]);
+
+  /// 自动续载(钉面补丁):过滤后无可见行而 loaded<total 时接续拉页,直到
+  /// 见命中或耗尽——否则 kind 片把首屏滤空后滚动面无从触发,死局。
+  useEffect(() => {
+    if (entries == null || fetching || exhausted) return;
+    if (visible != null && visible.length > 0) return; // 有可见行:交滚动续载
+    if (entries.length >= total) return;
+    void loadMore();
+  }, [entries, total, visible, fetching, exhausted, loadMore]);
+
+  /// toast / 内联错误自清(单槽后到换前,当前页同款)。
+  useEffect(() => {
+    if (toast == null) return;
+    const h = window.setTimeout(() => setToast(null), TOAST_TTL_MS);
+    return () => window.clearTimeout(h);
+  }, [toast]);
+  useEffect(() => {
+    if (errLine == null) return;
+    const h = window.setTimeout(() => setErrLine(null), ERR_TTL_MS);
+    return () => window.clearTimeout(h);
+  }, [errLine]);
+
+  const onScroll = (): void => {
+    const el = listRef.current;
+    if (el == null) return;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - LOAD_MORE_MARGIN) {
+      void loadMore();
+    }
+  };
+
+  const onToggle = useCallback((id: string): void => {
+    setExpandedId((cur) => (cur === id ? null : id));
+  }, []);
+  const onHover = useCallback((id: string | null): void => {
+    setHoverId(id);
+  }, []);
+
+  /// 删除(一键,无确认框):本地摘行 + total-1;展开行被删则收起。
+  const onDelete = (id: string): void => {
+    if (busyId != null) return;
+    setBusyId(id);
+    void deleteEntry(id)
+      .then(() => {
+        setEntries((prev) => prev?.filter((e) => e.id !== id) ?? null);
+        setTotal((n) => Math.max(0, n - 1));
+        setExpandedId((cur) => (cur === id ? null : cur));
+      })
+      .catch(() => setErrLine(t("cliphist.deleteFailed")))
+      .finally(() => setBusyId(null));
+  };
+
+  /// 确 定(置顶,当前页同语义):成功 toast + 整单重拉(条目已翻新到
+  /// 顶)+收起展开+回顶;败→底缝内联错误行。
+  const onConfirm = (id: string): void => {
+    if (busyId != null) return;
+    setBusyId(id);
+    void confirmEntry(id)
+      .then(() => {
+        setToast(t("cliphist.confirmed"));
+        return reload();
+      })
+      .then(() => {
+        setExpandedId(null);
+        listRef.current?.scrollTo({ top: 0 });
+      })
+      .catch(() => setErrLine(t("cliphist.confirmFailed")))
+      .finally(() => setBusyId(null));
+  };
+
+  // ---- 工具条(chips + 搜索;全分态常驻)----
+  const chipLabels: Record<ClipFilter, string> = {
+    all: t("cliphist.filterAll"),
+    text: t("cliphist.filterText"),
+    files: t("cliphist.filterFiles"),
+  };
+  const toolbar = (
+    <div style={toolStyle}>
+      {(["all", "text", "files"] as const).map((f) => (
+        <button
+          key={f}
+          type="button"
+          style={chip === f ? chipActiveStyle : chipBaseStyle}
+          aria-pressed={chip === f}
+          onClick={() => setChip(f)}
+        >
+          {chipLabels[f]}
+        </button>
+      ))}
+      <input
+        style={searchStyle}
+        value={qInput}
+        placeholder={t("cliphist.searchPlaceholder")}
+        aria-label={t("cliphist.searchPlaceholder")}
+        onChange={(e) => setQInput(e.target.value)}
+      />
+    </div>
+  );
+
+  // ---- 分态渲染:首拉错误 / 首拉中 / 过滤后空 ----
+  if (loadFailed) {
+    return (
+      <div style={rootStyle}>
+        {toolbar}
+        <div style={centerStyle}>
+          <div style={mutedTextStyle}>{t("cliphist.loadFailed")}</div>
+          <button type="button" style={retryBtnStyle} onClick={() => void reload()}>
+            {t("common.retry")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (entries == null || groups == null) {
+    return (
+      <div style={rootStyle}>
+        {toolbar}
+        <div style={centerStyle}>
+          <div style={mutedTextStyle}>{t("cliphist.loading")}</div>
+        </div>
+      </div>
+    );
+  }
+  if (visible != null && visible.length === 0) {
+    // 空态分词:史内无条目 vs 过滤/搜索无命中;命中可能在未装载深处时
+    // 自动续载在场(仍显示加载中,见上 effect)。
+    const noneYet = total === 0;
+    const stillHunting = !exhausted && entries.length < total;
+    return (
+      <div style={rootStyle}>
+        {toolbar}
+        <div style={centerStyle}>
+          <div style={emptyStyle}>
+            {noneYet
+              ? t("cliphist.empty")
+              : stillHunting
+                ? t("cliphist.loading")
+                : t("cliphist.noMatch")}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={rootStyle}>
+      {toolbar}
+      <div style={scrollStyle} ref={listRef} onScroll={onScroll}>
+        <div style={rowsWrapStyle}>
+          {groups.map((g) => (
+            <div key={g.label}>
+              <div style={dayHeadStyle}>{g.label}</div>
+              {g.entries.map((e) => (
+                <HistoryRow
+                  key={e.id}
+                  entry={e}
+                  now={now}
+                  deviceName={nameById.get(e.last_device) ?? e.last_device}
+                  dotColor={colorById.get(e.last_device) ?? "var(--muted)"}
+                  expanded={expandedId === e.id}
+                  hovered={hoverId === e.id}
+                  busy={busyId != null}
+                  onToggle={onToggle}
+                  onHover={onHover}
+                  onDelete={onDelete}
+                  onConfirm={onConfirm}
+                />
+              ))}
+            </div>
+          ))}
+        </div>
+        {entries.length > 0 &&
+          (errLine != null ? (
+            <div style={footErrStyle} role="alert">
+              {errLine}
+            </div>
+          ) : (
+            <div style={footStyle}>
+              {t("cliphist.loaded", { loaded: entries.length, total })}
+            </div>
+          ))}
+      </div>
+      {toast != null && (
+        <div role="status" style={toastStyle}>
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

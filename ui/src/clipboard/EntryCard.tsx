@@ -11,6 +11,8 @@
 /// 已放行),取失败/缺位 → 类型淡染占位方块(fileTypeTintKey →
 /// --icon-tint-* color-mix 淡底 + IcFileTyped 页形,App.css color-mix 同炉;
 /// generic 无专属 token,回退页缘色,icons.tsx TINT_FILL 同款裁定)。
+/// 缩略格机件(ThumbTile/TintedTile,含会话级缩略图缓存)Task 13 起
+/// 导出供历史页展开行复用——本体零行为改动。
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 
 import { IcFileTyped, type IconTintKey } from "../components/icons";
@@ -225,7 +227,8 @@ const peekStyle: CSSProperties = {
 // ---------- 子件 ----------
 
 /// 占位方块(缩略图缺位/缺图):对应文件类型淡染底 + 角标页形。
-function TintedTile({ name }: { name: string }) {
+/// export 仅面扩(HistoryPage 展开行懒缩略格复用,零行为改动)。
+export function TintedTile({ name }: { name: string }) {
   const tint = fileTypeTintKey(name, false);
   return (
     <span
@@ -241,7 +244,8 @@ function TintedTile({ name }: { name: string }) {
 }
 
 /// 单格缩略图:得图出图,缺图落类型淡染占位方块。
-function ThumbTile({ id, index, name }: { id: string; index: number; name: string }) {
+/// export 仅面扩(HistoryPage 展开行文件清单复用,零行为改动)。
+export function ThumbTile({ id, index, name }: { id: string; index: number; name: string }) {
   const url = useThumb(id, index);
   if (url != null) {
     return (

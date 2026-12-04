@@ -1,10 +1,11 @@
-/// 剪切板 UI 纯逻辑(V4-2 Task 12):当前页叠卡的全部派生面收口在此,
-/// UI(CurrentPage/EntryCard)只渲染不派生。zh 文案单源于本文件
+/// 剪切板 UI 纯逻辑(V4-2 Task 12 起库;Task 13 增历史页派生面):
+/// 当前页叠卡 + 历史页过滤/按天分组的全部派生面收口在此,UI(CurrentPage/
+/// EntryCard/HistoryPage)只渲染不派生。zh 文案单源于本文件
 /// (filetype.ts 同款裁定:纯函数直接出 zh,单测钉死),组件级按钮/提示
 /// 文案仍走 i18n。设备徽章点色/名不走本文件:点色=产品钦定 64 色板
 /// (lib/favorites.ts deviceColorMap,spec §13.4),名=devices 快照,
-/// 由 CurrentPage 装配后下发。
-import type { WireEntry } from "./clipboardwire";
+/// 由页面装配后下发。
+import type { ClipFilter, WireEntry } from "./clipboardwire";
 
 // ---------- 当前页叠卡投影 ----------
 
@@ -98,4 +99,82 @@ export function entrySubtitle(e: WireEntry): string {
     return `${base}(已收录 ${e.files.length}/共 ${e.truncated_total})`;
   }
   return base;
+}
+
+// ---------- 历史页派生面(V4-2 Task 13) ----------
+
+/// 历史页过滤(纯函数,镜像 daemon api.rs clipboard_filter_entries 语义,
+/// 单测钉死):filter 选 kind(单选闸);q 不区分大小写子串——文字条目对
+/// text 内容、文件条目对任一文件名(路径不参与,与 daemon 同裁定);空 q
+/// 只过 kind 不过文本;q 不 trim(空白串按字面子串,daemon 同语义)。两闸
+/// 取交(kind 先行,q 后行)。返回过滤后的新数组,入参序保持、入参不动。
+///
+/// **调用方注意(HistoryPage 钉面)**:q 臂只在 q 为空时等价于「不过滤」;
+/// q 非空时应交给 daemon 侧搜(daemon 对**全文**匹配,本函数对 list 页的
+/// 4 KiB 预览匹配——对截断条目重复套 q 会把命中落在预览帽之外的条目错杀),
+/// HistoryPage 故意以 q="" 调用本函数,q 全走 daemon(组件内已注)。
+export function filterEntries(
+  entries: WireEntry[],
+  filter: ClipFilter,
+  q: string,
+): WireEntry[] {
+  const byKind = entries.filter((e) =>
+    filter === "all" ? true : filter === "text" ? e.kind === "text" : e.kind === "files",
+  );
+  if (q === "") return byKind;
+  const needle = q.toLowerCase();
+  return byKind.filter((e) => {
+    if (e.kind === "text") return (e.text ?? "").toLowerCase().includes(needle);
+    return e.files.some((f) => f.name.toLowerCase().includes(needle));
+  });
+}
+
+/// 历史页按天分组(纯函数,单测钉死):本地时区日历日桶。组标签——本地
+/// 日历今天 → 「今天」、日历昨天 → 「昨天」、更早 → 「YYYY-MM-DD」(补零,
+/// 与 relTime 末档同拼装)。**昨天判定与 relTime 昨天 band 同一算形**:
+/// `new Date(now - DAY_MS)` 的日历日(24h 回退取日历分量,非严格本地午夜
+/// 减法)——两处共用同一语义,跨午夜边界行为一致。组序=日历日倒序(最新
+/// 日在前,与 daemon 降序列表同向,乱序入参不漂);空桶不出现;组内条目
+/// 保持入参序(不重排)。
+///
+/// 与 relTime 的分工:relTime 前 3 档(刚刚/分钟/小时)是时长语义,可跨
+/// 日历日(<24h 优先);分组只看日历日——昨日深夜条目次日晨看,relTime
+/// 显示「N 小时前」但归「昨天」组,两者各有其面不互改。
+export function groupByDay(
+  entries: WireEntry[],
+  now: number,
+): { label: string; entries: WireEntry[] }[] {
+  const today = new Date(now);
+  const yesterday = new Date(now - DAY_MS);
+  const dayNum = (d: Date): number =>
+    d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+  const sameDay = (a: Date, b: Date): boolean =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  const buckets = new Map<string, { key: number; label: string; entries: WireEntry[] }>();
+  for (const e of entries) {
+    const d = new Date(e.last_copied_ms);
+    let label: string;
+    let key: number;
+    if (sameDay(d, today)) {
+      label = "今天";
+      key = dayNum(today);
+    } else if (sameDay(d, yesterday)) {
+      label = "昨天";
+      key = dayNum(yesterday);
+    } else {
+      label = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      key = dayNum(d);
+    }
+    let bucket = buckets.get(label);
+    if (bucket == null) {
+      bucket = { key, label, entries: [] };
+      buckets.set(label, bucket);
+    }
+    bucket.entries.push(e);
+  }
+  return [...buckets.values()]
+    .sort((a, b) => b.key - a.key)
+    .map(({ label, entries }) => ({ label, entries }));
 }
