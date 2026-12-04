@@ -29,8 +29,11 @@
 //! 不可见——对端根列表只出 visible 条目);`preview_open`/`preview_close`
 //! 为预览回环面(V4-1 T4):文件标识换短时回环句柄 + 127.0.0.1 口凭据
 //! (仅本机 UI 消费;handle 引用计数/60s 空闲兜底回收,见 preview::handles);
-//! `clipboard.*` 为超级剪切板面(V4-2 T7,七臂):list(双页投影/过滤/
-//! 分页)/thumb(b64)/confirm(确定=粘贴+置顶:翻 last_* max-wins + 对端
+//! `clipboard.*` 为超级剪切板面(V4-2 T7 起七臂,T8 评审裁定加 **get**
+//! 臂):list(双页投影/过滤/分页;**text 预览帽**——4 KiB 字节面字符边
+//! 界切,截断附 `text_truncated:true`)/get(条目全文 JSON——text 完整
+//! 无帽,文件条目 files 全列 ≤64;UI 展开行经本臂取全文)/thumb(b64)
+//! /confirm(确定=粘贴+置顶:翻 last_* max-wins + 对端
 //! 增量推 + event.clipboard_changed;粘贴动作沿 clipwin 命令缝
 //! clipboard::cmd,Task 9 消费)/delete(墓碑+广播)/import(pending 形态,
 //! 真读取 Task 9 接线)/capture_get|set(自动捕获开关,settings 默认关,
@@ -172,6 +175,7 @@ impl Dispatcher for ApiDispatcher {
                 "preview_open" => preview_open(&state, params).await,
                 "preview_close" => preview_close(&state, params).await,
                 "clipboard.list" => clipboard_list(&state, params).await,
+                "clipboard.get" => clipboard_get(&state, params).await,
                 "clipboard.thumb" => clipboard_thumb(&state, params).await,
                 "clipboard.confirm" => clipboard_confirm(&state, params).await,
                 "clipboard.delete" => clipboard_delete(&state, params).await,
@@ -2190,11 +2194,12 @@ fn clipboard_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 条目 JSON 投影(纯函数):id/kind/chars/files[{name,size}]/total_size/
-/// origin_device/last_device/last_copied_ms/thumbs_n 恒在;text 仅文字条目
-/// (文件条目整键缺省,kind 已判别);truncated_total 仅截断时(未截断整键
-/// 缺省,与 dir_entry children 同 optional 语义)。键序走 serde_json Value
-/// 字母序(与 contract golden 同一实现序列化)。
+/// 条目 JSON 投影(**全文形态**,clipboard.get 臂形态):id/kind/chars/
+/// files[{name,size}]/total_size/origin_device/last_device/last_copied_ms/
+/// thumbs_n 恒在;text 仅文字条目且**完整无帽**(文件条目整键缺省,kind
+/// 已判别);truncated_total 仅截断时(未截断整键缺省,与 dir_entry
+/// children 同 optional 语义)。键序走 serde_json Value 字母序(与
+/// contract golden 同一实现序列化)。
 fn clipboard_entry_json(e: &ClipEntry) -> Value {
     let mut v = json!({
         "id": e.id,
@@ -2216,6 +2221,40 @@ fn clipboard_entry_json(e: &ClipEntry) -> Value {
     }
     if let Some(t) = e.truncated_total {
         v["truncated_total"] = json!(t);
+    }
+    v
+}
+
+/// list 页 text 预览帽(4 KiB,**字节面**):超帽在字符边界切(不劈
+/// UTF-8 多字节),截断附 `text_truncated:true`。list 是列表行/卡片预览
+/// 面,巨型文字整段入行既拖 IPC 又拖渲染;展开行的全文经 clipboard.get
+/// 取(控制器裁定,T8)。
+const CLIP_TEXT_PREVIEW_BYTES: usize = 4096;
+
+/// 预览切面:(前缀, 是否截断)。恰帽/帽内原样(false);超帽取前
+/// 4096 字节的字符边界收缩位(true)。
+fn clip_text_preview(text: &str) -> (&str, bool) {
+    if text.len() <= CLIP_TEXT_PREVIEW_BYTES {
+        return (text, false);
+    }
+    let mut cut = CLIP_TEXT_PREVIEW_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (&text[..cut], true)
+}
+
+/// 条目 JSON 投影(list 页形态):全文投影 + text 预览帽(仅文字条目;
+/// 截断附 text_truncated 键,未截断整键缺省——truncated_total 同 optional
+/// 语义)。
+fn clipboard_entry_list_json(e: &ClipEntry) -> Value {
+    let mut v = clipboard_entry_json(e);
+    if !e.is_files {
+        let (preview, cut) = clip_text_preview(&e.text);
+        v["text"] = json!(preview);
+        if cut {
+            v["text_truncated"] = json!(true);
+        }
     }
     v
 }
@@ -2277,9 +2316,21 @@ async fn clipboard_list(state: &Arc<DaemonState>, params: Value) -> Result<Value
         // 非负)钳到 usize::MAX = 全跳,语义仍是空窗
         .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         .take(usize::try_from(limit).unwrap_or(CLIP_LIST_LIMIT_CAP as usize))
-        .map(|e| clipboard_entry_json(&e))
+        .map(|e| clipboard_entry_list_json(&e))
         .collect();
     Ok(json!({ "entries": entries_page, "total": total }))
+}
+
+/// `clipboard.get {id}` → 条目全文 JSON(text 完整无预览帽;文件条目与
+/// list 同形,files 全列 ≤64)。list 页 text 有 4 KiB 预览帽(UI 展开行
+/// 经本臂取全文,控制器裁定 T8)。未知 id = 业务错(状态相关,非参数错)。
+async fn clipboard_get(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let entry = state
+        .clipboard()
+        .get(&id)
+        .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
+    Ok(clipboard_entry_json(&entry))
 }
 
 /// `clipboard.thumb {id, index}` → `{jpeg_b64}`。index 须落在条目缩略图
@@ -2297,7 +2348,10 @@ async fn clipboard_thumb(state: &Arc<DaemonState>, params: Value) -> Result<Valu
     let entry = store.get(&id).ok_or_else(|| {
         RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}"))
     })?;
-    let r = entry.thumbs.get(index as usize).ok_or_else(|| {
+    // u64 → usize 一致性(T8 评审携带;32 位目标下巨下标即参数错,不截断)
+    let index =
+        usize::try_from(index).map_err(|_| RpcError::new(ERR_INVALID_PARAMS, "非法参数: index"))?;
+    let r = entry.thumbs.get(index).ok_or_else(|| {
         RpcError::new(ERR_BUSINESS, format!("缩略图下标越界: {index}"))
     })?;
     let bytes = store.thumb_bytes(r).ok_or_else(|| {
@@ -2800,10 +2854,11 @@ mod tests {
         }
     }
 
-    /// 条目 JSON 形状(键面/可选键语义):文字条目带 text、无
-    /// truncated_total;文件条目带 truncated_total、text 整键缺省;files
-    /// 元素恰 {name,size};键名 snake_case(UI/契约面)。serde_json Value
-    /// 键序字母序,与 contract golden 同一实现序列化。
+    /// 条目 JSON 形状(键面/可选键语义;**全文投影** = clipboard.get 臂
+    /// 形态):文字条目带 text(完整)、无 truncated_total;文件条目带
+    /// truncated_total、text 整键缺省;files 元素恰 {name,size};键名
+    /// snake_case(UI/契约面)。serde_json Value 键序字母序,与 contract
+    /// golden 同一实现序列化。
     #[test]
     fn clipboard_entry_json_shapes() {
         let t = clip_text("契约 Hello", 42, "dev-a");
@@ -2860,6 +2915,50 @@ mod tests {
             }),
             "文件条目形状(text 整键缺省): {v}"
         );
+    }
+
+    /// list 预览帽(T8 评审裁定,4 KiB 字节面):短文原样无标记键;恰
+    /// 4096 字节不截;超帽字符边界切 + text_truncated:true(多字节不劈
+    /// ——切点收缩到边界);文件条目整键不受影响;get 投影(全文)不戴帽。
+    #[test]
+    fn clipboard_list_text_preview_cap() {
+        // 短文:list = 全文,无 text_truncated 键
+        let short = clip_text("契约 Hello", 42, "dev-a");
+        let v = clipboard_entry_list_json(&short);
+        assert_eq!(v["text"], json!("契约 Hello"));
+        assert!(v.get("text_truncated").is_none(), "未截断整键缺省");
+        // 恰帽(4096 ASCII 字节):不截
+        let exact = clip_text(&"a".repeat(CLIP_TEXT_PREVIEW_BYTES), 1, "dev-a");
+        let v = clipboard_entry_list_json(&exact);
+        assert_eq!(v["text"].as_str().map(str::len), Some(CLIP_TEXT_PREVIEW_BYTES));
+        assert!(v.get("text_truncated").is_none(), "恰帽不截");
+        // 超帽(4097 ASCII):切 4096 + 标记
+        let over = clip_text(&"a".repeat(CLIP_TEXT_PREVIEW_BYTES + 1), 1, "dev-a");
+        let v = clipboard_entry_list_json(&over);
+        assert_eq!(v["text"].as_str().map(str::len), Some(CLIP_TEXT_PREVIEW_BYTES));
+        assert_eq!(v["text_truncated"], json!(true));
+        // 多字节边界:3 字节汉字排满切点附近——切点必须落在字符边界
+        // (4096 = 1365×3 + 1 → 收缩到 4095 = 恰 1365 个整字)
+        let mb = "\u{6587}".repeat(2000); // 6000 字节
+        let v = clipboard_entry_list_json(&clip_text(&mb, 1, "dev-a"));
+        let preview = v["text"].as_str().unwrap();
+        assert!(preview.len() < CLIP_TEXT_PREVIEW_BYTES, "切点收缩: {}", preview.len());
+        assert_eq!(preview.len() % 3, 0, "整字边界: {}", preview.len());
+        assert_eq!(preview, "\u{6587}".repeat(1365), "4095 字节 = 1365 整字");
+        assert_eq!(v["text_truncated"], json!(true));
+        // get 投影(全文形态)对同条目不截、无标记键
+        let g = clipboard_entry_json(&clip_text(&mb, 1, "dev-a"));
+        assert_eq!(g["text"].as_str().map(str::len), Some(6000));
+        assert!(g.get("text_truncated").is_none());
+        // 文件条目:list 投影不进 text 预览面(text 整键缺省保持)
+        let f = ClipEntry {
+            id: "f".into(),
+            is_files: true,
+            ..clip_text("ignored", 1, "dev-a")
+        };
+        let v = clipboard_entry_list_json(&f);
+        assert!(v.get("text").is_none());
+        assert!(v.get("text_truncated").is_none());
     }
 
     /// current 投影:每 last_device 恰一条(最新;输入降序时首见即最新,

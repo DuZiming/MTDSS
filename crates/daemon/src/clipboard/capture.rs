@@ -11,8 +11,9 @@
 //!   时 `truncated_total = Some(post-filter 真实总数)`;前 ≤
 //!   [`THUMBS_PER_ENTRY`] 张图片类文件(扩展名表)生缩略图。
 //! - [`remote_thumbs`]:in-Synshu 远端复制(Task 10 接线)的对端缩略图拉
-//!   取——镜像 preview 的 ThumbRequest 发起缝([`CtrlPool::preview_thumb`])
-//!   ,至多 4 路径,错误/空字节跳过该张(少于 4 张合法);纯传输面,零
+//!   取——镜像 preview 的 ThumbRequest 发起缝
+//!   ([`CtrlPool::preview_thumb`](crate::ctrl::CtrlPool::preview_thumb)),
+//!   至多 4 路径,错误/空字节跳过该张(少于 4 张合法);纯传输面,零
 //!   store 写。
 //!
 //! ## 缩略图预算(by construction,不靠运气)
@@ -30,7 +31,7 @@
 //! 核心收 id/total_size/排序/缩略图预算/store 落 blob(注入 store,零
 //! 文件系统/COM 触碰),测试以合成缩略图字节直驱;包装只做存在性过滤、
 //! 元数据读取与本机缩略图生成。**拆分原因**:本机缩略图后端是平台缝——
-//! Windows 走 Shell COM([`thumb_win::shell_thumbnail`],覆盖图片/视频/
+//! Windows 走 Shell COM(`thumb_win::shell_thumbnail`,覆盖图片/视频/
 //! PDF/HEIC),非 Windows 走 image 解码;COM 面不适合作单测断言(实机
 //! 冒烟波覆盖,preview/thumb*.rs 既有 COM 行为测试同口径),核心的预算
 //! 与 id 语义才是本任务的契约,必须可直驱。

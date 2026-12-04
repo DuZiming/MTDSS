@@ -150,6 +150,15 @@ const CLIP_DEV_B: &str = "dev-乙机";
 const CLIP_TS_A: u64 = 1_760_000_000_000;
 const CLIP_TS_B: u64 = 1_760_000_050_000;
 const CLIP_TS_FILE: u64 = 1_760_000_100_000;
+/// 长文样本时刻(比 CLIP_TS_A 旧 1s:current 页 dev-甲机 取 text-a,
+/// 长文不进卡——current golden 不因本样本漂移;仅 history 页在列)。
+const CLIP_TS_BIG: u64 = CLIP_TS_A - 1_000;
+/// list text 预览帽(T8 评审裁定)的固定样本:5013 字节(13 + 5000)>帽
+/// 4096。q 过滤词「契约文本」不命中本样本(「契约长文」)——既有 q golden
+/// 不漂移。id 随文(clip_text_id),get 臂回全文(5013 字节)钉「无帽」。
+fn clip_big_text() -> String {
+    format!("{}{}", "契约长文:", "x".repeat(5000))
+}
 const CLIP_FILE_NAME: &str = "样本.png";
 const CLIP_FILE_PATH: &str = "C:\\契约\\样本.png";
 const CLIP_FILE_SIZE: u64 = 4096;
@@ -521,10 +530,13 @@ fn preset_home(home: &Path, self_id: &str) {
 
     // ---- V4-2 T7 剪切板预置:clipboard.json + 缩略图 blob ----
     // 两条文字条目(两设备)+ 一条带缩略图与 truncated_total 的文件条目 +
-    // 一条悬挂缩略图引用(ghost blob 不落盘)的条目——「缩略图缺席」错误
-    // 契约的原料。store::load 不轮换(写路径收口),超龄时标原样入内存。
+    // 一条 >4 KiB 长文(T8 list 预览帽/get 全文臂契约的原料)+ 一条悬挂
+    // 缩略图引用(ghost blob 不落盘)的条目——「缩略图缺席」错误契约的
+    // 原料。store::load 不轮换(写路径收口),超龄时标原样入内存。
     let id_a = clip_text_id(CLIP_TEXT_A);
     let id_b = clip_text_id(CLIP_TEXT_B);
+    let big_text = clip_big_text();
+    let id_big = clip_text_id(&big_text);
     let files_b = vec![serde_json::json!({
         "path": CLIP_FILE_PATH,
         "name": CLIP_FILE_NAME,
@@ -554,6 +566,12 @@ fn preset_home(home: &Path, self_id: &str) {
                 "text": CLIP_TEXT_A, "chars": CLIP_TEXT_A.chars().count(),
                 "originDevice": CLIP_DEV_A, "lastDevice": CLIP_DEV_A,
                 "lastCopiedMs": CLIP_TS_A, "originMs": CLIP_TS_A,
+            },
+            {
+                "id": id_big, "isFiles": false,
+                "text": big_text, "chars": big_text.chars().count(),
+                "originDevice": CLIP_DEV_A, "lastDevice": CLIP_DEV_A,
+                "lastCopiedMs": CLIP_TS_BIG, "originMs": CLIP_TS_BIG,
             },
         ],
         "tombstones": [],
@@ -1315,10 +1333,14 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     // 预置态 id(与 preset_home 同源;golden 断言与帧共用):
     let id_a = clip_text_id(CLIP_TEXT_A);
     let id_b = clip_text_id(CLIP_TEXT_B);
+    let id_big = clip_text_id(&clip_big_text());
     let id_file = clip_files_id(CLIP_DEV_B, CLIP_FILE_PATH, CLIP_FILE_SIZE, CLIP_FILE_MTIME);
 
-    // 历史页:预置三条按 last_copied_ms 降序(文件条目 > text-b > text-a);
-    // 键序走 serde_json Value 字母序(daemon 侧同实现,逐字节可比)。
+    // 历史页:预置四条按 last_copied_ms 降序(文件条目 > text-b > text-a >
+    // 长文);键序走 serde_json Value 字母序(daemon 侧同实现,逐字节可比)。
+    // 长文条目钉 list 预览帽契约(T8 评审裁定):text = 前 4096 字节
+    // (「契约长文:」13 字节 + 4083 个 x,恰在字符边界)+ 截断标记键。
+    let big_text = clip_big_text();
     let (req, resp) = c
         .rpc(
             "clipboard.list",
@@ -1326,15 +1348,25 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
         )
         .await;
     let r = parse_result(&resp);
-    assert_eq!(r["total"], 3, "预置三条: {r}");
-    assert_eq!(r["entries"].as_array().map(Vec::len), Some(3));
+    assert_eq!(r["total"], 4, "预置四条: {r}");
+    assert_eq!(r["entries"].as_array().map(Vec::len), Some(4));
     assert_eq!(r["entries"][0]["id"], id_file);
     assert_eq!(r["entries"][0]["kind"], "files");
     assert_eq!(r["entries"][0]["truncated_total"], CLIP_TRUNCATED_TOTAL);
     assert_eq!(r["entries"][1]["id"], id_b, "text-b 次新");
     assert_eq!(r["entries"][1]["kind"], "text");
     assert!(r["entries"][1].get("truncated_total").is_none(), "未截断缺省: {r}");
+    assert!(r["entries"][1].get("text_truncated").is_none(), "短文无预览截断键: {r}");
     assert_eq!(r["entries"][2]["id"], id_a);
+    assert_eq!(r["entries"][3]["id"], id_big, "长文殿后(最旧)");
+    assert_eq!(r["entries"][3]["text_truncated"], json!(true), "预览帽截断标记: {r}");
+    let preview_text = r["entries"][3]["text"].as_str().expect("预览 text 在场");
+    assert_eq!(preview_text.len(), 4096, "list 页 text 恰前 4096 字节");
+    assert_eq!(
+        preview_text,
+        format!("{}{}", "契约长文:", "x".repeat(4096 - 13)),
+        "切点在字符边界(帽内完整字节,无半字)"
+    );
     put(&mut g, "clipboard.list.history", req, resp);
 
     // 当前页:每 last_device 最新一条投影(dev-乙机=文件条目,dev-甲机=
@@ -1365,8 +1397,8 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     assert_eq!(r["entries"][1]["id"], id_a);
     put(&mut g, "clipboard.list.q", req, resp);
 
-    // 过滤 + 分页:filter=text 收两条,offset=1 limit=1 取第二条(text-a);
-    // total = 过滤后计数(分页不减)。
+    // 过滤 + 分页:filter=text 收三条(text-b/text-a/长文),offset=1
+    // limit=1 取第二条(text-a);total = 过滤后计数(分页不减)。
     let (req, resp) = c
         .rpc(
             "clipboard.list",
@@ -1374,7 +1406,7 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
         )
         .await;
     let r = parse_result(&resp);
-    assert_eq!(r["total"], 2, "total 为过滤后计数: {r}");
+    assert_eq!(r["total"], 3, "total 为过滤后计数: {r}");
     assert_eq!(r["entries"].as_array().map(Vec::len), Some(1));
     assert_eq!(r["entries"][0]["id"], id_a, "窗口取过滤序第 2 条");
     put(&mut g, "clipboard.list.page", req, resp);
@@ -1400,6 +1432,33 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     assert_eq!(code, 1, "缩略图缺席是业务错误");
     assert_eq!(msg, "缩略图缺席", "文案钉死(UI 回退判据)");
     put(&mut g, "clipboard.thumb.missing", req, resp);
+
+    // get(T8 评审裁定):全文臂——长文条目回完整 text(5013 字节,无
+    // text_truncated 键;list 预览帽只作用于 list 页);文件条目与 list
+    // 同形(files 全列);未知 id = 业务错。时点在 confirm/delete 之前
+    // (写路径轮换会把超龄条目退役,见 fixture 注)。
+    let (req, resp) = c.rpc("clipboard.get", json!({ "id": id_big })).await;
+    let r = parse_result(&resp);
+    assert_eq!(r["text"], json!(big_text), "get 回完整全文(无预览帽)");
+    assert_eq!(r["text"].as_str().map(str::len), Some(5013));
+    assert!(r.get("text_truncated").is_none(), "get 无预览截断键");
+    assert_eq!(r["kind"], "text");
+    assert_eq!(r["chars"], big_text.chars().count());
+    put(&mut g, "clipboard.get", req, resp);
+
+    let (req, resp) = c.rpc("clipboard.get", json!({ "id": id_file })).await;
+    let r = parse_result(&resp);
+    assert_eq!(r["kind"], "files");
+    assert!(r.get("text").is_none(), "文件条目 text 整键缺省");
+    assert_eq!(r["files"][0]["name"], CLIP_FILE_NAME);
+    assert_eq!(r["files"][0]["size"], CLIP_FILE_SIZE);
+    put(&mut g, "clipboard.get.files", req, resp);
+
+    let (req, resp) = c.rpc("clipboard.get", json!({ "id": "不存在的 id" })).await;
+    let (code, msg) = parse_error(&resp);
+    assert_eq!(code, 1, "未知 id 是业务错误");
+    assert_eq!(msg, "条目不存在: 不存在的 id");
+    put(&mut g, "clipboard.get.missing", req, resp);
 
     // import(手动导入):daemon 侧本波为「测试注入缝」形态——命令入
     // clipwin 缝,真读取 Task 9 接线;响应恒 pending 形态。

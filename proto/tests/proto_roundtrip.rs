@@ -429,7 +429,7 @@ fn clipboard_roundtrip() {
             chars: 5,
             files: vec![],
             thumbs: vec![],
-            total_size: 15,
+            total_size: 13, // UTF-8 字节面(4 中文×3 + 1 空格;T8 评审携带订正)
             origin_device: "dev-a".into(),
             last_device: "dev-a".into(),
             last_copied_ms: 1_760_000_300_000,

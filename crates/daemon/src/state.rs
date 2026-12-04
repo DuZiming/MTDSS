@@ -538,9 +538,11 @@ impl DaemonState {
         self.settings.lock().unwrap().clipboard_capture
     }
 
-    /// 设置剪切板自动捕获:仅持久化(先落盘后翻内存,set_update_install
-    /// 同款写序)。监听挂/摘的 clipwin 通知不在本方法——api 臂在成功返回
-    /// 后沿命令通道发 Listen(纯持久化失败即不发,开关与监听不劈叉)。
+    /// 设置剪切板自动捕获:仅持久化(先翻内存后落盘,set_update_install
+    /// 同款写序——落盘失败内存已翻,读面即时生效;开关可重入,重启读盘
+    /// 回旧值,无危害半程态)。监听挂/摘的 clipwin 通知不在本方法——api
+    /// 臂在成功返回后沿命令通道发 Listen(纯持久化失败即不发,开关与监
+    /// 听不劈叉)。
     pub(crate) fn set_clipboard_capture(&self, enabled: bool) -> Result<()> {
         let mut settings = self.settings.lock().unwrap();
         settings.clipboard_capture = enabled;

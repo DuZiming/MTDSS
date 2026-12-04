@@ -1,8 +1,10 @@
-//! 剪切板 IPC 七臂行为测试(V4-2 T7,daemon_basic 同款:进程内单 daemon
-//! + IpcClient,离线稳态——七臂全部纯本地面,不涉 ctrl/信令):
+//! 剪切板 IPC 面行为测试(V4-2 T7 七臂 + T8 评审裁定的 get 臂,daemon_basic
+//! 同款:进程内单 daemon + IpcClient,离线稳态——各臂纯本地面,不涉
+//! ctrl/信令):
 //! - list:空仓双页、降序、current 每 last_device 最新投影、filter/q
 //!   (不区分大小写子串)、offset/limit 分页(total=过滤后计数)、参数
-//!   校验 -32602;
+//!   校验 -32602;text 预览帽(4 KiB 字节面字符边界切 + text_truncated);
+//! - get:全文臂(text 完整无帽;文件条目与 list 同形;未知 id 业务错);
 //! - thumb:b64 往返、越界/缺 blob/未知 id 的业务错误;
 //! - confirm:置顶语义——同文不重复、last_device/last_copied_ms 翻新、
 //!   event.clipboard_changed 广播、未知 id 业务错误;
@@ -347,6 +349,68 @@ async fn import_returns_pending_shape() {
         json!({ "entry_id": Value::Null, "pending": true }),
         "本波 pending 形态(真读取 Task 9 接线)"
     );
+    daemon.shutdown().await.unwrap();
+}
+
+/// get 臂(T8 评审裁定)+ list 预览帽联动:短文 list=get 同文;长文
+/// (>4 KiB)list 页 text 截到 4096 字节(字符边界)+ text_truncated
+/// 标记,get 臂回完整全文无标记键;未知 id 业务错误。
+#[tokio::test]
+async fn get_returns_full_text_and_list_previews_cap() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+
+    // 短文:list 与 get 同文(无标记键)
+    let id_short = inject_text(&daemon, "契约短文", now_ms(), "dev-a");
+    let r = clip_list(&c, "history", "text", "", 0, 60).await;
+    let card = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == json!(id_short))
+        .unwrap();
+    assert_eq!(card["text"], json!("契约短文"));
+    assert!(card.get("text_truncated").is_none());
+
+    // 长文(13 + 5000 = 5013 字节 > 帽 4096;13 字节前缀 + x 序,切点落边界)
+    let big = format!("{}{}", "契约长文:", "x".repeat(5000));
+    let id_big = inject_text(&daemon, &big, now_ms(), "dev-a");
+    let r = clip_list(&c, "history", "text", "", 0, 60).await;
+    let card = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == json!(id_big))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        card["text"].as_str().map(str::len),
+        Some(4096),
+        "list 页 text 恰前 4096 字节: {}",
+        card["text"].as_str().unwrap().len()
+    );
+    assert_eq!(card["text"], json!(format!("{}{}", "契约长文:", "x".repeat(4083))));
+    assert_eq!(card["text_truncated"], json!(true));
+
+    // get:全文 5013 字节,无截断键
+    let full = call(&c, "clipboard.get", json!({ "id": id_big })).await.unwrap();
+    assert_eq!(full["text"], json!(big), "get 回完整全文");
+    assert_eq!(full["text"].as_str().map(str::len), Some(5013));
+    assert!(full.get("text_truncated").is_none(), "get 无预览截断键");
+
+    // 文件条目 get:与 list 同形(无 text 键)
+    let id_file = inject_file(&daemon, "样本.png", now_ms(), "dev-a", b"jpeg");
+    let full = call(&c, "clipboard.get", json!({ "id": id_file })).await.unwrap();
+    assert_eq!(full["kind"], "files");
+    assert!(full.get("text").is_none());
+    assert_eq!(full["files"][0]["name"], json!("样本.png"));
+
+    // 未知 id 业务错误
+    let e = call(&c, "clipboard.get", json!({ "id": "不存在" })).await.unwrap_err();
+    assert_eq!(e.code, 1);
+    assert_eq!(e.message, "条目不存在: 不存在");
+
     daemon.shutdown().await.unwrap();
 }
 

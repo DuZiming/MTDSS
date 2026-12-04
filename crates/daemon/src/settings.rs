@@ -27,7 +27,7 @@ fn default_true() -> bool {
 /// Default 手写即 D8 默认面:autostart=false、recv_dir=None、
 /// update_auto_check=true(检查默认开)、update_auto_install=false(安装
 /// 默认关)、V4-2 T7 clipboard_capture=false(spec §1#12 自动捕获默认
-/// 关))。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
+/// 关)。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
 /// 只写一处,不因派生 Default 的 bool 零值把检查默认翻成关)。
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
