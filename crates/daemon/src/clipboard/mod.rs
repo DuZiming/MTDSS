@@ -1,8 +1,7 @@
 //! 剪切板(V4-2 超级剪切板):条目模型、合并规则与本地存储。
 //!
 //! 本模块汇出三面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
-//! 转换、常量)、[`merge`](T4:合并规则/轮换/digest 折叠;当前为 store
-//! 先行的最小桩,Task 4 落地完整实现与测试)、[`store`](T3:内存权威 +
+//! 转换、常量)、[`merge`](T4:合并规则/轮换/digest 折叠哈希)、[`store`](T3:内存权威 +
 //! 250ms 去抖原子写 + 轮换/保险丝 + blob)。同步编排(serve/sync)归后
 //! 续任务。
 //!
@@ -11,7 +10,6 @@
 //! 哈希、proto 转换面在 crate 内尚无消费点,`store` 的方法消费面同起于
 //! Task 5 接线——各自 `#[allow]` 上注明接线任务,到任务即摘。
 
-// 临时桩:Task 4 落地完整实现与测试(store 写路径先行引用)。
 pub(crate) mod merge;
 // model 内捕获(Task 8)/proto 转换(Task 5)面接线前暂无 crate 消费点。
 #[allow(dead_code)]

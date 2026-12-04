@@ -23,8 +23,8 @@
 //! 自动补齐自愈**(并集合并天然自愈),故不做本地补偿。
 //!
 //! **轮换/清扫**(写路径收口):每次变更调 [`super::merge::rotate`]
-//! (1000 条帽/90 天 TTL/32 MiB 保险丝三闸,按 last_copied_ms 退役最老;
-//! 临时桩,Task 4 落地完整实现),退役条目同步清 thumbs blob 与
+//! (1000 条帽/90 天 TTL/32 MiB 保险丝三闸,按 last_copied_ms 退役最老,
+//! merge 纯函数承载),退役条目同步清 thumbs blob 与
 //! clip-cache;墓碑 30 天([`TOMB_TTL_MS`])过期同路径清扫。退役与墓碑
 //! 清扫都是本地策略,不传播(spec §1#2)。
 //!
@@ -61,8 +61,9 @@ const THUMBS_DIR: &str = "clipboard-thumbs";
 /// 文件粘贴缓存根目录名(条目子目录 = `{home}/clip-cache/<id>/`)。
 const CLIP_CACHE_DIR: &str = "clip-cache";
 
-/// 写线程消息。发送恒不阻塞(无界通道),生产者(upsert/delete/flush)
-/// 持 store 锁外投递,与写线程零共享锁。
+/// 写线程消息。通道无界,发送恒不阻塞;投递点:upsert/delete 在持 inner
+/// 锁下经 schedule_write_locked 投递,flush 锁外投递——写线程侧零锁(不
+/// 碰 inner),锁内发送只是入队,不等写线程,与生产者无锁序交互面。
 enum WriteMsg {
     /// 已序列化的最新镜像体(窗内覆盖式并入:只落最新)。
     Dirty(String),
@@ -221,11 +222,18 @@ impl ClipboardStore {
     }
 
     /// 同步屏障:排干写线程——此前全部变更已落盘后返回(daemon shutdown
-    /// 调)。无线程/发送失败时不等待(不挂死);无待写体时即时应答。
+    /// 调)。无线程/发送失败时不等待(不挂死);无待写体时即时应答;应答
+    /// 超过 [`FLUSH_ACK_BOUND`] 限时放行(warn)——flush 是尽力而为屏障,
+    /// 滞留/死亡的写线程不得挂死调用方(内存权威面不受影响)。
     pub(crate) fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self.tx.send(WriteMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv();
+        if self.tx.send(WriteMsg::Flush(ack_tx)).is_ok()
+            && !wait_flush_ack(&ack_rx, FLUSH_ACK_BOUND)
+        {
+            tracing::warn!(
+                bound_secs = FLUSH_ACK_BOUND.as_secs(),
+                "clipboard flush 应答超时,按尽力而为屏障放行(写线程滞留,内存面不受影响)"
+            );
         }
     }
 
@@ -351,6 +359,21 @@ fn backup_corrupt(home: &Path, path: &Path, what: &str, err: &dyn std::fmt::Disp
             path = %path.display(),
             "clipboard.json 损坏且留底失败,按空表继续"
         ),
+    }
+}
+
+/// flush 应答等待上界(屏障加固,T3 评审携带):写线程滞留/死亡不得挂
+/// 死调用方——限时等待,超时 warn 放行。取值宽松(30s):正常路径落盘
+/// 是毫秒级,只有写线程真滞留(盘长期卡死/线程僵死)才会触线。
+const FLUSH_ACK_BOUND: Duration = Duration::from_secs(30);
+
+/// flush 应答限时等待:应答抵达(`Ok`)或对端死亡(`Disconnected`,
+/// 写线程已退 = 无可写)即放行(返回 true);超时返回 false,由调用方
+/// warn 放行。
+fn wait_flush_ack(rx: &mpsc::Receiver<()>, bound: Duration) -> bool {
+    match rx.recv_timeout(bound) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
+        Err(RecvTimeoutError::Timeout) => false,
     }
 }
 
@@ -901,6 +924,57 @@ mod tests {
             "e2"
         );
         assert!(store.get("nope").is_none());
+    }
+
+    /// 双源同 id 合并(T4 brief 执行注回归):同一内容两端先后复制
+    /// (内容寻址同 id),经 store.upsert 折叠单条,last_device = 较新者、
+    /// origin 不可变;较旧源迟到回灌不翻新。
+    #[test]
+    fn upsert_dual_source_folds_to_single_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        let base = now_ms();
+        // 源 A 首复制
+        let from_a = text_entry("shared", base, "dev-a");
+        assert!(store.upsert(&from_a), "首源 = 变更");
+        // 源 B 复制同一内容(同 id),更晚
+        let mut from_b = from_a.clone();
+        from_b.last_device = "dev-b".into();
+        from_b.last_copied_ms = base + 5;
+        assert!(store.upsert(&from_b), "双源折叠 = 变更");
+        assert_eq!(store.entries().len(), 1, "双源折叠单条");
+        let folded = store.get(&from_a.id).unwrap();
+        assert_eq!(folded.last_device, "dev-b", "last_device = 较新者");
+        assert_eq!(folded.last_copied_ms, base + 5);
+        assert_eq!(folded.origin_device, "dev-a", "origin 不可变");
+        assert_eq!(folded.origin_ms, base, "origin 不可变");
+        // 源 A 的旧时刻镜像迟到回灌:无变更,不翻新
+        let stale_from_a = text_entry("shared", base + 1, "dev-a");
+        assert!(!store.upsert(&stale_from_a), "迟到旧源不翻新");
+        assert_eq!(store.get(&from_a.id).unwrap().last_device, "dev-b");
+    }
+
+    /// flush 应答加固(T3 评审携带):写线程滞留限时放行不挂死(短界
+    /// 验证确实等待过且按时返回);写线程死亡(应答端断开)即时放行。
+    #[test]
+    fn flush_ack_bounded_no_hang() {
+        // 滞留:对端永不应答 → 限时判超时(50ms 短界,不拖套件)
+        let (_ack_tx, ack_rx) = mpsc::channel::<()>();
+        let t = Instant::now();
+        assert!(
+            !wait_flush_ack(&ack_rx, Duration::from_millis(50)),
+            "无应答须判超时"
+        );
+        let el = t.elapsed();
+        assert!(el >= Duration::from_millis(45), "确实等待过界: {el:?}");
+        assert!(el < Duration::from_secs(5), "限时等待不得挂死: {el:?}");
+        // 死亡:应答发送端已弃(写线程已退)→ 即时放行(无可写)
+        let (ack_tx, ack_rx2) = mpsc::channel::<()>();
+        drop(ack_tx);
+        assert!(
+            wait_flush_ack(&ack_rx2, Duration::from_secs(30)),
+            "写线程死亡即时放行"
+        );
     }
 
     /// 墓碑 30 天 TTL 同写路径清扫:load 不清扫(写路径收口),下一次
