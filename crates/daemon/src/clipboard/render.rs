@@ -167,7 +167,7 @@ pub(crate) fn build_hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
 ///   §4)→ 看门狗 [`RENDER_WATCHDOG`] 包 `jobs().wait` → done 落定后以
 ///   dest_dir 下条目文件名装配路径表(全量在场复核,缺一即失败——下载
 ///   引擎报 done 但文件缺席属异常,不产半表);非终态 done(failed/
-///   cancelled/interrupted)携 job error 上抛;超时尽力 cancel 作业后
+///   cancelled)携 job error 上抛;超时尽力 cancel 作业后
 ///   携「拉取超时」文案上抛。
 pub(crate) async fn execute_pull(
     state: &Arc<DaemonState>,
@@ -222,8 +222,10 @@ pub(crate) async fn execute_pull(
                 .start_download(state, device, remote_paths, &dir, policy, false, &[])?;
             tracing::info!(device, job = %job, dest = %dir, "延迟渲染拉取开始(下载作业已建)");
             // 看门狗(模块注):wait 超时即尽力取消作业(不留僵尸下载与
-            // 后续快路径竞写)并携文案失败;终态非 done(failed/cancelled/
-            // interrupted)携 job error 上抛。
+            // 后续快路径竞写)并携文案失败;终态非 done(failed/cancelled)
+            // 携 job error 上抛(interrupted 只是重启 load 的恢复标记,
+            // jobs.rs is_terminal_state 恒 done|failed|cancelled,活进程
+            // wait 不可达,注释不得虚指)。
             let waited = tokio::time::timeout(RENDER_WATCHDOG, state.jobs().wait(&job)).await;
             match waited {
                 Err(_) => {

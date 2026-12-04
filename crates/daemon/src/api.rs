@@ -2112,7 +2112,7 @@ async fn settings_set(state: &DaemonState, params: Value) -> Result<Value, RpcEr
 
 // ---------- 剪切板(clipboard.*;V4-2 T7) ----------
 
-use crate::clipboard::{emit_changed, ClipCmd, ClipEntry, ClipTomb};
+use crate::clipboard::{emit_changed, ClipCmd, ClipEntry, ClipTomb, FILES_PER_ENTRY_CAP};
 
 /// list 缺省页长与帽(spec:default 60,cap 200;超出钳到帽不报错)。
 const CLIP_LIST_LIMIT_DEFAULT: u64 = 60;
@@ -2460,12 +2460,19 @@ async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<
     let entry = if device == self_device {
         crate::clipboard::capture::build_files_entry(&store, &device, &pathbufs, now)
     } else {
-        let thumbs = crate::clipboard::capture::remote_thumbs(state, &device, &pathbufs).await;
-        let files_meta: Vec<crate::clipboard::ClipFile> = paths
+        // 远端臂同截帽(T10 评审携带):本地 builder 先截 FILES_PER_ENTRY_CAP
+        // 帽再选缩略图;远端臂此前漏截,paths 超帽时全量合成 meta 并全量进
+        // 缩略图拉取扫描。同口径修:截帽先行,缩略图拉取与条目构建同在截后
+        // 面上;截前真实总数以 truncated_total 披露(build_files_entry 包装
+        // 同款——Some 恒 ≥ 帽+1)。
+        let total = pathbufs.len();
+        let capped = &pathbufs[..total.min(FILES_PER_ENTRY_CAP)];
+        let thumbs = crate::clipboard::capture::remote_thumbs(state, &device, capped).await;
+        let files_meta: Vec<crate::clipboard::ClipFile> = capped
             .iter()
             .map(|p| crate::clipboard::ClipFile {
-                path: p.clone(),
-                name: Path::new(p)
+                path: p.to_string_lossy().into_owned(),
+                name: p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
@@ -2477,13 +2484,16 @@ async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<
             .collect();
         let mut e =
             crate::clipboard::capture::build_files_entry_with_thumbs(&store, &device, files_meta, thumbs);
-        // 时刻面归调用方(核心拆分裁定,capture.rs 注);last_device = 本机
+        // 截断可见面(本地 builder 同款)+ 时刻面归调用方(核心拆分裁定,
+        // capture.rs 注);last_device = 本机
         // (复制动作发生地,confirm 臂同口径——origin 保持坐标系设备不动,
         // spec §1#10;id 不含 last_*,同集合跨端折叠仍单条,max-wins 记
         // 「谁最近复制」)。
         e.last_copied_ms = now;
         e.origin_ms = now;
         e.last_device = self_device;
+        e.truncated_total = (total > FILES_PER_ENTRY_CAP)
+            .then(|| u32::try_from(total).unwrap_or(u32::MAX));
         Some(e)
     };
     let entry = entry.ok_or_else(|| RpcError {
