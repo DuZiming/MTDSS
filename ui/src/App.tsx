@@ -182,6 +182,11 @@ import {
 } from "./settings/model";
 import { loadTheme, nextTheme, saveTheme, type ThemeId } from "./lib/theme";
 import {
+  clipboardPageRequested,
+  openClipboardWindow,
+  takeClipboardPageRequest,
+} from "./lib/clipboardwire";
+import {
   INBOX_SENTINEL,
   approvalRespond,
   clipboardFiles,
@@ -794,6 +799,21 @@ export default function App() {
     };
   }, []);
 
+  /// 冷启动 `--clipboard-page` 路由标记(V4-2 Task 11,镜像上款):
+  /// daemon Alt+Shift+V 热键拉起 ui.exe 带参(无既有实例转发)时 Rust
+  /// 侧置位,挂载后拉取消费(取走即清)→ 开剪切板独立窗(单例置前)。
+  useEffect(() => {
+    let stale = false;
+    void takeClipboardPageRequest()
+      .then((req) => {
+        if (req && !stale) void openClipboardWindow().catch(() => {});
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, []);
+
   /// 更新页挂载对账(Task 15):拉一次 update.state——UI 启动前已发生、
   /// 无新事件可推的状态翻转(冷启动时 daemon 已检得新版)由此补齐。
   useEffect(() => {
@@ -888,6 +908,10 @@ export default function App() {
       // 更新页打开路由(Task 15):托盘「检查更新…」拉起 ui.exe
       // --update-page → 单实例回调转发本事件 → 开更新页覆盖层。
       listenOpenUpdate(() => setUpdatePageOpen(true)),
+      // 剪切板窗打开路由(V4-2 Task 11):daemon Alt+Shift+V 热键拉起
+      // ui.exe --clipboard-page → 单实例回调转发本事件 → 开剪切板独立窗
+      // (单例置前;窗已开即聚焦)。
+      clipboardPageRequested(() => void openClipboardWindow().catch(() => {})),
     ];
     return () => {
       void Promise.all(unlisteners).then((uns) => uns.forEach((u) => u()));

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>超级剪切板</title>
+    <!-- 超级剪切板独立窗(V4-2 Task 11):壳最小化——themes.css 变量经
+         入口 tsx 注入(previewer.html 同款壳形);窗由 ipc_bridge
+         open_clipboard_window 运行时创建(带进程 nonce URL 防陈缓存)。 -->
+    <style>
+      html,
+      body,
+      #root {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        background: var(--surface, #fafafc);
+        color: var(--text, #1f1f26);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/clipboard/main.tsx"></script>
+  </body>
+</html>

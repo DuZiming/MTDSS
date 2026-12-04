@@ -53,6 +53,7 @@ import { useTranslation } from "react-i18next";
 
 import { sortEntries, type FsEntry } from "../lib/browse";
 import { zhCmp } from "../lib/collate";
+import { openClipboardWindow } from "../lib/clipboardwire";
 import { daemonList } from "../lib/daemon";
 import { sortDevices, type DeviceInfo } from "../lib/derived";
 import { type Favorite } from "../lib/favorites";
@@ -63,7 +64,7 @@ import { splitPath, type Loc } from "../lib/nav";
 /// localStorage 观感偏好先例(mtdss.* 命名族)。
 const EXPANDED_STORAGE_KEY = "mtdss.sidebar.expanded";
 
-import { IcChevronRight, IcFolder, IcPc, IcPhone } from "./icons";
+import { IcChevronRight, IcFolder, IcPaste, IcPc, IcPhone } from "./icons";
 
 /// 目录子节点缓存条目(懒加载结果;failed 时下次展开重试)。entries=该
 /// 目录**全部**条目(目录+文件,目录恒前+名称升序):渲染层按面滤形——
@@ -519,6 +520,28 @@ export default function Sidebar({
 
   return (
     <div className="sidebar">
+      {/* 超级剪切板入口(V4-2 Task 11,顶区置顶行):点击=开独立窗
+          (open_clipboard_window,单例置前;daemon Alt+Shift+V 热键同
+          窗)。自足按钮——不经 App 转发(Sidebar 既有 daemonList 直连
+          同款);行形复用 .tree-node.clickable 全套(主题变量、hover/
+          省略随既有面,零新色)。未登录也可见(窗壳独立于登录态) */}
+      <div
+        className="tree-node clickable"
+        title={t("sidebar.clipboard")}
+        onClick={() => void openClipboardWindow().catch(() => {})}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            void openClipboardWindow().catch(() => {});
+          }
+        }}
+        role="button"
+        tabIndex={0}
+      >
+        <span className="tree-icon" aria-hidden="true">
+          <IcPaste size={16} />
+        </span>
+        <span className="tree-label">{t("sidebar.clipboard")}</span>
+      </div>
       {showFavorites && (
         <>
           {/* 快捷区组行(返工裁定五 §17.1,推翻 §15.2 落收件箱):与

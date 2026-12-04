@@ -66,10 +66,19 @@
     "inbox": "收件箱",
     "manage": "管理",
     "devices": "Synshu 设备",
+    "clipboard": "超级剪切板",
     "loading": "加载中…",
     "loadFailed": "加载失败",
     "emptyDir": "空文件夹",
     "resize": "拖动调整侧栏宽度"
+  },
+  "clipboardwin": {
+    "title": "超级剪切板",
+    "settingsHint": "设置(即将上线)",
+    "close": "关闭",
+    "tabCurrent": "当前",
+    "tabHistory": "历史",
+    "placeholder": "内容随下一任务点亮"
   },
   "devices": {
     "column": {

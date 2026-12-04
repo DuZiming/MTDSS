@@ -1,0 +1,208 @@
+/// 超级剪切板 wire 面(V4-2 Task 11):daemon clipboard.* RPC 的 Tauri
+/// 命令透传包装与事件订阅,镜像 lib/daemon.ts 的包装纪律(命令名逐字、
+/// 参数与 daemon 序列化逐字对齐、事件订阅拆包)。
+///
+/// **WireEntry 类型钉死在本文件**(跨语言缝的 TS 侧锚,daemon 侧投影为
+/// api.rs clipboard_entry_json/clipboard_entry_list_json,任一侧漂移由
+/// clipboardwire.test.ts 先红):id/kind/chars/files[{name,size}]/total_size/
+/// origin_device/last_device/last_copied_ms/thumbs_n 恒在;text 仅文字条目
+/// (list 页 ≤4 KiB 字节帽字符边界截断,截断附 text_truncated:true;全文
+/// 经 getEntry);truncated_total 仅文件条目截断时(恒 ≥ 帽+1)。
+///
+/// 命令面(ipc_bridge.rs 透传):clipboard_list / clipboard_get /
+/// clipboard_thumb / clipboard_confirm / clipboard_delete / clipboard_import /
+/// clipboard_capture_get / clipboard_capture_set,另加剪切板独立窗三命令
+/// (open_clipboard_window / close_clipboard_window /
+/// take_clipboard_page_request,lib.rs `--clipboard-page` 路由标记)。
+/// 事件面:daemon://clipboard_changed(daemon event.clipboard_changed 经
+/// 桥转发,{ids} 增量)、daemon://open-clipboard(单实例回调转发,镜像
+/// daemon://open-update;热键 Alt+Shift+V → ui.exe --clipboard-page)。
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+/// 条目文件行(daemon 投影恰 {name,size} 两键;路径不出 IPC 面)。
+export interface WireEntryFile {
+  name: string;
+  size: number;
+}
+
+/// 剪切板条目(见模块注:字段与 daemon 投影逐字对齐,text/truncated_total
+/// 按 optional 缺省——daemon 侧未截断整键缺省,前端不得依赖恒在)。
+export interface WireEntry {
+  id: string;
+  kind: "text" | "files";
+  text?: string;
+  text_truncated?: boolean;
+  chars: number;
+  files: WireEntryFile[];
+  total_size: number;
+  origin_device: string;
+  last_device: string;
+  last_copied_ms: number;
+  thumbs_n: number;
+  truncated_total?: number;
+}
+
+/// clipboard.list 分页(daemon {entries,total};total = 过滤后计数,
+/// offset 越界空窗不减 total)。
+export interface ClipListPage {
+  entries: WireEntry[];
+  total: number;
+}
+
+/// 双页:current = 每 last_device 最新卡片;history = 全量过滤面。
+export type ClipTab = "current" | "history";
+/// 类型过滤(history 页;current 页投影不作用)。
+export type ClipFilter = "all" | "text" | "files";
+
+/// list 缺省页长(daemon CLIP_LIST_LIMIT_DEFAULT 对齐;帽 200 在 daemon
+/// 侧钳制,UI 不设第二把尺)。
+export const CLIP_LIST_DEFAULT_LIMIT = 60;
+
+/// list 参数装配(纯函数,单测钉缺省填充):tab 恒显式(current/history
+/// 双页语义不同,不靠 daemon 缺省 history);filter/q/offset/limit 缺省
+/// 填 all/""/0/60。参数全量显式发送,桥面(daemon_list 同款)不再整形。
+export function clipListParams(
+  tab: ClipTab,
+  filter: ClipFilter = "all",
+  q = "",
+  offset = 0,
+  limit = CLIP_LIST_DEFAULT_LIMIT,
+): { tab: ClipTab; filter: ClipFilter; q: string; offset: number; limit: number } {
+  return { tab, filter, q, offset, limit };
+}
+
+/// `clipboard.list {tab,filter,q,offset,limit}` → {entries,total}。
+export async function listClipboard(
+  tab: ClipTab,
+  filter?: ClipFilter,
+  q?: string,
+  offset?: number,
+  limit?: number,
+): Promise<ClipListPage> {
+  return invoke<ClipListPage>("clipboard_list", clipListParams(tab, filter, q, offset, limit));
+}
+
+/// `clipboard.get {id}` → 条目全文(text 完整无 4 KiB 预览帽)。未知 id
+/// 抛业务错(code 1)。
+export async function getEntry(id: string): Promise<WireEntry> {
+  return invoke<WireEntry>("clipboard_get", { id });
+}
+
+/// `clipboard.thumb {id,index}` → {jpeg_b64}(blob 缺席/越界 = 业务错,
+/// UI 回退类型图标)。index 0 基,须 < thumbs_n。
+export async function getThumb(id: string, index: number): Promise<{ jpeg_b64: string }> {
+  return invoke<{ jpeg_b64: string }>("clipboard_thumb", { id, index });
+}
+
+/// `clipboard.confirm {id}` → {ok:true}(确定=粘贴语义:翻 last_device/
+/// last_copied_ms + 粘贴面交 clipwin——文字写系统剪切板/文件挂延迟渲染
+/// 壳;事件无条件广播,UI 刷新面必达)。
+export async function confirmEntry(id: string): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_confirm", { id });
+}
+
+/// `clipboard.delete {id}` → {ok:true}(墓碑+广播;幂等恒 ok)。
+export async function deleteEntry(id: string): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_delete", { id });
+}
+
+/// `clipboard.import {}` → {entry_id:null,pending:true}(本波形态:
+/// CaptureNow 入 clipwin 命令缝即返,真读取随 clipwin 接线演进)。
+export async function importClipboard(): Promise<{ entry_id: string | null; pending: boolean }> {
+  return invoke<{ entry_id: string | null; pending: boolean }>("clipboard_import", undefined);
+}
+
+/// `clipboard.capture_get {}` → {enabled}(settings 权威,默认关)。
+export async function captureGet(): Promise<{ enabled: boolean }> {
+  return invoke<{ enabled: boolean }>("clipboard_capture_get", undefined);
+}
+
+/// `clipboard.capture_set {enabled}` → {ok:true}(落 settings 持久化 +
+/// 沿命令缝通知 clipwin 挂/摘监听)。
+export async function captureSet(enabled: boolean): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_capture_set", { enabled });
+}
+
+// ---------- 事件面 ----------
+
+/// 变更事件窗口名(daemon event.clipboard_changed 经桥转发;payload =
+/// {ids:[…]},UI 全量刷新足够)。
+export const EV_CLIPBOARD_CHANGED = "daemon://clipboard_changed";
+
+/// 剪切板窗打开路由事件窗口名(单实例回调转发,镜像 daemon://open-update)。
+export const EV_OPEN_CLIPBOARD = "daemon://open-clipboard";
+
+/// 订阅剪切板变更事件(payload {ids} 拆包直递)。高频连发场景(批量
+/// 记条/对端 push)建议配 [`ClipChangedCoalescer`] 合并后整单重拉。
+export function onClipboardChanged(
+  cb: (ids: string[]) => void,
+): Promise<UnlistenFn> {
+  return listen<{ ids: string[] }>(EV_CLIPBOARD_CHANGED, (e) => cb(e.payload.ids));
+}
+
+/// 订阅剪切板窗打开路由事件(Task 11):daemon Alt+Shift+V 热键拉起
+/// ui.exe --clipboard-page → 第二实例退出 + 单实例回调转发本事件,主窗
+/// 前端据此调 openClipboardWindow()。
+export function clipboardPageRequested(cb: () => void): Promise<UnlistenFn> {
+  return listen(EV_OPEN_CLIPBOARD, () => cb());
+}
+
+/// 取走冷启动 `--clipboard-page` 路由标记(Task 11,镜像
+/// takeOpenUpdateRequest):ui.exe 直接带参启动(无既有实例转发)时
+/// Rust 侧置位;取走即清,幂等。主窗前端挂载时拉一次,有标记即开剪切板
+/// 独立窗——与加载耗时解耦的确定式开页面。
+export async function takeClipboardPageRequest(): Promise<boolean> {
+  return invoke<boolean>("take_clipboard_page_request", undefined);
+}
+
+/// 开/置前超级剪切板独立窗(Task 11):单例复用(在场即置前),缺席
+/// 运行时创建。侧栏按钮与热键路由双入口共用。
+export async function openClipboardWindow(): Promise<void> {
+  return invoke<void>("open_clipboard_window", undefined);
+}
+
+/// 关闭超级剪切板独立窗(页面 Esc/X 收口;窗 label 定点,仅剪切板页调)。
+export async function closeClipboardWindow(): Promise<void> {
+  return invoke<void>("close_clipboard_window", undefined);
+}
+
+// ---------- 变更静默窗合并 ----------
+
+/// 静默窗长(毫秒):人手速内连发(批量删除/对端 push 连发)收敛为一轮
+/// 刷新的上界延迟——窗内新事件重置计时,末发后满窗才回调。
+export const CLIP_CHANGED_QUIET_MS = 120;
+
+/// clipboard_changed 去抖合并器(纯逻辑,单测直驱):push 进的 id 集
+/// 在静默窗内累积,末次 push 后满窗一次回调(按首见序去重合并)。经典
+/// 尾沿去抖语义:窗内新 push 重置计时。卸载走 [`dispose`](挂起窗取消,
+/// 不再触发)。
+export class ClipChangedCoalescer {
+  private readonly pending = new Set<string>();
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly fire: (ids: string[]) => void,
+    private readonly quietMs: number = CLIP_CHANGED_QUIET_MS,
+  ) {}
+
+  /// 记入一批变更 id 并重置静默窗(经典去抖:窗内新 push 推迟回调)。
+  push(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    for (const id of ids) this.pending.add(id);
+    if (this.timer != null) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      const out = [...this.pending];
+      this.pending.clear();
+      if (out.length > 0) this.fire(out);
+    }, this.quietMs);
+  }
+
+  /// 收口(组件卸载):取消挂起窗并清累积集,之后不再触发。
+  dispose(): void {
+    if (this.timer != null) clearTimeout(this.timer);
+    this.timer = null;
+    this.pending.clear();
+  }
+}
