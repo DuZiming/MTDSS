@@ -77,6 +77,15 @@ pub(crate) struct ClipboardSyncActor {
     push_skips: AtomicU64,
 }
 
+impl ClipboardSyncActor {
+    /// 清某对端冷却(测试直驱缝专用:显式驱动须确定性生效——结算窗内
+    /// 连接抖动会重布冷却,CI 慢机重连周期与 5s 冷却叠出首轮 CI 红;
+    /// 单飞仍在途语义保留,生产钩点不走此面)。
+    pub(crate) fn clear_cooldown(&self, device: &str) {
+        self.inner.lock().unwrap().last_reconcile.remove(device);
+    }
+}
+
 #[derive(Default)]
 struct ActorInner {
     /// 对端 → 上次对账发起时刻(冷却窗基准)。

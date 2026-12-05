@@ -1034,10 +1034,13 @@ impl Daemon {
     }
 
     /// 剪切板连接即对账触发(测试直驱面,V4-2 T6 e2e:强制某对端的
-    /// reconcile——连接钩点(sync::on_peer_ready)的手动等价面;冷却 +
-    /// 单飞同生产语义)。不进 RPC 契约。
+    /// reconcile——连接钩点(sync::on_peer_ready)的手动等价面。**先清
+    /// 该对端冷却再驱动**:结算窗内连接抖动会重布冷却(CI 慢机重连
+    /// 周期与 5s 冷却叠出的确定性陷阱——首轮 CI 红根因),显式驱动须
+    /// 确定性生效;单飞仍在途语义保留)。不进 RPC 契约。
     #[doc(hidden)]
     pub fn clipboard_on_peer_ready(&self, device: &str) {
+        self.state.clipboard_sync().clear_cooldown(device);
         crate::clipboard::sync::on_peer_ready(&self.state, device);
     }
 
