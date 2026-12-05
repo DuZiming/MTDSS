@@ -21,9 +21,27 @@ final class ContractGoldenTests: XCTestCase {
     /// 孤儿防护裁定行,防 golden 增枚误报)。
     /// V4-1 T4 曾裁定 preview_open/preview_close 暂列不移植、绑定随 T24/T25
     /// 入列——T24 起两枚已入 forms(平铺缩略图消费),退出行见 forms。
+    /// V4-2 裁定:超级剪切板为 PC-only 波(移动端 UI/方法随移动端波实装;
+    /// 内嵌 daemon 已被动接收/合并历史,仅不暴露客户端调用面),全部
+    /// clipboard req 形态暂列不移植——golden 仅解析校验。
     private let notPortedForms: Set<String> = [
         "set_recv_dir",
         "roots.set",
+        "clipboard.capture_get",
+        "clipboard.capture_set",
+        "clipboard.confirm",
+        "clipboard.delete",
+        "clipboard.get",
+        "clipboard.get.files",
+        "clipboard.get.missing",
+        "clipboard.import",
+        "clipboard.list",
+        "clipboard.list.current",
+        "clipboard.list.history",
+        "clipboard.list.page",
+        "clipboard.list.q",
+        "clipboard.thumb",
+        "clipboard.thumb.missing",
     ]
 
     /// 平台变体 golden(T6 安卓收件箱哨兵投影;iOS 收件箱 = App Documents 绝对
@@ -115,6 +133,13 @@ final class ContractGoldenTests: XCTestCase {
         },
         "event.data_changed.json": { e in
             XCTAssertEqual(e, .dataChanged(key: "favorites"), "event.data_changed 解析漂移")
+        },
+        "event.clipboard_changed.json": { e in
+            XCTAssertEqual(
+                e,
+                .clipboardChanged(ids: ["80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4"]),
+                "event.clipboard_changed 解析漂移"
+            )
         },
     ]
 

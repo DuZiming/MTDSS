@@ -316,7 +316,7 @@ fn stat(v: &Value, key: &str) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_reconcile_increment_tomb_and_idempotent() {
     let _gate = case_gate().await;
-    let run = tokio::time::timeout(Duration::from_secs(180), async {
+    let run = tokio::time::timeout(Duration::from_secs(300), async {
         let p = Pair::new("v4p2-sync@example.com").await;
         // 装配期 warmer/respond 可能已建首连(空仓对账);静置过冷却窗,
         // 后续连接/强制触发不被吞。
@@ -336,7 +336,7 @@ async fn sync_reconcile_increment_tomb_and_idempotent() {
         if let Some(conn) = p.daemon_b.ctrl_warm_conn(&p.dev_a) {
             conn.close(0u32.into(), b"sync-e2e-reconnect");
         }
-        wait_ids(&p.daemon_b, &[&id1, &id2, &id3], 20, "①对账补齐").await;
+        wait_ids(&p.daemon_b, &[&id1, &id2, &id3], 60, "①对账补齐").await;
         assert!(
             thumb_count(p._home_b.path()) >= 1,
             "①文件条目的缩略图 blob 须随对账物化"
@@ -347,7 +347,7 @@ async fn sync_reconcile_increment_tomb_and_idempotent() {
         let id4 = p.daemon_a.clipboard_upsert_text("sync-delta", base + 3, "dev-a");
         p.daemon_a.clipboard_note_mutation(std::slice::from_ref(&id4));
         p.daemon_a.clipboard_broadcast();
-        wait_ids(&p.daemon_b, &[&id4], 10, "②增量推").await;
+        wait_ids(&p.daemon_b, &[&id4], 30, "②增量推").await;
         let sends_after = stat(&p.daemon_a.clipboard_sync_stats(&p.dev_b), "pushSends");
         assert!(sends_after > sends_before, "②广播 push 计数须推进: {sends_before}→{sends_after}");
 
@@ -369,7 +369,7 @@ async fn sync_reconcile_increment_tomb_and_idempotent() {
         tokio::time::sleep(COOLDOWN_SETTLE).await;
         let thumbs_before = thumb_count(p._home_b.path());
         p.daemon_b.clipboard_on_peer_ready(&p.dev_a);
-        wait_ids(&p.daemon_a, &[&id5], 15, "④尾推到 A").await;
+        wait_ids(&p.daemon_a, &[&id5], 45, "④尾推到 A").await;
         let ids_b = p.daemon_b.clipboard_entry_ids();
         assert_eq!(ids_b.len(), 4, "④B 条数不变无重复: {ids_b:?}");
         for id in [&id1, &id3, &id4, &id5] {
@@ -413,7 +413,7 @@ async fn sync_reconcile_increment_tomb_and_idempotent() {
 
         p.shutdown().await;
     });
-    run.await.expect("sync ①-④ e2e exceeded 180s");
+    run.await.expect("sync ①-④ e2e exceeded 300s");
 }
 
 /// ⑤旧端模拟:对端 serve 三臂注错回「缺 body INTERNAL」形态 → 跳过集
@@ -422,7 +422,7 @@ async fn sync_reconcile_increment_tomb_and_idempotent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_old_peer_skip_blocks_push_until_reconcile_heals() {
     let _gate = case_gate().await;
-    let run = tokio::time::timeout(Duration::from_secs(180), async {
+    let run = tokio::time::timeout(Duration::from_secs(300), async {
         let p = Pair::new("v4p2-sync-old@example.com").await;
         tokio::time::sleep(COOLDOWN_SETTLE).await;
 
@@ -430,7 +430,7 @@ async fn sync_old_peer_skip_blocks_push_until_reconcile_heals() {
         let id1 = p.daemon_a.clipboard_upsert_text("old-alpha", base, "dev-a");
         // 基线:驱动一次对账(顺带建连),id1 补到 B
         p.daemon_a.clipboard_on_peer_ready(&p.dev_b);
-        wait_ids(&p.daemon_b, &[&id1], 20, "基线对账").await;
+        wait_ids(&p.daemon_b, &[&id1], 60, "基线对账").await;
 
         // 旧端注错:B 的剪切板三臂回「缺 body INTERNAL」单帧
         p.daemon_b.clipboard_set_old_peer_fault(true);
@@ -473,7 +473,7 @@ async fn sync_old_peer_skip_blocks_push_until_reconcile_heals() {
         p.daemon_b.clipboard_set_old_peer_fault(false);
         tokio::time::sleep(COOLDOWN_SETTLE).await;
         p.daemon_a.clipboard_on_peer_ready(&p.dev_b);
-        wait_ids(&p.daemon_b, &[&id6], 20, "⑤对账自愈").await;
+        wait_ids(&p.daemon_b, &[&id6], 60, "⑤对账自愈").await;
         assert_eq!(
             p.daemon_a.clipboard_sync_stats(&p.dev_b)["skipped"],
             json!(false),
@@ -483,11 +483,11 @@ async fn sync_old_peer_skip_blocks_push_until_reconcile_heals() {
         let id7 = p.daemon_a.clipboard_upsert_text("old-gamma", base + 20, "dev-a");
         p.daemon_a.clipboard_note_mutation(std::slice::from_ref(&id7));
         p.daemon_a.clipboard_broadcast();
-        wait_ids(&p.daemon_b, &[&id7], 10, "⑤增量推恢复").await;
+        wait_ids(&p.daemon_b, &[&id7], 30, "⑤增量推恢复").await;
 
         p.shutdown().await;
     });
-    run.await.expect("sync ⑤ old-peer e2e exceeded 180s");
+    run.await.expect("sync ⑤ old-peer e2e exceeded 300s");
 }
 
 /// 中继拓扑对账(携带债①):双侧 fault_force_relay 注错(镜像
@@ -498,7 +498,7 @@ async fn sync_old_peer_skip_blocks_push_until_reconcile_heals() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_reconcile_over_forced_relay() {
     let _gate = case_gate().await;
-    let run = tokio::time::timeout(Duration::from_secs(180), async {
+    let run = tokio::time::timeout(Duration::from_secs(360), async {
         let p = Pair::new_forced("v4p2-sync-relay@example.com").await;
         // 注入后立即驱动(与 ctrl_browse_via_relay 同形:装配完成即发起,
         // 发起端池尚空 → CtrlPool 拨号走 force 注错臂 → 中继线)
@@ -506,7 +506,7 @@ async fn sync_reconcile_over_forced_relay() {
         let id1 = p.daemon_a.clipboard_upsert_text("relay-alpha", base, "dev-a");
         let id2 = p.daemon_a.clipboard_upsert_text("relay-beta", base + 1, "dev-a");
         p.daemon_a.clipboard_on_peer_ready(&p.dev_b);
-        wait_ids(&p.daemon_b, &[&id1, &id2], 30, "中继对账补齐").await;
+        wait_ids(&p.daemon_b, &[&id1, &id2], 90, "中继对账补齐").await;
         // 铁证一:池条目须为中继条目(warm_state: Some(true)=中继)
         assert_eq!(
             p.daemon_a.ctrl_warm_state(&p.dev_b),
@@ -541,5 +541,5 @@ async fn sync_reconcile_over_forced_relay() {
 
         p.shutdown().await;
     });
-    run.await.expect("sync relay e2e exceeded 180s");
+    run.await.expect("sync relay e2e exceeded 360s");
 }

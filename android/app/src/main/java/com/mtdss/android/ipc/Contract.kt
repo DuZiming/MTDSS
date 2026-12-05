@@ -67,6 +67,10 @@ object Ops {
     /** 账号数据变更通告(V3-3 spec §7;params {key} = 变更 KV 键,
      * 客户端凭 key 重拉全量,favorites 消费面)。 */
     const val EVENT_DATA_CHANGED = "event.data_changed"
+    /** 超级剪切板历史变更通告(V4-2 spec §5;params {ids} = 变更条目 id
+     * 集。移动端本波无剪切板 UI,但内嵌 daemon 已被动接收/合并历史
+     * (spec §1#15),事件解析为契约面;UI 消费随移动端波实装)。 */
+    const val EVENT_CLIPBOARD_CHANGED = "event.clipboard_changed"
 
     /** 服务桥列表请求帧(daemon → App;V3-4 §4.1 安卓服务桥,root =
      * roots.set 注册的 bridge 根 vpath、sub = 根下子路径(""=根自身),
@@ -330,6 +334,10 @@ sealed interface MtdssEvent {
     /** 账号 KV 变更通告(key = 变更键,客户端凭 key 重拉全量;V3-3)。 */
     data class DataChanged(val key: String) : MtdssEvent
 
+    /** 超级剪切板历史变更(ids = 变更条目 id 集;V4-2 移动端波 UI 前的
+     * 契约解析面,daemon 被动接收照发)。 */
+    data class ClipboardChanged(val ids: List<String>) : MtdssEvent
+
     companion object {
         fun parse(frame: EventFrame): MtdssEvent? = when (frame.method) {
             Ops.EVENT_LOGIN -> Login(frame.params.req("logged_in").asBoolean())
@@ -350,6 +358,9 @@ sealed interface MtdssEvent {
             Ops.EVENT_DEVICE_EVICTED -> DeviceEvicted
             Ops.EVENT_DEVICES_CHANGED -> DevicesChanged
             Ops.EVENT_DATA_CHANGED -> DataChanged(frame.params.req("key").asString())
+            Ops.EVENT_CLIPBOARD_CHANGED -> ClipboardChanged(
+                frame.params.req("ids").asArray().map { it.asString() },
+            )
             else -> null
         }
     }

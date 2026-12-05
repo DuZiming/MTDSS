@@ -43,7 +43,27 @@ class ContractGoldenTest {
      * handle/port/token 真值随机故以定样本构造);**T22 平铺缩略图入列 forms
      * 退出裁定行**(浏览行/磁贴缩略图的句柄开/关消费面);T23 预览屏复用
      * 同两 op,不再动本表。 */
-    private val notPortedForms = setOf("set_recv_dir")
+    /** 客户端面不移植的 req 形态(V4-2 裁定:超级剪切板为 PC-only 波,
+     * 移动端 UI/方法随移动端波实装;内嵌 daemon 已被动接收/合并,仅不
+     * 暴露客户端调用面。golden 仅解析校验)。 */
+    private val notPortedForms = setOf(
+        "set_recv_dir",
+        "clipboard.capture_get",
+        "clipboard.capture_set",
+        "clipboard.confirm",
+        "clipboard.delete",
+        "clipboard.get",
+        "clipboard.get.files",
+        "clipboard.get.missing",
+        "clipboard.import",
+        "clipboard.list",
+        "clipboard.list.current",
+        "clipboard.list.history",
+        "clipboard.list.page",
+        "clipboard.list.q",
+        "clipboard.thumb",
+        "clipboard.thumb.missing",
+    )
 
     /** android 变体 golden(T6 平台投影:status 收件箱哨兵 / set_recv_dir 拒绝)。 */
     private val androidVariants = setOf("status.resp.android.json", "set_recv_dir.resp.android.json")
@@ -141,6 +161,11 @@ class ContractGoldenTest {
             assertEquals("event.data_changed", f.method)
             val e = MtdssEvent.parse(f) as MtdssEvent.DataChanged
             assertEquals("favorites", e.key)
+        },
+        "event.clipboard_changed.json" to { f ->
+            assertEquals("event.clipboard_changed", f.method)
+            val e = MtdssEvent.parse(f) as MtdssEvent.ClipboardChanged
+            assertEquals(listOf("80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4"), e.ids)
         },
     )
 
