@@ -1,16 +1,19 @@
-//! 剪切板 IPC 面行为测试(V4-2 T7 七臂 + T8 评审裁定的 get 臂,daemon_basic
-//! 同款:进程内单 daemon + IpcClient,离线稳态——各臂纯本地面,不涉
-//! ctrl/信令):
+//! 剪切板 IPC 面行为测试(V4-2 T7 七臂 + T8 评审裁定的 get 臂;R1 动作
+//! 拆分,daemon_basic 同款:进程内单 daemon + IpcClient,离线稳态——各
+//! 臂纯本地面,不涉 ctrl/信令):
 //! - list:空仓双页、降序、current 每 last_device 最新投影、filter/q
 //!   (不区分大小写子串)、offset/limit 分页(total=过滤后计数)、参数
 //!   校验 -32602;text 预览帽(4 KiB 字节面字符边界切 + text_truncated);
 //! - get:全文臂(text 完整无帽;文件条目与 list 同形;未知 id 业务错);
 //! - thumb:b64 往返、越界/缺 blob/未知 id 的业务错误;
-//! - confirm:置顶语义——同文不重复、last_device/last_copied_ms 翻新、
-//!   event.clipboard_changed 广播、未知 id 业务错误;
+//! - make_newest(R1 改名自 confirm):置顶语义——同文不重复、
+//!   last_device/last_copied_ms 翻新、event.clipboard_changed 广播、
+//!   未知 id 业务错误;
+//! - copy(R1 新增):仅写系统剪切板——零 store 变更、零事件、未知 id
+//!   业务错误;
 //! - delete:墓碑落库(条目消失)+ 幂等(条目不在场同样 ok);
-//! - import:pending 形态(真读取 Task 9 clipwin 接线);
-//! - capture_get/set:默认 OFF(spec §1#12)、set 翻面、跨重启持久。
+//! - capture_get/set:默认 ON(R1 重裁定)、set 翻面、跨重启持久;
+//! - sync_get/set(R1 新增):默认 OFF、set 翻面、跨重启持久。
 
 use base64::Engine as _;
 use mtdss_daemon::{Daemon, DaemonOpts};
@@ -259,17 +262,17 @@ async fn thumb_missing_blob_is_business_error() {
 }
 
 #[tokio::test]
-async fn confirm_pins_and_broadcasts() {
+async fn make_newest_pins_and_broadcasts() {
     let home = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
     let c = IpcClient::connect(home.path()).await.unwrap();
     let mut ev = c.events();
     // 注入时标回退 1s:置顶 bump 到确认时刻的现实 now,恒严格更新(fold
-    // 必变更)——同毫秒竞态(测试负载下注入与确认同拍)不构成测试输入。
+    // 必变更)——同毫秒竞态(测试负载下注入与置顶同拍)不构成测试输入。
     let ts = now_ms().saturating_sub(1000);
     let id = inject_text(&daemon, "置顶我", ts, "dev-旧机");
 
-    let r = call(&c, "clipboard.confirm", json!({ "id": id })).await.unwrap();
+    let r = call(&c, "clipboard.make_newest", json!({ "id": id })).await.unwrap();
     assert_eq!(r, json!({ "ok": true }));
 
     // 置顶语义:不重复、last_device 翻本机(未登录 fallback 空串)、
@@ -283,32 +286,70 @@ async fn confirm_pins_and_broadcasts() {
 
     // 广播:event.clipboard_changed ids=[id]
     let frame = wait_event(&mut ev, "event.clipboard_changed").await;
-    assert_eq!(frame.params, json!({ "ids": [id] }), "确认帧 ids: {frame:?}");
+    assert_eq!(frame.params, json!({ "ids": [id] }), "置顶帧 ids: {frame:?}");
 
-    // 幂等重确认(紧贴同拍,store 折叠可能无变更):事件仍发——确认动作
-    // 每次都发生(系统剪切板被写),UI 刷新面必须在(api.rs confirm 注)
-    let r = call(&c, "clipboard.confirm", json!({ "id": id })).await.unwrap();
+    // 幂等重置顶(紧贴同拍,store 折叠可能无变更):事件仍发——置顶动作
+    // 每次都发生,UI 刷新面必须在(api.rs make_newest 注)
+    let r = call(&c, "clipboard.make_newest", json!({ "id": id })).await.unwrap();
     assert_eq!(r, json!({ "ok": true }));
     let frame2 = wait_event(&mut ev, "event.clipboard_changed").await;
-    assert_eq!(frame2.params, json!({ "ids": [id] }), "重确认帧照发: {frame2:?}");
+    assert_eq!(frame2.params, json!({ "ids": [id] }), "重置顶帧照发: {frame2:?}");
 
     // 未知 id:业务错误
-    let e = call(&c, "clipboard.confirm", json!({ "id": "无此条目" })).await.unwrap_err();
+    let e = call(&c, "clipboard.make_newest", json!({ "id": "无此条目" })).await.unwrap_err();
     assert_eq!(e.code, 1);
     // 参数缺 -32602
-    let e = call(&c, "clipboard.confirm", json!({})).await.unwrap_err();
+    let e = call(&c, "clipboard.make_newest", json!({})).await.unwrap_err();
     assert_eq!(e.code, -32602);
     daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn confirm_files_entry_ok() {
+async fn make_newest_files_entry_ok() {
     let home = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
     let c = IpcClient::connect(home.path()).await.unwrap();
     let id = inject_file(&daemon, "资料.zip", now_ms(), "dev-a", b"jpeg");
-    let r = call(&c, "clipboard.confirm", json!({ "id": id })).await.unwrap();
-    assert_eq!(r, json!({ "ok": true }), "文件条目确认 = 挂延迟渲染壳(Task 9 消费)");
+    let r = call(&c, "clipboard.make_newest", json!({ "id": id })).await.unwrap();
+    assert_eq!(
+        r,
+        json!({ "ok": true }),
+        "文件条目设为最新 = 置顶面(R1 拆分:不写系统剪切板;写入面 = copy 臂 + autosync)"
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+/// copy(R1 新增):仅写系统剪切板——响应 ok、零 store 变更(条目数/
+/// 时标/设备不动)、零事件(引擎与 UI 都无变更信号可看);未知 id 业务
+/// 错、参数缺 -32602。(真写面 = clipwin 命令缝,测试态无窗,命令缓冲
+/// 不动作;写行为由 clipwin 冒烟清单消费。)
+#[tokio::test]
+async fn copy_writes_without_store_change() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+    let mut ev = c.events();
+    let ts = now_ms().saturating_sub(1000);
+    let id = inject_text(&daemon, "复制我", ts, "dev-a");
+    let before = daemon.clipboard_entries_snapshot();
+
+    let r = call(&c, "clipboard.copy", json!({ "id": id })).await.unwrap();
+    assert_eq!(r, json!({ "ok": true }));
+
+    // 零 store 变更:快照逐字节同形(id/时标/设备全不动)
+    let after = daemon.clipboard_entries_snapshot();
+    assert_eq!(before, after, "copy 不动 store");
+    // 零事件:无 clipboard_changed(短窗静默判定)
+    let quiet = tokio::time::timeout(Duration::from_millis(300), ev.recv()).await;
+    assert!(quiet.is_err(), "copy 不得发事件: {quiet:?}");
+
+    // 未知 id:业务错误(文案与 make_newest/get 同式)
+    let e = call(&c, "clipboard.copy", json!({ "id": "无此条目" })).await.unwrap_err();
+    assert_eq!(e.code, 1);
+    assert_eq!(e.message, "条目不存在: 无此条目");
+    // 参数缺 -32602
+    let e = call(&c, "clipboard.copy", json!({})).await.unwrap_err();
+    assert_eq!(e.code, -32602);
     daemon.shutdown().await.unwrap();
 }
 
@@ -335,20 +376,6 @@ async fn delete_tombstones_and_is_idempotent() {
     // 参数缺 -32602
     let e = call(&c, "clipboard.delete", json!({})).await.unwrap_err();
     assert_eq!(e.code, -32602);
-    daemon.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn import_returns_pending_shape() {
-    let home = tempfile::tempdir().unwrap();
-    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
-    let c = IpcClient::connect(home.path()).await.unwrap();
-    let r = call(&c, "clipboard.import", json!({})).await.unwrap();
-    assert_eq!(
-        r,
-        json!({ "entry_id": Value::Null, "pending": true }),
-        "本波 pending 形态(真读取 Task 9 接线)"
-    );
     daemon.shutdown().await.unwrap();
 }
 
@@ -414,23 +441,25 @@ async fn get_returns_full_text_and_list_previews_cap() {
     daemon.shutdown().await.unwrap();
 }
 
+/// capture 开关(R1 重裁定默认 ON):默认开 → set 关翻面 → 落盘 →
+/// 跨重启持久(重启回读 false)。
 #[tokio::test]
-async fn capture_switch_defaults_off_and_persists_across_restart() {
+async fn capture_switch_defaults_on_and_persists_across_restart() {
     let home = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
     let c = IpcClient::connect(home.path()).await.unwrap();
 
     let r = call(&c, "clipboard.capture_get", json!({})).await.unwrap();
-    assert_eq!(r, json!({ "enabled": false }), "默认 OFF(spec §1#12)");
+    assert_eq!(r, json!({ "enabled": true }), "默认 ON(R1 重裁定)");
 
-    let r = call(&c, "clipboard.capture_set", json!({ "enabled": true })).await.unwrap();
+    let r = call(&c, "clipboard.capture_set", json!({ "enabled": false })).await.unwrap();
     assert_eq!(r, json!({ "ok": true }));
     let r = call(&c, "clipboard.capture_get", json!({})).await.unwrap();
-    assert_eq!(r, json!({ "enabled": true }));
+    assert_eq!(r, json!({ "enabled": false }));
 
     // 落盘:settings.json 含 snake_case 键(Settings 无 rename_all)
     let body = std::fs::read_to_string(home.path().join("settings.json")).unwrap();
-    assert!(body.contains("\"clipboard_capture\": true"), "落盘断言: {body}");
+    assert!(body.contains("\"clipboard_capture\": false"), "落盘断言: {body}");
 
     // 参数校验 -32602
     let e = call(&c, "clipboard.capture_set", json!({})).await.unwrap_err();
@@ -440,12 +469,48 @@ async fn capture_switch_defaults_off_and_persists_across_restart() {
 
     // 跨重启持久:客户端句柄先弃(Windows 命名管道名随打开的客户句柄
     // 存续——不弃则 daemon2 同名重绑超时,contract_golden 收摊节同款纪律),
-    // 再收摊重开同 home,get true
+    // 再收摊重开同 home,get false
     drop(c);
     daemon.shutdown().await.unwrap();
     let daemon2 = Daemon::start(home.path(), opts(home.path())).await.unwrap();
     let c2 = IpcClient::connect(home.path()).await.unwrap();
     let r = call(&c2, "clipboard.capture_get", json!({})).await.unwrap();
+    assert_eq!(r, json!({ "enabled": false }), "重启后开关持久");
+    daemon2.shutdown().await.unwrap();
+}
+
+/// sync 开关(R1 新增,默认 OFF):默认关 → set 开翻面 → 落盘 → 跨重启
+/// 持久;参数校验 -32602。
+#[tokio::test]
+async fn sync_switch_defaults_off_and_persists_across_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+
+    let r = call(&c, "clipboard.sync_get", json!({})).await.unwrap();
+    assert_eq!(r, json!({ "enabled": false }), "默认 OFF(R1)");
+
+    let r = call(&c, "clipboard.sync_set", json!({ "enabled": true })).await.unwrap();
+    assert_eq!(r, json!({ "ok": true }));
+    let r = call(&c, "clipboard.sync_get", json!({})).await.unwrap();
+    assert_eq!(r, json!({ "enabled": true }));
+
+    let body = std::fs::read_to_string(home.path().join("settings.json")).unwrap();
+    assert!(
+        body.contains("\"clipboard_sync_to_system\": true"),
+        "落盘断言: {body}"
+    );
+
+    let e = call(&c, "clipboard.sync_set", json!({})).await.unwrap_err();
+    assert_eq!(e.code, -32602);
+    let e = call(&c, "clipboard.sync_set", json!({ "enabled": "开" })).await.unwrap_err();
+    assert_eq!(e.code, -32602);
+
+    drop(c);
+    daemon.shutdown().await.unwrap();
+    let daemon2 = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c2 = IpcClient::connect(home.path()).await.unwrap();
+    let r = call(&c2, "clipboard.sync_get", json!({})).await.unwrap();
     assert_eq!(r, json!({ "enabled": true }), "重启后开关持久");
     daemon2.shutdown().await.unwrap();
 }

@@ -30,15 +30,17 @@
 //! 为预览回环面(V4-1 T4):文件标识换短时回环句柄 + 127.0.0.1 口凭据
 //! (仅本机 UI 消费;handle 引用计数/60s 空闲兜底回收,见 preview::handles);
 //! `clipboard.*` 为超级剪切板面(V4-2 T7 起七臂,T8 评审裁定加 **get**
-//! 臂):list(双页投影/过滤/分页;**text 预览帽**——4 KiB 字节面字符边
-//! 界切,截断附 `text_truncated:true`)/get(条目全文 JSON——text 完整
-//! 无帽,文件条目 files 全列 ≤64;UI 展开行经本臂取全文)/thumb(b64)
-//! /confirm(确定=粘贴+置顶:翻 last_* max-wins + 对端
-//! 增量推 + event.clipboard_changed;粘贴动作沿 clipwin 命令缝
-//! clipboard::cmd,Task 9 消费)/delete(墓碑+广播)/import(pending 形态,
-//! 真读取 Task 9 接线)/capture_get|set(自动捕获开关,settings 默认关,
-//! 开关沿命令缝通知 clipwin)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式
-//! 记条 + 挂延迟渲染壳,origin_device=坐标设备);
+//! 臂;**R1 重裁定**动作拆分):list(双页投影/过滤/分页;**text 预览
+//! 帽**——4 KiB 字节面字符边界切,截断附 `text_truncated:true`)/get
+//! (条目全文 JSON——text 完整无帽,文件条目 files 全列 ≤64;UI 展开行
+//! 经本臂取全文)/thumb(b64)/**copy**(仅写系统剪切板,零 store 变更
+//! 零置顶零同步零事件)/**make_newest**(设为最新:翻 last_* max-wins、
+//! 对端增量推与 event.clipboard_changed;**不写系统剪切板**——写入面
+//! 拆给 copy 臂与 autosync 引擎)/delete(墓碑+广播)/capture_get|set
+//! (自动捕获开关,**默认开**,开关沿命令缝通知 clipwin)/sync_get|set
+//! (R1 新增:自动同步系统剪切板开关,默认关;autosync 引擎边沿触发、
+//! 本地捕获豁免)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
+//! 延迟渲染壳,origin_device=坐标设备);
 //! 未知方法回
 //! -32601。错误码约定:-32602 参数缺失/
 //! 非法;1 业务失败(验证码错误、服务器拒绝、传输失败报告、远端浏览/操作
@@ -178,11 +180,13 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.list" => clipboard_list(&state, params).await,
                 "clipboard.get" => clipboard_get(&state, params).await,
                 "clipboard.thumb" => clipboard_thumb(&state, params).await,
-                "clipboard.confirm" => clipboard_confirm(&state, params).await,
+                "clipboard.copy" => clipboard_copy(&state, params).await,
+                "clipboard.make_newest" => clipboard_make_newest(&state, params).await,
                 "clipboard.delete" => clipboard_delete(&state, params).await,
-                "clipboard.import" => clipboard_import(&state).await,
                 "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
                 "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
+                "clipboard.sync_get" => Ok(clipboard_sync_get(&state)),
+                "clipboard.sync_set" => clipboard_sync_set(&state, params).await,
                 "clipboard.note_copy" => clipboard_note_copy(&state, params).await,
                 other => Err(RpcError {
                     code: ERR_METHOD_NOT_FOUND,
@@ -2110,9 +2114,10 @@ async fn settings_set(state: &DaemonState, params: Value) -> Result<Value, RpcEr
     Ok(json!({}))
 }
 
-// ---------- 剪切板(clipboard.*;V4-2 T7) ----------
+// ---------- 剪切板(clipboard.*;V4-2 T7;R1 动作拆分) ----------
 
-use crate::clipboard::{emit_changed, ClipCmd, ClipEntry, ClipTomb, FILES_PER_ENTRY_CAP};
+use crate::clipboard::autosync::ClipChangeOrigin;
+use crate::clipboard::{emit_changed, write_cmd_for, ClipCmd, ClipEntry, ClipTomb, FILES_PER_ENTRY_CAP};
 
 /// list 缺省页长与帽(spec:default 60,cap 200;超出钳到帽不报错)。
 const CLIP_LIST_LIMIT_DEFAULT: u64 = 60;
@@ -2365,25 +2370,29 @@ async fn clipboard_thumb(state: &Arc<DaemonState>, params: Value) -> Result<Valu
     }))
 }
 
-/// 本机变更收口三连(V4-2 T7;store 变更返回 true 后调):脏集记账 →
-/// 对端增量推(在线对端 clipboard_push)→ IPC 事件广播。无变更不推不
-/// 发(幂等重放静默,serve push 臂同口径)。
-fn clip_notify_changed(state: &Arc<DaemonState>, id: &str) {
+/// 本机变更收口四连(V4-2 T7 三连;R1 起加 autosync 收口;store 变更返
+/// 回 true 后调):脏集记账 → 对端增量推(在线对端 clipboard_push)→
+/// IPC 事件广播 → 自动同步引擎入账(`origin` 标来源,引擎按边沿/豁免
+/// 判写;`MakeNewest` 可写,`LocalMutation` 豁免)。无变更不推不发(幂
+/// 等重放静默,serve push 臂同口径)。
+fn clip_notify_changed(state: &Arc<DaemonState>, id: &str, origin: ClipChangeOrigin) {
     let ids = [id.to_string()];
     crate::clipboard::sync::note_dirty(state, &ids);
     crate::clipboard::sync::broadcast_mutation(state);
     emit_changed(state, &ids);
+    crate::clipboard::autosync::note_store_change(state, origin, &ids);
 }
 
-/// `clipboard.confirm {id}` → `{ok:true}`(确定=粘贴,spec §2):置顶面 =
-/// 翻 last_device(本机;未登录 fallback 空串)+推 last_copied_ms 入
-/// store(max-wins 折叠,同文同 id 不重复)→ 本机变更三连;粘贴面 = 沿
-/// 命令缝交 clipwin(文字 SetText 写系统剪切板 / 文件 SetDeferredFiles
-/// 挂延迟渲染壳,Task 9 消费;无窗在场时缓冲,不拦应答)。**事件/增量推
-/// 无条件发**(同毫秒重确认折叠无变更时也发——确认动作每次都发生,UI
+/// `clipboard.make_newest {id}` → `{ok:true}`(**R1 重命名** = 原
+/// clipboard.confirm;「设为最新」):置顶面 = 翻 last_device(本机;未
+/// 登录 fallback 空串)+推 last_copied_ms 入 store(max-wins 折叠,同文
+/// 同 id 不重复)→ 本机变更四连(含 autosync,`MakeNewest` 来源)。**本
+/// 臂不再写系统剪切板**(R1 拆分:写入面 = clipboard.copy 手动 / autosync
+/// 引擎自动——开关开时本臂翻 newest 即边沿触发自动写)。**事件/增量推
+/// 无条件发**(同毫秒重置顶折叠无变更时也发——置顶动作每次都发生,UI
 /// 刷新面必须到;对端 push 同载荷幂等折叠,冗余无害;delete 臂与此不同
 /// :幂等重删无动作,无变更不发)。
-async fn clipboard_confirm(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+async fn clipboard_make_newest(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let id = need_str(&params, "id")?;
     let store = state.clipboard();
     let mut entry = store
@@ -2392,12 +2401,22 @@ async fn clipboard_confirm(state: &Arc<DaemonState>, params: Value) -> Result<Va
     entry.last_device = state.self_device_id().unwrap_or_default();
     entry.last_copied_ms = clipboard_now_ms();
     store.upsert(&entry);
-    clip_notify_changed(state, &id);
-    if entry.is_files {
-        state.clip_cmd_send(ClipCmd::SetDeferredFiles { entry_id: id });
-    } else {
-        state.clip_cmd_send(ClipCmd::SetText(entry.text));
-    }
+    clip_notify_changed(state, &id, ClipChangeOrigin::MakeNewest);
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.copy {id}` → `{ok:true}`(**R1 新增**,「复制」):**仅写
+/// 系统剪切板**(文字 SetText / 文件 SetDeferredFiles 延迟渲染壳,沿
+/// write_cmd_for 同一装配面与 autosync 自动写同缝——防回声自动覆盖),
+/// **零 store 变更、零置顶、零同步、零事件**(列表顺序不动,引擎无变更
+/// 事件可看,copy 永不被自动同步波及)。未知 id = 业务错(状态相关)。
+async fn clipboard_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let entry = state
+        .clipboard()
+        .get(&id)
+        .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
+    state.clip_cmd_send(write_cmd_for(&entry));
     Ok(json!({ "ok": true }))
 }
 
@@ -2412,25 +2431,38 @@ async fn clipboard_delete(state: &Arc<DaemonState>, params: Value) -> Result<Val
         deleted_by: state.self_device_id().unwrap_or_default(),
     };
     if state.clipboard().delete(&tomb) {
-        clip_notify_changed(state, &id);
+        // LocalMutation 来源:删除驱动的 newest 回退不自动写(autosync
+        // 豁免臂;悄悄改写用户剪切板不成体统),引擎只入账 newest。
+        clip_notify_changed(state, &id, ClipChangeOrigin::LocalMutation);
     }
     Ok(json!({ "ok": true }))
 }
 
-/// `clipboard.import {}` → `{entry_id:null, pending:true}`(本波形态:
-/// CaptureNow 入 clipwin 命令缝即返;真读取 Task 9 接线——clipwin 读现
-/// 行系统剪切板 → build_* 入 store → 事件刷新 UI,届时本臂演进为回真实
-/// entry_id。测试注入缝:lib.rs doc(hidden) clipboard_upsert_* 直插
-/// store,e2e 既有)。
-async fn clipboard_import(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
-    state.clip_cmd_send(ClipCmd::CaptureNow);
-    Ok(json!({ "entry_id": Value::Null, "pending": true }))
-}
-
-/// `clipboard.capture_get {}` → `{enabled}`(settings 权威;spec §1#12
-/// 默认关)。
+/// `clipboard.capture_get {}` → `{enabled}`(settings 权威;**R1 重裁定
+/// 默认开**,无首启提示)。
 fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
     json!({ "enabled": state.clipboard_capture() })
+}
+
+/// `clipboard.sync_get {}` → `{enabled}`(**R1 新增**;settings 权威,默
+/// 认关)。自动同步 = 历史 newest 变更时自动写系统剪切板(边沿触发、本
+/// 地捕获豁免,语义见 clipboard::autosync)。
+fn clipboard_sync_get(state: &Arc<DaemonState>) -> Value {
+    json!({ "enabled": state.clipboard_sync_to_system() })
+}
+
+/// `clipboard.sync_set {enabled}` → `{ok:true}`(**R1 新增**;落 settings
+/// 持久化)。引擎逐变更读权威值,无通知面(与 capture_set 的 Listen 沿
+/// 不同——自动同步没有挂/摘动作)。
+async fn clipboard_sync_set(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let enabled = need_bool(&params, "enabled")?;
+    state
+        .set_clipboard_sync_to_system(enabled)
+        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("设置自动同步失败: {e:#}")))?;
+    Ok(json!({ "ok": true }))
 }
 
 /// `clipboard.note_copy {device, paths}` → `{ok:true}`(V4-2 T10,in-Synshu
@@ -2447,7 +2479,8 @@ fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
 ///   proto 口径;拉取坐标以 path 为准,字节面在下载时核对)→ 纯核心
 ///   `build_files_entry_with_thumbs`,时刻面由本臂补(核心拆分裁定,
 ///   capture.rs 注);
-/// - 入库 + 变更三连(note_dirty→broadcast→emit,confirm 臂同形)+
+/// - 入库 + 变更四连(note_dirty→broadcast→emit→autosync,LocalMutation
+///   豁免臂:本臂已显式挂壳,autosync 不重复写)+
 ///   `SetDeferredFiles` 挂壳(壳即时可粘:in-Synshu 复制 → Explorer
 ///   粘贴转正面,spec §1#4;无 clipwin 在场时命令缓冲/满弃,无害)。
 async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
@@ -2486,9 +2519,9 @@ async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<
             crate::clipboard::capture::build_files_entry_with_thumbs(&store, &device, files_meta, thumbs);
         // 截断可见面(本地 builder 同款)+ 时刻面归调用方(核心拆分裁定,
         // capture.rs 注);last_device = 本机
-        // (复制动作发生地,confirm 臂同口径——origin 保持坐标系设备不动,
-        // spec §1#10;id 不含 last_*,同集合跨端折叠仍单条,max-wins 记
-        // 「谁最近复制」)。
+        // (复制动作发生地,make_newest 臂同口径——origin 保持坐标系设备
+        // 不动,spec §1#10;id 不含 last_*,同集合跨端折叠仍单条,max-wins
+        // 记「谁最近复制」)。
         e.last_copied_ms = now;
         e.origin_ms = now;
         e.last_device = self_device;
@@ -2503,14 +2536,16 @@ async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<
     })?;
     let id = entry.id.clone();
     store.upsert(&entry);
-    clip_notify_changed(state, &id);
+    // LocalMutation 来源(autosync 豁免臂):本臂已显式 SetDeferredFiles
+    // 挂壳(内容已在系统剪切板),自动同步不重复写。
+    clip_notify_changed(state, &id, ClipChangeOrigin::LocalMutation);
     state.clip_cmd_send(ClipCmd::SetDeferredFiles { entry_id: id });
     Ok(json!({ "ok": true }))
 }
 
 /// `clipboard.capture_set {enabled}` → `{ok:true}`(落 settings 持久化,
 /// 开关沿命令缝通知 clipwin 挂/摘 WM_CLIPBOARDUPDATE 监听——持久化失败
-/// 即不发,开关与监听不劈叉)。
+/// 即不发,开关与监听不劈叉;托盘「自动捕获复制」同一接线)。
 async fn clipboard_capture_set(
     state: &Arc<DaemonState>,
     params: Value,

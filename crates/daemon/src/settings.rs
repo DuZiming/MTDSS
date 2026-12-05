@@ -23,12 +23,25 @@ fn default_true() -> bool {
     true
 }
 
+/// clipboard_capture 的 serde 字段缺省(V4-2 R1 重裁定:自动捕获默认开)
+/// ——**必须走字段级缺省路径**:容器级 `#[serde(default)]` 对缺失字段取
+/// **字段类型零值**(bool=false),不取 struct Default 的非零值(探针实
+/// 证:Default::default() 为 true 而 `{"autostart":true}` 反序列化出
+/// false;`default_true` 同款教训)。字段缺失与 Default::default()(文
+/// 件缺失路径)两条路都得到 ON,但载体不同:前者靠本函数,后者靠
+/// Default 实现——两处都要改,漏一即劈叉。
+fn default_clipboard_capture() -> bool {
+    true
+}
+
 /// settings.json 内容:字段缺失或整个文件缺失均回退默认(serde default;
 /// Default 手写即 D8 默认面:autostart=false、recv_dir=None、
 /// update_auto_check=true(检查默认开)、update_auto_install=false(安装
-/// 默认关)、V4-2 T7 clipboard_capture=false(spec §1#12 自动捕获默认
-/// 关)。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
-/// 只写一处,不因派生 Default 的 bool 零值把检查默认翻成关)。
+/// 默认关)、V4-2 **R1 重裁定** clipboard_capture=true(自动捕获默认
+/// 开,无首启提示;取代 T7 的默认关——注意:非零默认**只能**靠字段级
+/// 缺省路径(default_true/default_clipboard_capture)承载,容器级
+/// serde(default) 取类型零值,见 default_clipboard_capture 注)/
+/// clipboard_sync_to_system=false(自动同步系统剪切板默认关,边沿触发)。
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -64,17 +77,31 @@ pub struct Settings {
     /// 迁入设置面,改名下次登录生效(既有语义)。
     #[serde(default)]
     pub device_name: Option<String>,
-    /// 剪切板自动捕获(V4-2 T7,spec §1#12 **默认关**、升级与新装一致、
-    /// 无首启提示):关 = 系统剪切板变化不自动入条;开 = clipwin(Task 9)
-    /// 挂 WM_CLIPBOARDUPDATE 监听。UI 剪切板窗口 ⚙ 与
-    /// clipboard.capture_set 读写同一字段(state.set_clipboard_capture)。
-    #[serde(default)]
+    /// 剪切板自动捕获(V4-2;**R1 重裁定默认开**、无首启提示——取代
+    /// T7 spec §1#12 的默认关):开 = clipwin 挂 WM_CLIPBOARDUPDATE
+    /// 监听,系统复制即刻入历史;关 = 不自动入条。UI 剪切板窗口 ⚙、
+    /// clipboard.capture_set RPC 与托盘「自动捕获复制」读写同一字段
+    /// (state.set_clipboard_capture)。**默认开靠字段级缺省路径**
+    /// (default_clipboard_capture;容器级 default 取类型零值,见该
+    /// 函数注)。
+    #[serde(default = "default_clipboard_capture")]
     pub clipboard_capture: bool,
+    /// 剪切板自动同步到系统剪切板(V4-2 **R1 新增**,默认关):开 =
+    /// 历史 newest 变更时自动写入系统剪切板(文字 SetText / 文件延迟
+    /// 渲染壳);**边沿触发**——仅在 newest 变更时刻写一次,绝不连续
+    /// 重申;本地捕获驱动的 newest 变更豁免(内容定义上已在系统剪切
+    /// 板,回写是噪声)。写入面 = clipboard/autosync 引擎(逐变更读
+    /// 本权威值);UI 设置页与托盘「自动同步到系统剪切板」读写同一
+    /// 字段(state.set_clipboard_sync_to_system)。
+    #[serde(default)]
+    pub clipboard_sync_to_system: bool,
 }
 
 impl Default for Settings {
     /// D8 默认面 + V3-4 五新字段旧行为缺省(见类型注释);serde 的容器/
-    /// 字段缺省同源于此。
+    /// 字段缺省:字段级路径(default_true/default_clipboard_capture)承
+    /// 载非零默认,容器级 serde(default) 只兜类型零值字段(探针实证,
+    /// default_clipboard_capture 注)——文件缺失路径从本实现取值。
     fn default() -> Self {
         Self {
             autostart: false,
@@ -86,7 +113,8 @@ impl Default for Settings {
             trust_mode: false,
             trusted_roots: Vec::new(),
             device_name: None,
-            clipboard_capture: false,
+            clipboard_capture: true,
+            clipboard_sync_to_system: false,
         }
     }
 }
@@ -158,41 +186,62 @@ mod tests {
         assert_eq!(s2.device_name, None, "文件缺失 → 无设备名");
     }
 
-    /// V4-2 T7(spec §1#12):clipboard_capture 缺省面——老 settings.json
-    /// (无新字段)与全新 home(文件缺失)两条路径都默认 **OFF**(自动
-    /// 捕获默认关、无首启提示,升级与新装一致)。
+    /// V4-2 R1 重裁定(取代 T7 spec §1#12 的默认关):clipboard_capture
+    /// 缺省面——老 settings.json(无新字段)与全新 home(文件缺失)两条
+    /// 路径都默认 **ON**(自动捕获默认开、无首启提示);升级文件自动
+    /// 获得 ON(字段缺省即默认,无需迁移)。
     #[test]
-    fn clipboard_capture_defaults_off_for_old_and_missing_settings() {
+    fn clipboard_capture_defaults_on_for_old_and_missing_settings() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("settings.json"), r#"{"autostart":true}"#).unwrap();
         let s = Settings::load(dir.path()).unwrap();
-        assert!(!s.clipboard_capture, "老 settings.json → 自动捕获默认关");
+        assert!(s.clipboard_capture, "老 settings.json → 自动捕获默认开");
 
         let fresh = tempfile::tempdir().unwrap();
         let s2 = Settings::load(fresh.path()).unwrap();
-        assert!(!s2.clipboard_capture, "文件缺失 → 自动捕获默认关");
+        assert!(s2.clipboard_capture, "文件缺失 → 自动捕获默认开");
     }
 
-    /// V4-2 T7:capture 开关写读回环(save→load 同值;clipboard.capture_set
-    /// 的落盘面),既有字段不受影响。
+    /// V4-2 R1 新增:clipboard_sync_to_system 缺省面——老 settings.json
+    /// (无新字段)与全新 home(文件缺失)两条路径都默认 **OFF**(自动
+    /// 同步默认关,升级零行为变化)。
     #[test]
-    fn clipboard_capture_roundtrip_through_settings_json() {
+    fn clipboard_sync_to_system_defaults_off_for_old_and_missing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"autostart":true}"#).unwrap();
+        let s = Settings::load(dir.path()).unwrap();
+        assert!(!s.clipboard_sync_to_system, "老 settings.json → 自动同步默认关");
+
+        let fresh = tempfile::tempdir().unwrap();
+        let s2 = Settings::load(fresh.path()).unwrap();
+        assert!(!s2.clipboard_sync_to_system, "文件缺失 → 自动同步默认关");
+    }
+
+    /// V4-2 R1:两剪切板开关写读回环(save→load 同值;capture_set/
+    /// sync_set RPC 与托盘双开关的落盘面),既有字段不受影响。
+    #[test]
+    fn clipboard_toggles_roundtrip_through_settings_json() {
         let dir = tempfile::tempdir().unwrap();
         let s = Settings {
             clipboard_capture: true,
+            clipboard_sync_to_system: true,
             ..Settings::default()
         };
         s.save(dir.path()).unwrap();
         let back = Settings::load(dir.path()).unwrap();
-        assert!(back.clipboard_capture, "开关随 settings.json 持久");
+        assert!(back.clipboard_capture, "捕获开关随 settings.json 持久");
+        assert!(back.clipboard_sync_to_system, "同步开关随 settings.json 持久");
         assert!(!back.autostart, "既有字段不受影响");
-        // 关回:同一路径可逆(UI ⚙ 二次点击关)
+        // 双双关回:同一路径可逆(托盘/设置页二次点击关)。
         let off = Settings {
             clipboard_capture: false,
+            clipboard_sync_to_system: false,
             ..Settings::default()
         };
         off.save(dir.path()).unwrap();
-        assert!(!Settings::load(dir.path()).unwrap().clipboard_capture);
+        let back = Settings::load(dir.path()).unwrap();
+        assert!(!back.clipboard_capture);
+        assert!(!back.clipboard_sync_to_system);
     }
 
     /// V3-4 §5:五新字段写读回环(save→load 同值),且既有字段不受影响
@@ -210,7 +259,8 @@ mod tests {
             trust_mode: true,
             trusted_roots: vec![r"D:\媒体库".into(), r"C:\代码".into()],
             device_name: Some("台式机".into()),
-            clipboard_capture: false,
+            clipboard_capture: true,
+            clipboard_sync_to_system: false,
         };
         s.save(dir.path()).unwrap();
         let back = Settings::load(dir.path()).unwrap();
@@ -219,6 +269,8 @@ mod tests {
         assert!(back.trust_mode);
         assert_eq!(back.trusted_roots, vec![r"D:\媒体库".to_string(), r"C:\代码".to_string()]);
         assert_eq!(back.device_name.as_deref(), Some("台式机"));
+        assert!(back.clipboard_capture, "剪切板双开关照常读出");
+        assert!(!back.clipboard_sync_to_system, "同步开关照常读出");
         assert!(back.autostart, "既有字段不受影响");
         assert_eq!(back.recv_dir.as_deref(), Some(r"C:\_recv"));
     }

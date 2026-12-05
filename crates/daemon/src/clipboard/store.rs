@@ -124,6 +124,23 @@ impl ClipboardStore {
         v
     }
 
+    /// 最新条目快照(last_copied_ms 最大、平局 id 小 = entries() 降序首条
+    /// 同口径;R1 autosync 引擎的 newest 判定消费,免全量克隆整形)。
+    pub(crate) fn newest(&self) -> Option<ClipEntry> {
+        lock_ok(&self.inner)
+            .entries
+            .values()
+            .max_by(|a, b| {
+                // max_by 语义:比较子对 (a, b) 回 Greater = a 胜 → 逐对比
+                // ms 大者胜;平局 id 小者胜(b.id.cmp(a.id) 对 a 小回
+                // Greater),与 sort_entries_desc 的降序首条同判定。
+                a.last_copied_ms
+                    .cmp(&b.last_copied_ms)
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .cloned()
+    }
+
     /// 按 id 取一条(克隆快照)。
     pub(crate) fn get(&self, id: &str) -> Option<ClipEntry> {
         lock_ok(&self.inner).entries.get(id).cloned()
@@ -617,6 +634,42 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::clipboard::{files_entry_id, text_entry_id, HISTORY_KEEP};
+
+    /// newest()(R1 autosync 消费面):取 last_copied_ms **最大**者,
+    /// 平局 id **小**者(= entries() 降序首条同口径)——比较子方向钉死,
+    /// 防反取出最老(autosync 边沿判定即全错)。
+    #[test]
+    fn newest_picks_max_ts_then_smallest_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClipboardStore::start(dir.path());
+        // 时标用现实值防 TTL 误触(store 每次 upsert 都过 90 天轮换)。
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        assert!(store.newest().is_none(), "空仓 = None");
+        store.upsert(&text_entry("a", base, "d"));
+        assert_eq!(store.newest().unwrap().id, text_entry_id("a"));
+        store.upsert(&text_entry("b", base + 10, "d"));
+        assert_eq!(
+            store.newest().unwrap().id,
+            text_entry_id("b"),
+            "时标最大者胜(非最老)"
+        );
+        // 平局:id 小者胜(降序首条同口径;同 ms 双条)
+        let tie_small = text_entry("zzz", base + 10, "d");
+        let tie_big = text_entry("yyy", base + 10, "d");
+        // 构造「id 字典序小但时标并列」:zzz 的 sha256 与 yyy 的相对序未知,
+        // 直接双条同 ms 断言 newest ∈ {小 id} 且与 entries() 首条一致——
+        // 判定与降序整形同源,双口径互证。
+        store.upsert(&tie_small);
+        store.upsert(&tie_big);
+        let n = store.newest().unwrap();
+        let first = store.entries().first().unwrap().clone();
+        assert_eq!(n.id, first.id, "newest 与 entries() 降序首条同判定");
+        assert_eq!(n.last_copied_ms, base + 10);
+        assert!(n.id <= tie_big.id, "平局取 id 小者: n={} big={}", n.id, tie_big.id);
+    }
 
     /// 文字条目速造(id 随文,ts 用现实时标防 TTL 误触)。
     fn text_entry(text: &str, ts: u64, dev: &str) -> ClipEntry {

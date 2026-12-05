@@ -126,8 +126,15 @@ pub(crate) async fn push_body(
         .map_err(|join| format!("剪切板 push 任务收尾失败: {join}"))?;
     if !applied_ids.is_empty() {
         // 变更才广播(幂等重推/压制静默);广播失败无消费方,不拦应答。
-        // 发射点单源化(T7):cmd::emit_changed 为唯一出口,api 七臂同帧形。
+        // 发射点单源化(T7):cmd::emit_changed 为唯一出口,api 臂同帧形。
         super::cmd::emit_changed(state, &applied_ids);
+        // 自动同步收口(R1):远端推送应用 = 可写来源——引擎再判边沿与
+        // 开关,翻 newest 且开关开时自动写系统剪切板(被动收件即刻可粘)。
+        super::autosync::note_store_change(
+            state,
+            super::autosync::ClipChangeOrigin::RemotePush,
+            &applied_ids,
+        );
     }
     let applied = u32::try_from(applied_ids.len()).unwrap_or(u32::MAX);
     Ok(mtdss_proto::ctrl::ClipboardPushResp { applied })

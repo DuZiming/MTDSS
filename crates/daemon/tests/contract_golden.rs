@@ -1460,16 +1460,14 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     assert_eq!(msg, "条目不存在: 不存在的 id");
     put(&mut g, "clipboard.get.missing", req, resp);
 
-    // import(手动导入):daemon 侧本波为「测试注入缝」形态——命令入
-    // clipwin 缝,真读取 Task 9 接线;响应恒 pending 形态。
-    let (req, resp) = c.rpc("clipboard.import", json!({})).await;
-    assert_eq!(parse_result(&resp), json!({ "entry_id": null, "pending": true }));
-    put(&mut g, "clipboard.import", req, resp);
+    // import(R1 摘除):OFF 模式导入钮随 R1 重裁定退场,clipboard.import
+    // RPC 臂与 golden 一并移除(手动入条面不再存在;测试注入缝 =
+    // lib.rs doc(hidden) clipboard_upsert_* 直插 store,不进契约)。
 
-    // 自动捕获开关:缺省 OFF(spec §1#12,fixture home 无 settings.json =
-    // 全新装机同源)→ set 落盘翻面 → get true。
+    // 自动捕获开关:缺省 ON(R1 重裁定,fixture home 无 settings.json =
+    // 全新装机同源)→ set 落盘翻面 → get true(幂等重设,同值)。
     let (req, resp) = c.rpc("clipboard.capture_get", json!({})).await;
-    assert_eq!(parse_result(&resp), json!({ "enabled": false }), "默认关");
+    assert_eq!(parse_result(&resp), json!({ "enabled": true }), "默认开(R1)");
     put(&mut g, "clipboard.capture_get", req, resp);
 
     let (req, resp) = c.rpc("clipboard.capture_set", json!({ "enabled": true })).await;
@@ -1480,12 +1478,38 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     assert_eq!(parse_result(&resp), json!({ "enabled": true }));
     g.insert("clipboard.capture_get.enabled.json".into(), resp);
 
-    // confirm(置顶)/ delete(墓碑):本波固定 {ok:true} 形态;置顶翻
-    // last_*/广播的语义面归 api e2e(golden 只钉响应与事件帧——置顶后
-    // 的时间戳是现实值,列表形态不可逐字节入锚)。
-    let (req, resp) = c.rpc("clipboard.confirm", json!({ "id": id_a })).await;
+    // 自动同步开关(R1 新增):缺省 OFF → set 落盘翻面。响应面与
+    // capture_set 同形;引擎行为面(边沿触发/来源豁免)归 autosync 单测,
+    // golden 只钉开关 RPC 形状。
+    let (req, resp) = c.rpc("clipboard.sync_get", json!({})).await;
+    assert_eq!(parse_result(&resp), json!({ "enabled": false }), "自动同步默认关");
+    put(&mut g, "clipboard.sync_get", req, resp);
+
+    let (req, resp) = c.rpc("clipboard.sync_set", json!({ "enabled": true })).await;
     assert_eq!(parse_result(&resp), json!({ "ok": true }));
-    put(&mut g, "clipboard.confirm", req, resp);
+    put(&mut g, "clipboard.sync_set", req, resp);
+
+    // copy(复制,R1 新增):仅写系统剪切板,响应恒 {ok:true};未知 id
+    // 业务错(状态相关)。写动作本身(clipwin 命令缝)不进 golden——
+    // 契约面只有应答形状。
+    let (req, resp) = c.rpc("clipboard.copy", json!({ "id": id_big })).await;
+    assert_eq!(parse_result(&resp), json!({ "ok": true }));
+    put(&mut g, "clipboard.copy", req, resp);
+
+    let (req, resp) = c.rpc("clipboard.copy", json!({ "id": "不存在的 id" })).await;
+    let (code, msg) = parse_error(&resp);
+    assert_eq!(code, 1, "未知 id 是业务错误");
+    assert_eq!(msg, "条目不存在: 不存在的 id");
+    put(&mut g, "clipboard.copy.missing", req, resp);
+
+    // make_newest(设为最新,R1 改名自 confirm)/ delete(墓碑):本波
+    // 固定 {ok:true} 形态;置顶翻 last_*/广播的语义面归 api e2e(golden
+    // 只钉响应与事件帧——置顶后的时间戳是现实值,列表形态不可逐字节入
+    // 锚)。R1 拆分:make_newest 不写系统剪切板(写入面 = copy 臂 +
+    // autosync 引擎),响应与 confirm 时代逐字节同形。
+    let (req, resp) = c.rpc("clipboard.make_newest", json!({ "id": id_a })).await;
+    assert_eq!(parse_result(&resp), json!({ "ok": true }));
+    put(&mut g, "clipboard.make_newest", req, resp);
 
     let (req, resp) = c.rpc("clipboard.delete", json!({ "id": id_b })).await;
     assert_eq!(parse_result(&resp), json!({ "ok": true }));
@@ -1514,9 +1538,9 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     }
     g.insert("event.login.json".into(), ev_login);
     g.insert("event.transfer.json".into(), ev_transfer);
-    // 真捕获:clipboard.confirm 触发的变更帧(V4-2 T7;ids = 置顶条目 id,
-    // 与 delete/远端 push 的帧同形,单帧钉死形状)。
-    let ev_clip = take_event(&c.events, "event.clipboard_changed(confirm)", |v| {
+    // 真捕获:clipboard.make_newest 触发的变更帧(V4-2 T7;R1 改名,
+    // ids = 被置顶条目 id,与 delete/远端 push 的帧同形,单帧钉死形状)。
+    let ev_clip = take_event(&c.events, "event.clipboard_changed(make_newest)", |v| {
         v["method"] == "event.clipboard_changed"
     });
     {
@@ -1524,7 +1548,7 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
         assert_eq!(
             v["params"]["ids"],
             json!([clip_text_id(CLIP_TEXT_A)]),
-            "confirm 帧的 ids = 被置顶条目: {v}"
+            "make_newest 帧的 ids = 被置顶条目: {v}"
         );
     }
     g.insert("event.clipboard_changed.json".into(), ev_clip);

@@ -25,9 +25,10 @@
 //! [`parse_hdrop_wide`] 纯缝解宽路径表),落空再 CF_UNICODETEXT(文字;
 //! GlobalSize 预检免读超帽巨块),两落空 = 无可捕获只推进基线。产得
 //! 条目经 T8 `build_*` → `store.upsert`(hash 去重/max-wins)→ 变更才
-//! 走通知三连(note_dirty → broadcast_mutation → emit_changed,与
-//! api::clip_notify_changed 同形)。捕获的 origin/last device 用
-//! `state.self_device_id()`(未登录空串,api confirm 同口径)。
+//! 走通知四连(note_dirty → broadcast_mutation → emit_changed →
+//! autosync 入账,LocalCapture 豁免臂——与 api::clip_notify_changed 同
+//! 形)。捕获的 origin/last device 用
+//! `state.self_device_id()`(未登录空串,api make_newest 同口径)。
 //!
 //! 启动基线:监听挂上前取一次 seq 作 `last_seq`——daemon 启动不倒捕
 //! 「启动前就在剪贴板里的旧内容」,只捕**此后**的变更。
@@ -36,7 +37,8 @@
 //!
 //! SetText / SetDeferredFiles 写系统剪贴板成功后把「写后 seq」记入有界
 //! 自写表(最近 16 次,FIFO 逐出,[`SelfWrites`]);系统随后的
-//! WM_CLIPBOARDUPDATE 携同 seq,过闸时命中即吞——自家确认不回捕成
+//! WM_CLIPBOARDUPDATE 携同 seq,过闸时命中即吞——自家写(copy 臂 /
+//! autosync 自动写,同一 SetText/SetDeferred 入口)不回捕成
 //! 「新复制」。表有界即可,命中不清除(16 深度远超人手速回声窗口)。
 //!
 //! ## 热键
@@ -58,7 +60,7 @@
 //!   WM_RENDERALLFORMATS / WM_DESTROYCLIPBOARD 全部投递给**剪贴板属主
 //!   窗**,NULL 属主下 WM_RENDERFORMAT 无处可达,声明式壳结构性死
 //!   (fix round 1,关键修订)。
-//! - **读路径(WM_CLIPBOARDUPDATE / CaptureNow)= NULL 打开**:读不改
+//! - **读路径(WM_CLIPBOARDUPDATE)= NULL 打开**:读不改
 //!   变属主、无所有权语义,只需进入剪贴板拿数据;以本窗打开反而会在
 //!   关闭时短暂持有属主面,无收益。
 //!
@@ -90,11 +92,11 @@
 //!
 //! `clipwin::start` 在 `Daemon::start_inner` 的 `if opts.tray` 块内调用
 //! (托盘同款条件,**非**无条件):e2e 测试 daemon(opts 恒 tray:false)
-//! 不得长消息窗/抢热键/**真写系统剪贴板**(SetText/CaptureNow 会碰测试
-//! 机的真实剪贴板——仓库纪律是测试零机器副作用,lib.rs 的
+//! 不得长消息窗/抢热键/**真写系统剪贴板**(SetText 会碰测试机的真实
+//! 剪贴板——仓库纪律是测试零机器副作用,lib.rs 的
 //! `#[cfg(not(test))]` 注册表清扫同款顾虑);生产 `--no-tray` 即 headless
-//! 形态,交互面(托盘/热键/捕获窗)一并缺席——捕获默认关(settings
-//! §1#12),api 七臂的命令在通道缓冲/满弃,无害空转(T7 cmd 注)。
+//! 形态,交互面(托盘/热键/捕获窗)一并缺席——api 臂与 autosync 引擎的
+//! 命令在通道缓冲/满弃,无害空转(T7 cmd 注)。
 //!
 //! ## 纯缝与测试布局(tray 先例的对照裁定)
 //!
@@ -467,7 +469,7 @@ unsafe fn create_message_window() -> Option<HWND> {
 /// DispatchMessage 重入——写剪贴板触发的 WM_CLIPBOARDUPDATE 是**投递**
 /// 而非发送,下一轮泵才到,自写表接住)。**所有权不变量(模块注)**:
 /// 写臂(SetText/SetDeferredFiles)以 ctx.hwnd 打开剪贴板,EmptyClipboard
-/// 后属主 = 本窗(延迟渲染投递面);读臂(CaptureNow)NULL 打开。同步
+/// 后属主 = 本窗(延迟渲染投递面)。同步
 /// 到窗的消息面:本窗已是属主时(前次写在场),下一写臂的 EmptyClipboard
 /// 会**同步发** WM_DESTROYCLIPBOARD 给本窗(属主清场告知)——此刻
 /// dispatch_cmd 正持 PUMP 独占借用,wndproc 的 try_borrow 兜底臂直通
@@ -480,15 +482,6 @@ fn dispatch_cmd(cmd: ClipCmd) {
         };
         match cmd {
             ClipCmd::Listen { on } => set_listener(on),
-            ClipCmd::CaptureNow => {
-                // 手动导入(clipboard.import 臂;Task 9 接线):不问捕获
-                // 开关(设计钉死「手动导入无视开关」);读后推进基线,
-                // 自动臂不重捕同内容。
-                if let Some(id) = capture_and_notify(&ctx.state, &ctx.rt) {
-                    tracing::info!(id = %id, "剪切板手动导入入库");
-                }
-                ctx.last_seq = unsafe { GetClipboardSequenceNumber() };
-            }
             ClipCmd::SetText(text) => match unsafe { write_clipboard_text(ctx.hwnd, &text) } {
                 SetTextOutcome::Written(seq) => {
                     ctx.pending_deferred = None; // EmptyClipboard 已清场,文件壳不复存在
@@ -557,10 +550,10 @@ fn set_listener(on: bool) {
 }
 
 // ---------------------------------------------------------------------------
-// 捕获面(WM_CLIPBOARDUPDATE 与 CaptureNow 共用)
+// 捕获面(WM_CLIPBOARDUPDATE)
 // ---------------------------------------------------------------------------
 
-/// 读现行剪贴板 → build_* 条目 → upsert → 变更通知三连。返回条目 id
+/// 读现行剪贴板 → build_* 条目 → upsert → 变更通知四连。返回条目 id
 /// (None = 无可捕获内容:格式缺席/全被过滤/超帽)。CF_HDROP 先、
 /// CF_UNICODETEXT 后(模块注);HDROP 产不出条目(如纯文件夹复制,
 /// capture 存在性过滤剔目录后剔空)落空时**落到文字臂**——Explorer 复
@@ -576,13 +569,16 @@ fn capture_and_notify(state: &Arc<DaemonState>, rt: &Handle) -> Option<String> {
     Some(entry.id)
 }
 
-/// 变更通知三连(api::clip_notify_changed 同形:note_dirty →
-/// broadcast_mutation → emit_changed)在 **daemon 运行时**上排程——泵
-/// 线程无 tokio 上下文,broadcast_mutation 内部 tokio::spawn 会 panic,
-/// 必须经 Handle::spawn 投回。upsert 已在本线程同步完成,排程任务只做
-/// 通知面;daemon 收尾瞬窗内运行时已拆台时 spawn 会 panic,catch_unwind
-/// 吞掉留痕(不让泵线程带 panic 溅 stderr;变更已落 store,丢的只是
-/// 一次通知)。
+/// 变更通知四连(api::clip_notify_changed 同形:note_dirty →
+/// broadcast_mutation → emit_changed → autosync 入账)在 **daemon 运行
+/// 时**上排程——泵线程无 tokio 上下文,broadcast_mutation 内部
+/// tokio::spawn 会 panic,必须经 Handle::spawn 投回。upsert 已在本线程
+/// 同步完成,排程任务只做通知面;来源标 `LocalCapture`(autosync 豁免
+/// 臂:内容刚从系统剪切板读出,自动同步不回写,只入账 newest——clipwin
+/// 真机自证:自家 SetText/SetDeferred 写成功的 seq 记自写表,捕获面吞同
+/// seq 回声,自动写路径同理闭环)。daemon 收尾瞬窗内运行时已拆台时
+/// spawn 会 panic,catch_unwind 吞掉留痕(不让泵线程带 panic 溅 stderr;
+/// 变更已落 store,丢的只是一次通知)。
 fn notify_changed(rt: &Handle, state: &Arc<DaemonState>, id: &str) {
     let st = Arc::clone(state);
     let id = id.to_string();
@@ -592,6 +588,11 @@ fn notify_changed(rt: &Handle, state: &Arc<DaemonState>, id: &str) {
             crate::clipboard::sync::note_dirty(&st, &ids);
             crate::clipboard::sync::broadcast_mutation(&st);
             emit_changed(&st, &ids);
+            crate::clipboard::autosync::note_store_change(
+                &st,
+                crate::clipboard::autosync::ClipChangeOrigin::LocalCapture,
+                &ids,
+            );
         });
     }));
     if scheduled.is_err() {

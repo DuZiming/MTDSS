@@ -1,13 +1,15 @@
 //! 剪切板(V4-2 超级剪切板):条目模型、合并规则与本地存储。
 //!
-//! 本模块汇出八面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
+//! 本模块汇出九面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
 //! 转换、常量)、[`merge`](T4:合并规则/轮换/digest 折叠哈希)、[`store`]
 //! (T3:内存权威 + 250ms 去抖原子写 + 轮换/保险丝 + blob)、[`serve`]
 //! (T5:ctrl 响应端三臂 digest/push 单帧、fetch 流式,serve 双缝链头)、
 //! [`sync`](T6:发起端同步 actor——连接即对账/在线增量广播/旧端跳过)、
-//! [`cmd`](T7:clipwin 命令缝与变更事件)、[`capture`](T8:捕获构建纯
-//! 核心——上限/缩略图预算/远端缩略图拉取)、[`render`](T10:延迟渲染
-//! 决策与拉取执行——render_plan/build_hdrop_bytes/execute_pull)。
+//! [`cmd`](T7:clipwin 命令缝与变更事件;R1 起含 copy/autosync 共用的
+//! write_cmd_for 装配单点)、[`capture`](T8:捕获构建纯核心——上限/
+//! 缩略图预算/远端缩略图拉取)、[`render`](T10:延迟渲染决策与拉取执行
+//! ——render_plan/build_hdrop_bytes/execute_pull)、[`autosync`](R1 重
+//! 裁定:自动同步系统剪切板引擎——newest 边沿触发、来源豁免)。
 //!
 //! **豁免注**:T2/T3 的模块级 `#[allow(dead_code)]`(model/store)已随
 //! T8 捕获面接线摘除——model 的捕获上限、id 哈希与 store 的 put_thumb
@@ -37,6 +39,10 @@ pub(crate) mod capture;
 /// 路径 + 下载看门狗),语义见 [`render`]。消费面 = clipwin 泵臂
 /// (WM_RENDERFORMAT)与 lib.rs doc(hidden) 直驱缝(e2e)。
 pub(crate) mod render;
+/// 自动同步系统剪切板引擎(V4-2 R1 重裁定):newest 边沿触发 + 来源豁免
+/// (远端推送/make-newest 写,本地捕获/本机变更只入账),语义见
+/// [`autosync`]。
+pub(crate) mod autosync;
 
 // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
 // 与存储常量。
@@ -55,6 +61,9 @@ pub(crate) use model::{from_proto, to_proto};
 // 已接线(T7 api 七臂 + state 通道缝):命令类型与事件发射点(事件名
 // 常量 cmd 内自消费,不外借)。
 pub(crate) use cmd::{emit_changed, ClipCmd, CLIP_CMD_CAP};
+
+// 已接线(R1 api copy 臂 + autosync 引擎):写命令装配单点。
+pub(crate) use cmd::write_cmd_for;
 
 // 已接线(T10 clipwin 泵臂 + lib.rs doc(hidden) 直驱缝):延迟渲染决策/
 // 装配/缓存根名三面(execute_pull 经 render 模块路径直调——签名含

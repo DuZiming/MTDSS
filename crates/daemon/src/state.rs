@@ -166,6 +166,10 @@ pub(crate) struct DaemonState {
     /// 簿记与计数单份(语义见 clipboard::sync)。随 state 常驻(进程内
     /// 单份,双 daemon 测试态各持独立实例互不串扰)。
     clipboard_sync: Arc<crate::clipboard::sync::ClipboardSyncActor>,
+    /// 剪切板自动同步引擎(V4-2 R1 重裁定):remembered newest 的进程内
+    /// 单份(语义见 clipboard::autosync;不持久化,构造期从 store 播种
+    /// 不写)。
+    clipboard_autosync: Arc<crate::clipboard::autosync::AutosyncActor>,
     /// 剪切板 serve 旧端形态注错(V4-2 T6 e2e 专用,生产恒 false):
     /// 置位即剪切板三臂回「缺 body INTERNAL」单帧(旧端线上形态),
     /// sync 跳过集的实机断言面;经 doc(hidden) Daemon 缝翻转。
@@ -263,6 +267,10 @@ impl DaemonState {
         // 剪切板存储随 state 常驻(V4-2 T5):start 读镜像入内存 + 拉专属
         // 写线程(损坏从空重开自愈走对端对账,不拦 daemon 启动)。
         let clipboard = crate::clipboard::ClipboardStore::start(home);
+        // 自动同步引擎(V4-2 R1):构造期播种 store 现行 newest(不写——
+        // 重启不倒写系统剪切板,首个真变更按边沿出手)。
+        let clipboard_autosync = Arc::new(crate::clipboard::autosync::AutosyncActor::new());
+        clipboard_autosync.seed(clipboard.newest().map(|e| e.id.clone()));
         // 命令通道缝(V4-2 T7):构造期开好,发送端进 state、接收端收单槽
         // 等 Task 9 的 clipwin 领走(无窗在场时七臂命令缓冲/满弃,无害)。
         let (clip_cmd_tx, clip_cmd_rx) =
@@ -314,6 +322,7 @@ impl DaemonState {
             tasks,
             clipboard,
             clipboard_sync: Arc::new(crate::clipboard::sync::ClipboardSyncActor::new()),
+            clipboard_autosync,
             clipboard_old_peer_fault: AtomicBool::new(false),
             clip_cmd_tx,
             clip_cmd_rx_slot: std::sync::Mutex::new(Some(clip_cmd_rx)),
@@ -533,7 +542,7 @@ impl DaemonState {
         Ok(())
     }
 
-    /// 剪切板自动捕获开关(V4-2 T7,settings 权威;spec §1#12 默认关)。
+    /// 剪切板自动捕获开关(V4-2;R1 重裁定默认开)。
     pub(crate) fn clipboard_capture(&self) -> bool {
         self.settings.lock().unwrap().clipboard_capture
     }
@@ -541,13 +550,35 @@ impl DaemonState {
     /// 设置剪切板自动捕获:仅持久化(先翻内存后落盘,set_update_install
     /// 同款写序——落盘失败内存已翻,读面即时生效;开关可重入,重启读盘
     /// 回旧值,无危害半程态)。监听挂/摘的 clipwin 通知不在本方法——api
-    /// 臂在成功返回后沿命令通道发 Listen(纯持久化失败即不发,开关与监
-    /// 听不劈叉)。
+    /// 臂与托盘在成功返回后沿命令通道发 Listen(纯持久化失败即不发,开
+    /// 关与监听不劈叉)。
     pub(crate) fn set_clipboard_capture(&self, enabled: bool) -> Result<()> {
         let mut settings = self.settings.lock().unwrap();
         settings.clipboard_capture = enabled;
         settings.save(&self.home)?;
         Ok(())
+    }
+
+    /// 剪切板自动同步系统剪切板开关(V4-2 R1 新增,默认关)。
+    pub(crate) fn clipboard_sync_to_system(&self) -> bool {
+        self.settings.lock().unwrap().clipboard_sync_to_system
+    }
+
+    /// 设置剪切板自动同步:仅持久化(set_clipboard_capture 同款写序)。
+    /// 引擎逐变更读本权威值(autosync::note_store_change),无需通知面。
+    pub(crate) fn set_clipboard_sync_to_system(&self, enabled: bool) -> Result<()> {
+        let mut settings = self.settings.lock().unwrap();
+        settings.clipboard_sync_to_system = enabled;
+        settings.save(&self.home)?;
+        Ok(())
+    }
+
+    /// 自动同步引擎句柄克隆(R1;note_store_change 内部经 state 直取,
+    /// 本出借面 = 测试播种/断言)。
+    pub(crate) fn clipboard_autosync(
+        &self,
+    ) -> Arc<crate::clipboard::autosync::AutosyncActor> {
+        self.clipboard_autosync.clone()
     }
 
     /// 剪切板命令通道 best-effort 发送(V4-2 T7;语义见 clipboard::cmd):
