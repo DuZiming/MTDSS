@@ -887,7 +887,7 @@ pub async fn logout(state: State<'_, DaemonBridge>) -> Result<(), String> {
     rpc(&state, "login.logout", json!({}), RPC_TIMEOUT).await.map(|_| ())
 }
 
-// ---------- 超级剪切板(V4-2 Task 11;daemon clipboard.* 透传) ----------
+// ---------- 超级剪切板(V4-2 Task 11;daemon clipboard.* 透传;R1 双开关模型:copy/make_newest/sync_get/sync_set,confirm/import 臂退役) ----------
 
 /// 剪切板独立窗 label(WebviewWindow 唯一标签;单例复用判定键)。
 const CLIPBOARD_WINDOW_LABEL: &str = "clipboard";
@@ -995,11 +995,23 @@ pub async fn clipboard_thumb(
     .await
 }
 
-/// `clipboard_confirm {id}` → {ok:true}(clipboard.confirm 透传:确定=
-/// 粘贴语义,翻 last_device/last_copied_ms + 粘贴面交 clipwin)。
+/// `clipboard_make_newest {id}` → {ok:true}(clipboard.make_newest 透传,
+/// R1 改名自 confirm:「设为最新」= 置顶翻 last_device/last_copied_ms +
+/// 跨端同步;不再写系统剪切板——写入面 = clipboard.copy / 自动同步引擎)。
 #[tauri::command]
-pub async fn clipboard_confirm(state: State<'_, DaemonBridge>, id: String) -> Result<Value, String> {
-    rpc(&state, "clipboard.confirm", json!({ "id": id }), RPC_TIMEOUT).await
+pub async fn clipboard_make_newest(
+    state: State<'_, DaemonBridge>,
+    id: String,
+) -> Result<Value, String> {
+    rpc(&state, "clipboard.make_newest", json!({ "id": id }), RPC_TIMEOUT).await
+}
+
+/// `clipboard_copy {id}` → {ok:true}(clipboard.copy 透传,R1 新增「复制」
+/// :仅写系统剪切板(文字 SetText / 文件延迟渲染壳),零 store 变更零置顶
+/// 零同步零事件)。
+#[tauri::command]
+pub async fn clipboard_copy(state: State<'_, DaemonBridge>, id: String) -> Result<Value, String> {
+    rpc(&state, "clipboard.copy", json!({ "id": id }), RPC_TIMEOUT).await
 }
 
 /// `clipboard_delete {id}` → {ok:true}(clipboard.delete 透传:墓碑+广播,
@@ -1009,15 +1021,8 @@ pub async fn clipboard_delete(state: State<'_, DaemonBridge>, id: String) -> Res
     rpc(&state, "clipboard.delete", json!({ "id": id }), RPC_TIMEOUT).await
 }
 
-/// `clipboard_import {}` → {entry_id,pending}(clipboard.import 透传:
-/// CaptureNow 入 clipwin 命令缝即返)。
-#[tauri::command]
-pub async fn clipboard_import(state: State<'_, DaemonBridge>) -> Result<Value, String> {
-    rpc(&state, "clipboard.import", json!({}), RPC_TIMEOUT).await
-}
-
 /// `clipboard_capture_get {}` → {enabled}(clipboard.capture_get 透传:
-/// settings 权威,默认关)。
+/// settings 权威,R1 默认开)。
 #[tauri::command]
 pub async fn clipboard_capture_get(state: State<'_, DaemonBridge>) -> Result<Value, String> {
     rpc(&state, "clipboard.capture_get", json!({}), RPC_TIMEOUT).await
@@ -1033,6 +1038,29 @@ pub async fn clipboard_capture_set(
     rpc(
         &state,
         "clipboard.capture_set",
+        json!({ "enabled": enabled }),
+        RPC_TIMEOUT,
+    )
+    .await
+}
+
+/// `clipboard_sync_get {}` → {enabled}(clipboard.sync_get 透传,R1 新增:
+/// 自动同步到系统剪切板,settings 权威,默认关)。
+#[tauri::command]
+pub async fn clipboard_sync_get(state: State<'_, DaemonBridge>) -> Result<Value, String> {
+    rpc(&state, "clipboard.sync_get", json!({}), RPC_TIMEOUT).await
+}
+
+/// `clipboard_sync_set {enabled}` → {ok:true}(clipboard.sync_set 透传,
+/// R1 新增:落 settings 持久化;引擎逐变更读权威值,无通知面)。
+#[tauri::command]
+pub async fn clipboard_sync_set(
+    state: State<'_, DaemonBridge>,
+    enabled: bool,
+) -> Result<Value, String> {
+    rpc(
+        &state,
+        "clipboard.sync_set",
         json!({ "enabled": enabled }),
         RPC_TIMEOUT,
     )

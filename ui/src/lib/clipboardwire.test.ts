@@ -27,14 +27,16 @@ import {
   clipListParams,
   clipboardPageRequested,
   closeClipboardWindow,
-  confirmEntry,
+  copyEntry,
   deleteEntry,
   getEntry,
   getThumb,
-  importClipboard,
   listClipboard,
+  makeNewest,
   onClipboardChanged,
   openClipboardWindow,
+  syncGet,
+  syncSet,
   takeClipboardPageRequest,
 } from "./clipboardwire";
 
@@ -112,9 +114,14 @@ describe("RPC 包装(invoke 线形,命令名逐字)", () => {
     expect(invokeMock).toHaveBeenCalledWith("clipboard_thumb", { id: "e-1", index: 2 });
   });
 
-  it("confirmEntry:clipboard_confirm {id}", async () => {
-    await confirmEntry("e-1");
-    expect(invokeMock).toHaveBeenCalledWith("clipboard_confirm", { id: "e-1" });
+  it("makeNewest:clipboard_make_newest {id}(R1 改名自 confirm;置顶不写系统剪切板)", async () => {
+    await makeNewest("e-1");
+    expect(invokeMock).toHaveBeenCalledWith("clipboard_make_newest", { id: "e-1" });
+  });
+
+  it("copyEntry:clipboard_copy {id}(R1 新增;仅写系统剪切板,零 store 变更)", async () => {
+    await copyEntry("e-1");
+    expect(invokeMock).toHaveBeenCalledWith("clipboard_copy", { id: "e-1" });
   });
 
   it("deleteEntry:clipboard_delete {id}", async () => {
@@ -122,18 +129,17 @@ describe("RPC 包装(invoke 线形,命令名逐字)", () => {
     expect(invokeMock).toHaveBeenCalledWith("clipboard_delete", { id: "e-1" });
   });
 
-  it("importClipboard:clipboard_import 无参", async () => {
-    await importClipboard();
-    expect(invokeMock).toHaveBeenCalledWith("clipboard_import", undefined);
-  });
-
-  it("captureGet/captureSet:开关两命令读写形", async () => {
+  it("captureGet/captureSet 与 syncGet/syncSet:双开关两对读写形(R1)", async () => {
     await captureGet();
     expect(invokeMock).toHaveBeenCalledWith("clipboard_capture_get", undefined);
     await captureSet(true);
     expect(invokeMock).toHaveBeenCalledWith("clipboard_capture_set", { enabled: true });
-    await captureSet(false);
-    expect(invokeMock).toHaveBeenCalledWith("clipboard_capture_set", { enabled: false });
+    await syncGet();
+    expect(invokeMock).toHaveBeenCalledWith("clipboard_sync_get", undefined);
+    await syncSet(false);
+    expect(invokeMock).toHaveBeenCalledWith("clipboard_sync_set", { enabled: false });
+    await syncSet(true);
+    expect(invokeMock).toHaveBeenCalledWith("clipboard_sync_set", { enabled: true });
   });
 
   it("open/close 窗口命令与冷启动标记取走口:命令名逐字", async () => {

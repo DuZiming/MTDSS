@@ -9,11 +9,14 @@
 /// (list 页 ≤4 KiB 字节帽字符边界截断,截断附 text_truncated:true;全文
 /// 经 getEntry);truncated_total 仅文件条目截断时(恒 ≥ 帽+1)。
 ///
-/// 命令面(ipc_bridge.rs 透传):clipboard_list / clipboard_get /
-/// clipboard_thumb / clipboard_confirm / clipboard_delete / clipboard_import /
-/// clipboard_capture_get / clipboard_capture_set,另加剪切板独立窗三命令
+/// 命令面(ipc_bridge.rs 透传;R1 双开关模型):clipboard_list /
+/// clipboard_get / clipboard_thumb / clipboard_copy / clipboard_make_newest /
+/// clipboard_delete / clipboard_capture_get / clipboard_capture_set /
+/// clipboard_sync_get / clipboard_sync_set,另加剪切板独立窗三命令
 /// (open_clipboard_window / close_clipboard_window /
 /// take_clipboard_page_request,lib.rs `--clipboard-page` 路由标记)。
+/// 旧 clipboard_confirm / clipboard_import 臂已随 R1 动作拆分退役
+/// (confirm→make_newest 改名且不再写系统剪切板;import 钮整面摘除)。
 /// 事件面:daemon://clipboard_changed(daemon event.clipboard_changed 经
 /// 桥转发,{ids} 增量)、daemon://open-clipboard(单实例回调转发,镜像
 /// daemon://open-update;热键 Alt+Shift+V → ui.exe --clipboard-page)。
@@ -95,11 +98,19 @@ export async function getThumb(id: string, index: number): Promise<{ jpeg_b64: s
   return invoke<{ jpeg_b64: string }>("clipboard_thumb", { id, index });
 }
 
-/// `clipboard.confirm {id}` → {ok:true}(确定=粘贴语义:翻 last_device/
-/// last_copied_ms + 粘贴面交 clipwin——文字写系统剪切板/文件挂延迟渲染
-/// 壳;事件无条件广播,UI 刷新面必达)。
-export async function confirmEntry(id: string): Promise<{ ok: boolean }> {
-  return invoke<{ ok: boolean }>("clipboard_confirm", { id });
+/// `clipboard.make_newest {id}` → {ok:true}(R1 改名自 confirm,「设为
+/// 最新」):置顶面 = 翻 last_device/last_copied_ms + 跨端同步;**不再写
+/// 系统剪切板**(写入面 = copyEntry 手动 / 自动同步引擎,双开关模型)。
+/// 事件无条件广播,UI 刷新面必达。
+export async function makeNewest(id: string): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_make_newest", { id });
+}
+
+/// `clipboard.copy {id}` → {ok:true}(R1 新增,「复制」):**仅写系统
+/// 剪切板**(文字 SetText / 文件延迟渲染壳),零 store 变更零置顶零同步
+/// 零事件——列表顺序不动。
+export async function copyEntry(id: string): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_copy", { id });
 }
 
 /// `clipboard.delete {id}` → {ok:true}(墓碑+广播;幂等恒 ok)。
@@ -107,13 +118,7 @@ export async function deleteEntry(id: string): Promise<{ ok: boolean }> {
   return invoke<{ ok: boolean }>("clipboard_delete", { id });
 }
 
-/// `clipboard.import {}` → {entry_id:null,pending:true}(本波形态:
-/// CaptureNow 入 clipwin 命令缝即返,真读取随 clipwin 接线演进)。
-export async function importClipboard(): Promise<{ entry_id: string | null; pending: boolean }> {
-  return invoke<{ entry_id: string | null; pending: boolean }>("clipboard_import", undefined);
-}
-
-/// `clipboard.capture_get {}` → {enabled}(settings 权威,默认关)。
+/// `clipboard.capture_get {}` → {enabled}(settings 权威,R1 默认开)。
 export async function captureGet(): Promise<{ enabled: boolean }> {
   return invoke<{ enabled: boolean }>("clipboard_capture_get", undefined);
 }
@@ -122,6 +127,18 @@ export async function captureGet(): Promise<{ enabled: boolean }> {
 /// 沿命令缝通知 clipwin 挂/摘监听)。
 export async function captureSet(enabled: boolean): Promise<{ ok: boolean }> {
   return invoke<{ ok: boolean }>("clipboard_capture_set", { enabled });
+}
+
+/// `clipboard.sync_get {}` → {enabled}(R1 新增;自动同步到系统剪切板,
+/// settings 权威,默认关)。
+export async function syncGet(): Promise<{ enabled: boolean }> {
+  return invoke<{ enabled: boolean }>("clipboard_sync_get", undefined);
+}
+
+/// `clipboard.sync_set {enabled}` → {ok:true}(R1 新增;落 settings 持久
+/// 化;引擎逐变更读权威值,无通知面)。
+export async function syncSet(enabled: boolean): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_sync_set", { enabled });
 }
 
 // ---------- 事件面 ----------
