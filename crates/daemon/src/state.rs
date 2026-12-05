@@ -156,6 +156,34 @@ pub(crate) struct DaemonState {
     /// `TaskStore::load` 起机整载时已把非终态标 interrupted(重启恢复
     /// 语义,无需额外恢复代码)。
     tasks: Arc<TaskStore>,
+    /// 剪切板本地存储(V4-2 T5):内存权威 + 250ms 去抖原子写 + 轮换/
+    /// 保险丝 + blob(语义见 clipboard::store)。构造即 `start(home)`
+    /// (读镜像入内存 + 拉专属写线程);serve 三臂(T5 digest/fetch/push)
+    /// 与 Task 6 sync / Task 7 api / Task 8 capture 共享本单份;shutdown
+    /// 走 flush 屏障(见 lib.rs Daemon::shutdown)。
+    clipboard: Arc<crate::clipboard::ClipboardStore>,
+    /// 剪切板同步 actor(V4-2 T6):连接即对账/在线增量广播/旧端跳过的
+    /// 簿记与计数单份(语义见 clipboard::sync)。随 state 常驻(进程内
+    /// 单份,双 daemon 测试态各持独立实例互不串扰)。
+    clipboard_sync: Arc<crate::clipboard::sync::ClipboardSyncActor>,
+    /// 剪切板自动同步引擎(V4-2 R1 重裁定):remembered newest 的进程内
+    /// 单份(语义见 clipboard::autosync;不持久化,构造期从 store 播种
+    /// 不写)。
+    clipboard_autosync: Arc<crate::clipboard::autosync::AutosyncActor>,
+    /// 剪切板 serve 旧端形态注错(V4-2 T6 e2e 专用,生产恒 false):
+    /// 置位即剪切板三臂回「缺 body INTERNAL」单帧(旧端线上形态),
+    /// sync 跳过集的实机断言面;经 doc(hidden) Daemon 缝翻转。
+    clipboard_old_peer_fault: AtomicBool,
+    /// 剪切板命令通道发送端(V4-2 T7,语义见 clipboard::cmd):确认/
+    /// 导入/捕获开关沿的 daemon → clipwin(Task 9)桥。构造期开好
+    /// (容量 [`crate::clipboard::CLIP_CMD_CAP`]),api 七臂 best-effort
+    /// try_send——无窗在场时命令缓冲/满弃,无害空转。
+    clip_cmd_tx: tokio::sync::mpsc::Sender<crate::clipboard::ClipCmd>,
+    /// 命令通道接收端单槽(V4-2 T7):Task 9 的 clipwin::start 经
+    /// [`Self::clip_cmd_take`] **恰一次**领走(单槽 Mutex<Option<_>>,
+    /// 二次 take 即 None)。领走前命令照常缓冲,接线瞬间不丢。
+    clip_cmd_rx_slot:
+        std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<crate::clipboard::ClipCmd>>>,
     /// 更新服务(M4b Task 11):update.* RPC 的执行体与后台检查循环的状态。
     /// Windows = 真服务;非 Windows 单元占位(见 [`UpdateSvc`])。配置由
     /// Daemon::start 装配(生产 env 推导 / 测试注入),此处只持句柄。
@@ -236,6 +264,17 @@ impl DaemonState {
         // (持久字段 ∪ 记录推导,v3p6 §5.1-4——重启后新会话不复用已持久
         // 化的 id,评审 Important + Review Focus 4)。
         let tasks = Arc::new(TaskStore::load(home));
+        // 剪切板存储随 state 常驻(V4-2 T5):start 读镜像入内存 + 拉专属
+        // 写线程(损坏从空重开自愈走对端对账,不拦 daemon 启动)。
+        let clipboard = crate::clipboard::ClipboardStore::start(home);
+        // 自动同步引擎(V4-2 R1):构造期播种 store 现行 newest(不写——
+        // 重启不倒写系统剪切板,首个真变更按边沿出手)。
+        let clipboard_autosync = Arc::new(crate::clipboard::autosync::AutosyncActor::new());
+        clipboard_autosync.seed(clipboard.newest().map(|e| e.id.clone()));
+        // 命令通道缝(V4-2 T7):构造期开好,发送端进 state、接收端收单槽
+        // 等 Task 9 的 clipwin 领走(无窗在场时七臂命令缓冲/满弃,无害)。
+        let (clip_cmd_tx, clip_cmd_rx) =
+            tokio::sync::mpsc::channel(crate::clipboard::CLIP_CMD_CAP);
         // jobs 注册表持有 events 克隆(bridge 源解析器 fs.request_source
         // 的广播出口,v2-P3 T4)——先克隆再进结构体(events 字段随后搬移)
         let jobs = Jobs::new(&tasks, events.clone(), home);
@@ -281,6 +320,12 @@ impl DaemonState {
             punch_memory: Default::default(),
             jobs,
             tasks,
+            clipboard,
+            clipboard_sync: Arc::new(crate::clipboard::sync::ClipboardSyncActor::new()),
+            clipboard_autosync,
+            clipboard_old_peer_fault: AtomicBool::new(false),
+            clip_cmd_tx,
+            clip_cmd_rx_slot: std::sync::Mutex::new(Some(clip_cmd_rx)),
             update,
             guard: RwLock::new(Arc::new(RootGuard::new(authorized_roots))),
             photo,
@@ -497,6 +542,64 @@ impl DaemonState {
         Ok(())
     }
 
+    /// 剪切板自动捕获开关(V4-2;R1 重裁定默认开)。
+    pub(crate) fn clipboard_capture(&self) -> bool {
+        self.settings.lock().unwrap().clipboard_capture
+    }
+
+    /// 设置剪切板自动捕获:仅持久化(先翻内存后落盘,set_update_install
+    /// 同款写序——落盘失败内存已翻,读面即时生效;开关可重入,重启读盘
+    /// 回旧值,无危害半程态)。监听挂/摘的 clipwin 通知不在本方法——api
+    /// 臂与托盘在成功返回后沿命令通道发 Listen(纯持久化失败即不发,开
+    /// 关与监听不劈叉)。
+    pub(crate) fn set_clipboard_capture(&self, enabled: bool) -> Result<()> {
+        let mut settings = self.settings.lock().unwrap();
+        settings.clipboard_capture = enabled;
+        settings.save(&self.home)?;
+        Ok(())
+    }
+
+    /// 剪切板自动同步系统剪切板开关(V4-2 R1 新增,默认关)。
+    pub(crate) fn clipboard_sync_to_system(&self) -> bool {
+        self.settings.lock().unwrap().clipboard_sync_to_system
+    }
+
+    /// 设置剪切板自动同步:仅持久化(set_clipboard_capture 同款写序)。
+    /// 引擎逐变更读本权威值(autosync::note_store_change),无需通知面。
+    pub(crate) fn set_clipboard_sync_to_system(&self, enabled: bool) -> Result<()> {
+        let mut settings = self.settings.lock().unwrap();
+        settings.clipboard_sync_to_system = enabled;
+        settings.save(&self.home)?;
+        Ok(())
+    }
+
+    /// 自动同步引擎句柄克隆(R1;note_store_change 内部经 state 直取,
+    /// 本出借面 = 测试播种/断言)。
+    pub(crate) fn clipboard_autosync(
+        &self,
+    ) -> Arc<crate::clipboard::autosync::AutosyncActor> {
+        self.clipboard_autosync.clone()
+    }
+
+    /// 剪切板命令通道 best-effort 发送(V4-2 T7;语义见 clipboard::cmd):
+    /// 满即弃 + debug 留痕(clipwin 滞塞不回压 IPC 面);接收端已被领走且
+    /// 弃(窗亡)同路径。无窗在场时命令照常缓冲(Task 9 接线瞬间不丢)。
+    pub(crate) fn clip_cmd_send(&self, cmd: crate::clipboard::ClipCmd) {
+        if let Err(err) = self.clip_cmd_tx.try_send(cmd) {
+            tracing::debug!(%err, "clipwin 命令未送达(通道满或窗亡;无害,Task 9 接线后自愈)");
+        }
+    }
+
+    /// 领走命令通道接收端(V4-2 T7):Task 9 的 clipwin::start 启动时调,
+    /// **恰一次**——单槽 take,二次调用即 None(多窗/误重入 claim 幂等面;
+    /// 未领走期间命令照常在通道缓冲,接线瞬间不丢)。
+    #[allow(dead_code)] // 消费面 = clipwin::start(Task 9);本任务留缝
+    pub(crate) fn clip_cmd_take(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<crate::clipboard::ClipCmd>> {
+        self.clip_cmd_rx_slot.lock().unwrap().take()
+    }
+
     /// 尝试获取发送互斥;占用返回 None(send RPC 据此立即回 code 2,不排队)。
     pub(crate) fn try_send_permit(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.send_lock.try_lock().ok()
@@ -564,6 +667,31 @@ impl DaemonState {
     /// transfer.list 打底历史面。克隆 Arc 出借(store 无 &self 借用面)。
     pub(crate) fn tasks(&self) -> Arc<TaskStore> {
         self.tasks.clone()
+    }
+
+    /// 剪切板本地存储(V4-2 T5):serve 三臂(digest/fetch/push)与
+    /// Task 6 sync / Task 7 api / Task 8 capture 的共享单份。克隆 Arc
+    /// 出借(store 无 &self 借用面;同 [`Self::tasks`] 模式)。
+    pub(crate) fn clipboard(&self) -> Arc<crate::clipboard::ClipboardStore> {
+        self.clipboard.clone()
+    }
+
+    /// 剪切板同步 actor(V4-2 T6):sync 面(on_peer_ready/note_dirty/
+    /// broadcast_mutation/reconcile)与 serve 旧端注错缝的共享句柄。
+    /// 克隆 Arc 出借(同 [`Self::clipboard`] 模式)。
+    pub(crate) fn clipboard_sync(&self) -> Arc<crate::clipboard::sync::ClipboardSyncActor> {
+        self.clipboard_sync.clone()
+    }
+
+    /// 剪切板 serve 旧端形态注错直读(serve 剪切板臂的注错缝;生产恒
+    /// false,e2e 经 doc(hidden) 缝翻转)。
+    pub(crate) fn clipboard_old_peer_fault(&self) -> bool {
+        self.clipboard_old_peer_fault.load(Ordering::SeqCst)
+    }
+
+    /// 剪切板 serve 旧端形态注错置位(e2e 注入面后端)。
+    pub(crate) fn set_clipboard_old_peer_fault(&self, on: bool) {
+        self.clipboard_old_peer_fault.store(on, Ordering::SeqCst);
     }
 
     /// 更新服务句柄(Task 11;仅 Windows 有真实现——后台循环经它 run,

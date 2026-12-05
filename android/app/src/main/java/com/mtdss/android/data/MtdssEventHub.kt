@@ -92,6 +92,7 @@ class MtdssEventHub(ipc: IpcClient, scope: CoroutineScope) {
             is MtdssEvent.Approval -> _approval.tryEmit(ev)
             is MtdssEvent.DeviceEvicted -> _evicted.tryEmit(Unit)
             is MtdssEvent.DevicesChanged -> Unit // daemon 随后自刷快照广播 event.devices(桌面同款显式忽略)
+            is MtdssEvent.ClipboardChanged -> Unit // V4-2 PC-only 波:无移动端 UI 消费面,显式忽略(daemon 侧历史照常被动合并)
             is MtdssEvent.DataChanged -> _dataChanged.tryEmit(ev) // favorites watcher 按 key 过滤(T9)
             is MtdssEvent.Transfer -> Unit // T11 任务面消费
             null -> Unit // 未知事件:跳过保持前向兼容(fs.publish/fs.query_dest 由 InboxProvider 直订)

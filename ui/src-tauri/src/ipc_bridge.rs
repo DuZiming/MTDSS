@@ -6,10 +6,12 @@
 //!    环境原样继承;不传 --no-tray,托盘随 daemon 正常出现),随后 ≤10s
 //!    内每 500ms 重试连接;
 //! 3. 连上后订阅事件泵,把 `event.online`/`event.devices`/`event.send_log`/
-//!    `event.login`/`event.transfer`/`event.notify`/`event.update` 转发为
+//!    `event.login`/`event.transfer`/`event.notify`/`event.update`/
+//!    `event.clipboard_changed`(V4-2 Task 11)转发为
 //!    窗口事件 `daemon://online`/`daemon://devices`/`daemon://send_log`/
 //!    `daemon://login`/`daemon://transfer`/`daemon://notify`/
-//!    `daemon://update`(Task 15);`event.quit`(守护
+//!    `daemon://update`/`daemon://clipboard_changed`(Task 15;Task 11);
+//!    `event.quit`(守护
 //!    进程优雅退出,fix-wave Defect D)不经前端,桥直接退出 app 关掉窗口;
 //!    另有 5s 心跳(RPC hello),探活失败即断开重进外层循环重连——崩溃/
 //!    被杀没有 `event.quit`,走离线态不关窗。
@@ -296,6 +298,9 @@ fn event_action(method: &str) -> EventAction {
         // V3-3:快捷目录变更通告(payload = {"key":...}),前端据此失效
         // 快捷目录缓存重拉(kv.get)。
         "event.data_changed" => EventAction::Forward("daemon://data_changed"),
+        // V4-2 Task 11:剪切板变更通告(payload = {"ids":[...]},增量 id
+        // 集),剪切板窗前端据此合并去抖后整单重拉。
+        "event.clipboard_changed" => EventAction::Forward("daemon://clipboard_changed"),
         "event.quit" => EventAction::QuitApp,
         _ => EventAction::Ignore,
     }
@@ -882,6 +887,186 @@ pub async fn logout(state: State<'_, DaemonBridge>) -> Result<(), String> {
     rpc(&state, "login.logout", json!({}), RPC_TIMEOUT).await.map(|_| ())
 }
 
+// ---------- 超级剪切板(V4-2 Task 11;daemon clipboard.* 透传;R1 双开关模型:copy/make_newest/sync_get/sync_set,confirm/import 臂退役) ----------
+
+/// 剪切板独立窗 label(WebviewWindow 唯一标签;单例复用判定键)。
+const CLIPBOARD_WINDOW_LABEL: &str = "clipboard";
+
+/// 剪切板窗入口页 URL(带进程 nonce,popout.rs r16 同款防线):WebView2
+/// 对入口 html 走启发式缓存,升级安装后旧 html+旧 hash JS 可整体命中陈
+/// 缓存(弹窗「没做出来」三件套的现场形态)。每进程一枚 nonce,入口
+/// URL 变即缓存必 miss;hash 资产名自版本,二级缓存无害。
+fn clipboard_page_url() -> String {
+    use std::sync::OnceLock;
+    static NONCE: OnceLock<String> = OnceLock::new();
+    let n = NONCE.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+            .to_string()
+    });
+    format!("clipboard.html?v={n}")
+}
+
+/// `open_clipboard_window {}`(Task 11):超级剪切板独立窗——单例复用:
+/// 窗在场即 unminimize+show+set_focus 置前(不重建不重载,页面状态保留;
+/// unminimize 先行,Windows 的 show 不反转最小化态,lib.rs 单实例回调同
+/// 款顺序);缺席才运行时创建(可见起步,popout.rs 同款已证路径;420×640)。
+/// 入口:侧栏「超级剪切板」按钮,与热键路由(daemon Alt+Shift+V 拉起
+/// ui.exe `--clipboard-page` → 冷启动标记/单实例转发 → 前端消费)双入口
+/// 共用。
+#[tauri::command]
+pub async fn open_clipboard_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    use tauri::webview::WebviewWindowBuilder;
+    use tauri::WebviewUrl;
+    WebviewWindowBuilder::new(
+        &app,
+        CLIPBOARD_WINDOW_LABEL,
+        WebviewUrl::App(clipboard_page_url().into()),
+    )
+    .title("超级剪切板")
+    .inner_size(420.0, 640.0)
+    .visible(true)
+    .build()
+    .map_err(|e| format!("创建剪切板窗口失败: {e}"))?;
+    Ok(())
+}
+
+/// `close_clipboard_window {}`(Task 11):剪切板窗销毁(页面 Esc/X 收口
+/// 面;窗 label 定点,仅剪切板页调)。destroy 直销(不走 close-requested
+/// 事件环,popout.rs 关窗链同款判定);窗已亡幂等成功。
+#[tauri::command]
+pub async fn close_clipboard_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
+        w.destroy().map_err(|e| format!("关闭剪切板窗口失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `clipboard_list {tab,filter,q,offset,limit}` → {entries,total}(
+/// clipboard.list 透传;本地 store 读,通用超时。缺省填充在 TS 侧
+/// clipboardwire.ts clipListParams 装配,桥面全参透传不整形)。
+#[tauri::command]
+pub async fn clipboard_list(
+    state: State<'_, DaemonBridge>,
+    tab: String,
+    filter: String,
+    q: String,
+    offset: u64,
+    limit: u64,
+) -> Result<Value, String> {
+    rpc(
+        &state,
+        "clipboard.list",
+        json!({ "tab": tab, "filter": filter, "q": q, "offset": offset, "limit": limit }),
+        RPC_TIMEOUT,
+    )
+    .await
+}
+
+/// `clipboard_get {id}` → 条目全文 JSON(clipboard.get 透传;text 完整
+/// 无 list 页 4 KiB 预览帽)。
+#[tauri::command]
+pub async fn clipboard_get(state: State<'_, DaemonBridge>, id: String) -> Result<Value, String> {
+    rpc(&state, "clipboard.get", json!({ "id": id }), RPC_TIMEOUT).await
+}
+
+/// `clipboard_thumb {id,index}` → {jpeg_b64}(clipboard.thumb 透传;单张
+/// ≤ 预算帽,通用超时足够)。
+#[tauri::command]
+pub async fn clipboard_thumb(
+    state: State<'_, DaemonBridge>,
+    id: String,
+    index: u64,
+) -> Result<Value, String> {
+    rpc(
+        &state,
+        "clipboard.thumb",
+        json!({ "id": id, "index": index }),
+        RPC_TIMEOUT,
+    )
+    .await
+}
+
+/// `clipboard_make_newest {id}` → {ok:true}(clipboard.make_newest 透传,
+/// R1 改名自 confirm:「设为最新」= 置顶翻 last_device/last_copied_ms +
+/// 跨端同步;不再写系统剪切板——写入面 = clipboard.copy / 自动同步引擎)。
+#[tauri::command]
+pub async fn clipboard_make_newest(
+    state: State<'_, DaemonBridge>,
+    id: String,
+) -> Result<Value, String> {
+    rpc(&state, "clipboard.make_newest", json!({ "id": id }), RPC_TIMEOUT).await
+}
+
+/// `clipboard_copy {id}` → {ok:true}(clipboard.copy 透传,R1 新增「复制」
+/// :仅写系统剪切板(文字 SetText / 文件延迟渲染壳),零 store 变更零置顶
+/// 零同步零事件)。
+#[tauri::command]
+pub async fn clipboard_copy(state: State<'_, DaemonBridge>, id: String) -> Result<Value, String> {
+    rpc(&state, "clipboard.copy", json!({ "id": id }), RPC_TIMEOUT).await
+}
+
+/// `clipboard_delete {id}` → {ok:true}(clipboard.delete 透传:墓碑+广播,
+/// 幂等恒 ok)。
+#[tauri::command]
+pub async fn clipboard_delete(state: State<'_, DaemonBridge>, id: String) -> Result<Value, String> {
+    rpc(&state, "clipboard.delete", json!({ "id": id }), RPC_TIMEOUT).await
+}
+
+/// `clipboard_capture_get {}` → {enabled}(clipboard.capture_get 透传:
+/// settings 权威,R1 默认开)。
+#[tauri::command]
+pub async fn clipboard_capture_get(state: State<'_, DaemonBridge>) -> Result<Value, String> {
+    rpc(&state, "clipboard.capture_get", json!({}), RPC_TIMEOUT).await
+}
+
+/// `clipboard_capture_set {enabled}` → {ok:true}(clipboard.capture_set
+/// 透传:落 settings 持久化 + 沿命令缝通知 clipwin 挂/摘监听)。
+#[tauri::command]
+pub async fn clipboard_capture_set(
+    state: State<'_, DaemonBridge>,
+    enabled: bool,
+) -> Result<Value, String> {
+    rpc(
+        &state,
+        "clipboard.capture_set",
+        json!({ "enabled": enabled }),
+        RPC_TIMEOUT,
+    )
+    .await
+}
+
+/// `clipboard_sync_get {}` → {enabled}(clipboard.sync_get 透传,R1 新增:
+/// 自动同步到系统剪切板,settings 权威,默认关)。
+#[tauri::command]
+pub async fn clipboard_sync_get(state: State<'_, DaemonBridge>) -> Result<Value, String> {
+    rpc(&state, "clipboard.sync_get", json!({}), RPC_TIMEOUT).await
+}
+
+/// `clipboard_sync_set {enabled}` → {ok:true}(clipboard.sync_set 透传,
+/// R1 新增:落 settings 持久化;引擎逐变更读权威值,无通知面)。
+#[tauri::command]
+pub async fn clipboard_sync_set(
+    state: State<'_, DaemonBridge>,
+    enabled: bool,
+) -> Result<Value, String> {
+    rpc(
+        &state,
+        "clipboard.sync_set",
+        json!({ "enabled": enabled }),
+        RPC_TIMEOUT,
+    )
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Windows 剪贴板 CF_HDROP 直读(Task 12;unsafe FFI 收口在本模块)。
 // ---------------------------------------------------------------------------
@@ -1065,6 +1250,7 @@ mod tests {
             ("event.approval", "daemon://approval"),
             ("event.device_evicted", "daemon://device_evicted"),
             ("event.data_changed", "daemon://data_changed"),
+            ("event.clipboard_changed", "daemon://clipboard_changed"),
         ];
         for (method, window_event) in forwards {
             assert_eq!(

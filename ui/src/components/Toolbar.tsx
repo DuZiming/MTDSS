@@ -1,7 +1,8 @@
 /// 工具栏(P4b Task 5 重排,spec §6):新建(激活下拉,返工 §13.2)| 分隔 |
 /// 剪切/复制/粘贴/删除(纯图标 30×28,tooltip/aria-label=现 i18n 词,
 /// 启用门控不变)| 分隔 | 排序/查看(图标+文字按钮,下拉沿用 MenuGroup
-/// 机制)| 弹簧 | 主题循环(IcTheme,T1 props/行为不变)。
+/// 机制)| 超级剪切板(V4-2 R2,IcClip 纯图标钮,开独立窗)| 弹簧 | 主题
+/// 循环(IcTheme,T1 props/行为不变)。
 ///
 /// 「新建」下拉(返工 §13.2):V2 占位钮激活为动作菜单(menuitem 语义,
 /// 非 radio)——首项「快捷目录」接 App 既有命名对话框创建流;未登录或
@@ -31,6 +32,7 @@ import type { ViewMode } from "../lib/viewmode";
 import {
   IcChevronDown,
   IcCheck,
+  IcClip,
   IcCopy,
   IcCut,
   IcDelete,
@@ -220,6 +222,7 @@ export default function Toolbar({
   onDelete,
   deleteEnabled,
   onOpenSettings,
+  onOpenClipboard,
 }: {
   sortState: SortState;
   onSortState(s: SortState): void;
@@ -248,6 +251,9 @@ export default function Toolbar({
   deleteEnabled: boolean;
   /// 设置对话框入口(V3-4 §5-0):齿轮钮 → App 开设置面。
   onOpenSettings(): void;
+  /// 超级剪切板独立窗入口(V4-2 R2):图标钮 → App 开/置前剪切板窗
+  /// (open_clipboard_window;原侧栏顶区行摘除,入口收敛到操作栏)。
+  onOpenClipboard(): void;
 }) {
   const { t } = useTranslation();
   /// 当前展开的菜单(至多一个);null = 全部收起。
@@ -390,6 +396,18 @@ export default function Toolbar({
         open={openMenu === "view"}
         onToggle={() => setOpenMenu((m) => (m === "view" ? null : "view"))}
       />
+      {/* 超级剪切板入口(V4-2 R2):查看右侧纯图标钮(IcClip,与相邻粘贴
+          IcPaste 同屏区分);开/置前独立窗,登录态无关(窗壳独立)——
+          原侧栏顶区行同职责摘除,入口收敛操作栏 */}
+      <button
+        type="button"
+        className="tb-icon-btn"
+        title={t("toolbar.clipboard")}
+        aria-label={t("toolbar.clipboard")}
+        onClick={onOpenClipboard}
+      >
+        <IcClip />
+      </button>
       <span className="tb-spring" />
       {/* 设置入口(V3-4 §5-0):齿轮钮,与主题循环同族纯图标;设置面
           独立于登录态(设备名在登录链即需读) */}

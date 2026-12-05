@@ -50,6 +50,10 @@ public enum Ops {
     /// 账号数据变更通告(V3-3 spec §7;params {key} = 变更 KV 键,
     /// 客户端凭 key 重拉全量,favorites 消费面)。
     public static let eventDataChanged = "event.data_changed"
+    /// 超级剪切板历史变更(V4-2 spec §5;params {ids} = 变更条目 id 集。
+    /// 移动端本波无剪切板 UI,但内嵌 daemon 已被动接收/合并历史
+    /// (spec §1#15),事件解析为契约面;UI 消费随移动端波实装)。 */
+    public static let eventClipboardChanged = "event.clipboard_changed"
     public static let eventApproval = "event.approval"
     public static let eventDeviceEvicted = "event.device_evicted"
     public static let eventOnline = "event.online"
@@ -718,6 +722,10 @@ public enum IpcEvent: Equatable, Sendable {
     /// event.data_changed {key}:账号 KV 变更通告(V3-3 spec §7;key =
     /// 变更 KV 键,客户端凭 key 重拉全量,favorites 消费面)。
     case dataChanged(key: String)
+    /// event.clipboard_changed {ids}:超级剪切板历史变更通告(V4-2;
+    /// ids = 变更条目 id 集。移动端波 UI 前的契约解析面,daemon 被动
+    /// 接收照发)。
+    case clipboardChanged(ids: [String])
 
     /// 通知帧参数 → 类型化事件;未知方法 → nil。
     static func parse(method: String, params: JSONValue) -> IpcEvent? {
@@ -814,6 +822,10 @@ public enum IpcEvent: Equatable, Sendable {
         case Ops.eventDataChanged:
             guard let key = try? params.req("key").asString() else { return nil }
             return .dataChanged(key: key)
+        case Ops.eventClipboardChanged:
+            guard let arr = try? params.req("ids").asArray(),
+                  let ids = try? arr.map({ try $0.asString() }) else { return nil }
+            return .clipboardChanged(ids: ids)
         default:
             return nil
         }

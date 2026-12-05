@@ -26,6 +26,7 @@
     "viewTiles": "平铺",
     "viewList": "列表",
     "viewDetails": "详细信息",
+    "clipboard": "超级剪切板",
     "pasteNoTargetHint": "请先进入一个文件夹再粘贴",
     "settings": "设置"
   },
@@ -70,6 +71,41 @@
     "loadFailed": "加载失败",
     "emptyDir": "空文件夹",
     "resize": "拖动调整侧栏宽度"
+  },
+  "clipboardwin": {
+    "title": "超级剪切板",
+    "close": "关闭",
+    "tabCurrent": "当前",
+    "tabHistory": "历史"
+  },
+  "clipcur": {
+    "cardHint": "{{count}} 张卡 · 滚轮翻面",
+    "empty": "在任意应用按 Ctrl+C 即可自动进入(可在 设置 ▸ 超级剪切板 调整)",
+    "loading": "加载中…",
+    "loadFailed": "加载失败"
+  },
+  "cliphist": {
+    "filterAll": "全部",
+    "filterText": "文字",
+    "filterFiles": "文件",
+    "searchPlaceholder": "搜索历史…",
+    "noMatch": "无匹配条目",
+    "empty": "暂无历史条目",
+    "loaded": "已加载 {{loaded}}/{{total}} 条",
+    "delete": "删除",
+    "deleteFailed": "删除失败",
+    "loading": "加载中…",
+    "loadFailed": "加载失败",
+    "fullLoading": "全文加载中…",
+    "fullLoadFailed": "全文加载失败"
+  },
+  "clipact": {
+    "copy": "复制",
+    "makeNewest": "设为最新",
+    "copied": "已复制",
+    "madeNewest": "剪切板已更新",
+    "copyFailed": "复制失败",
+    "newestFailed": "设为最新失败"
   },
   "devices": {
     "column": {
@@ -399,6 +435,13 @@
     "trustAdd": "添加目录…",
     "trustEmpty": "未添加目录(仅收件箱可被浏览)",
     "trustRemove": "移除",
+    "clipGroup": "超级剪切板",
+    "clipCapture": "自动捕获复制",
+    "clipCaptureHint": "系统复制自动进入超级剪切板",
+    "clipSync": "自动同步到系统剪切板",
+    "clipSyncHint": "最新条目变化时自动写入系统剪切板,可直接粘贴",
+    "clipLoadFailed": "读取设置失败",
+    "clipSetFailed": "设置失败",
     "checkUpdate": "检查更新…",
     "about": "关于",
     "version": "版本",

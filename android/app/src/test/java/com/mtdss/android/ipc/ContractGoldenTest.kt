@@ -43,13 +43,41 @@ class ContractGoldenTest {
      * handle/port/token 真值随机故以定样本构造);**T22 平铺缩略图入列 forms
      * 退出裁定行**(浏览行/磁贴缩略图的句柄开/关消费面);T23 预览屏复用
      * 同两 op,不再动本表。 */
-    private val notPortedForms = setOf("set_recv_dir")
+    /** 客户端面不移植的 req 形态(V4-2 裁定:超级剪切板为 PC-only 波,
+     * 移动端 UI/方法随移动端波实装;内嵌 daemon 已被动接收/合并,仅不
+     * 暴露客户端调用面。R1 重裁定:confirm 改名 make_newest、copy/
+     * sync_get/sync_set 新增、import 摘除。golden 仅解析校验)。 */
+    private val notPortedForms = setOf(
+        "set_recv_dir",
+        "clipboard.capture_get",
+        "clipboard.capture_set",
+        "clipboard.copy",
+        "clipboard.copy.missing",
+        "clipboard.delete",
+        "clipboard.get",
+        "clipboard.get.files",
+        "clipboard.get.missing",
+        "clipboard.make_newest",
+        "clipboard.list",
+        "clipboard.list.current",
+        "clipboard.list.history",
+        "clipboard.list.page",
+        "clipboard.list.q",
+        "clipboard.sync_get",
+        "clipboard.sync_set",
+        "clipboard.thumb",
+        "clipboard.thumb.missing",
+    )
 
     /** android 变体 golden(T6 平台投影:status 收件箱哨兵 / set_recv_dir 拒绝)。 */
     private val androidVariants = setOf("status.resp.android.json", "set_recv_dir.resp.android.json")
 
     /** 形态样本 golden(v2-P5 T5b:list resp 条目形状,children 可选面)。 */
     private val shapeVariants = setOf("list.resp.entries.json")
+
+    /** 剪切板状态变体 golden(V4-2:capture_get 开启态投影;PC-only 波
+     * 无客户端绑定,解析校验在「全量文件无遗漏」用例)。 */
+    private val clipboardVariants = setOf("clipboard.capture_get.enabled.json")
 
     /** 登录步进变体 golden(V3-1:verify approval/limit 投影 + qr_status
      * pending;typed 解析在专项用例,forms 只锁主形态)。 */
@@ -142,6 +170,11 @@ class ContractGoldenTest {
             val e = MtdssEvent.parse(f) as MtdssEvent.DataChanged
             assertEquals("favorites", e.key)
         },
+        "event.clipboard_changed.json" to { f ->
+            assertEquals("event.clipboard_changed", f.method)
+            val e = MtdssEvent.parse(f) as MtdssEvent.ClipboardChanged
+            assertEquals(listOf("80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4"), e.ids)
+        },
     )
 
     /**
@@ -151,7 +184,7 @@ class ContractGoldenTest {
     private val forms: Map<String, suspend IpcClient.() -> Unit> = linkedMapOf(
         "hello" to {
             val v = hello().getOrThrow()
-            assertEquals("1.5.0", v.version)
+            assertEquals("1.6.0", v.version)
             assertEquals(true, v.loggedIn)
             assertEquals("10ba682c8ad13513971e8b56881aab8b", v.device?.deviceId)
             assertNull(v.device?.name)
@@ -721,6 +754,7 @@ class ContractGoldenTest {
             forms.keys.forEach { add("$it.req.json"); add("$it.resp.json") }
             addAll(androidVariants)
             addAll(shapeVariants)
+            addAll(clipboardVariants)
             addAll(loginStepVariants)
             addAll(qrApprovalVariants)
             addAll(requestCodeVariants)

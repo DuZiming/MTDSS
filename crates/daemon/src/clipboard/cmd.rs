@@ -1,0 +1,74 @@
+//! 剪切板命令通道缝与变更事件(V4-2 T7;R1 重裁定收口)。
+//!
+//! [`ClipCmd`] 是 daemon 侧 api/autosync 面与 clipwin(Windows 消息窗)
+//! 之间的桥:写系统剪切板(文字/文件延迟渲染壳;确认→R1 拆分为 copy 臂
+//! 与 autosync 引擎自动写,同一缝)、自动捕获开关沿([`Listen`])。通道
+//! 在 `DaemonState` 构造期开好(容量 [`CLIP_CMD_CAP`]),Sender 常驻
+//! state,Receiver 收在单槽里由 clipwin::start 经 `state.clip_cmd_take()`
+//! **恰一次**领走(单槽 `Mutex<Option<_>>`,第二次 take 即 None——多窗/
+//! 重启窗 claim 幂等面)。无 clipwin 在场时 Sender 侧 best-effort
+//! (`try_send`):命令在通道里缓冲满即弃,debug 留痕不报错——命令面
+//! 全部无害空转。
+//!
+//! [`emit_changed`] 是 `event.clipboard_changed` 的唯一发射点(serve push
+//! 臂与本波 api 臂共用;同帧形 `{ids:[…]}`),UI 据此刷新剪切板列表。
+//!
+//! **R1 摘除注**:`CaptureNow` 变体(手动导入 = 读现行系统剪切板入条)
+//! 随 clipboard.import RPC 臂一并退役(R1 §4.2 裁定:OFF 模式导入钮
+//! 摘除;捕获面只剩 WM_CLIPBOARDUPDATE 自动捕获一臂)。
+
+use mtdss_ipc::EventFrame;
+use std::sync::Arc;
+
+use crate::clipboard::ClipEntry;
+use crate::state::DaemonState;
+
+/// 通道容量:写/开关都是人手速事件,32 深度远超背压需要;满即弃
+/// (try_send 失败 debug 留痕),clipwin 滞塞不回压 IPC 面。
+pub(crate) const CLIP_CMD_CAP: usize = 32;
+
+/// 变更事件方法名(serve.rs T5 命名沿用;UI 据此刷新)。
+pub(crate) const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
+
+/// daemon → clipwin 命令(clipwin::start 泵线程消费):
+/// - `SetText`:写系统剪切板文字(防回声 seq 由 clipwin 记)——消费面 =
+///   clipboard.copy 臂(手动复制)与 autosync 引擎自动写(R1 拆分);
+/// - `SetDeferredFiles`:挂延迟渲染壳(CF_HDROP owner,WM_RENDERFORMAT
+///   时按 render plan 拉取)——消费面同上(文件条目臂);
+/// - `Listen`:自动捕获开关沿(开 = 挂 WM_CLIPBOARDUPDATE 监听,关 = 摘;
+///   clipboard.capture_set RPC 与托盘「自动捕获复制」两处发)。
+///
+/// **窄豁免注**:载荷字段(SetText 文本/SetDeferredFiles id/Listen 沿)
+/// 消费面全在 clipwin 泵(`#[cfg(windows)]`),非 Windows 构建无读取点
+/// ——枚举级豁免保留(发送面跨平台)。
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum ClipCmd {
+    SetText(String),
+    SetDeferredFiles { entry_id: String },
+    Listen { on: bool },
+}
+
+/// 条目 → 写系统剪切板命令(R1 装配单点,按 kind:文字
+/// [`ClipCmd::SetText`] / 文件 [`ClipCmd::SetDeferredFiles`] 延迟渲染壳)。
+/// clipboard.copy 臂与 autosync 引擎共用——同一写入口,防回声表自动覆盖
+/// 两面的回声(clipwin.rs 防回声节)。
+pub(crate) fn write_cmd_for(entry: &ClipEntry) -> ClipCmd {
+    if entry.is_files {
+        ClipCmd::SetDeferredFiles {
+            entry_id: entry.id.clone(),
+        }
+    } else {
+        ClipCmd::SetText(entry.text.clone())
+    }
+}
+
+/// 广播剪切板变更事件(唯一发射点;发送败 = 无订阅者,不拦调用方)。
+/// `ids` = 本次变更的条目/墓碑 id 集(条目与墓碑同 id 域,UI 全量刷新
+/// 剪切板列表足够)。
+pub(crate) fn emit_changed(state: &Arc<DaemonState>, ids: &[String]) {
+    let _ = state.events().send(EventFrame {
+        method: EV_CLIPBOARD_CHANGED.into(),
+        params: serde_json::json!({ "ids": ids }),
+    });
+}

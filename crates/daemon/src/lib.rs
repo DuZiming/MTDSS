@@ -34,6 +34,9 @@
 
 mod account;
 mod api;
+// 超级剪切板(V4-2):条目模型与常量(model,纯数据无 IO)汇出面;
+// 存储落盘与同步编排归后续任务逐文件挂入本模块。
+mod clipboard;
 mod ctrl;
 // 收件私有暂存目的地(P4a):InboxDestIo(FsDestIo 薄包装)+ 发布协调器
 // 的暂存面(发布集/打标/清扫/清除)。v2-P3 的 bridge_dest(fd 桥)已退役。
@@ -95,6 +98,13 @@ pub mod update;
 pub mod tray;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod uilaunch;
+// 剪切板消息窗(V4-2 T9,仅 Windows):WM_CLIPBOARDUPDATE 自动捕获(
+// seq 去重 + 自写防回声)+ Alt+Shift+V 热键拉剪切板页 + CF_HDROP 延迟
+// 渲染壳(WM_RENDERFORMAT,Task 10 挂真渲染体)。命令缝消费面:
+// state.clip_cmd_take 恰一次领取(Task 7 单槽);启动随托盘同门
+// (opts.tray,见 start_inner 注)。
+#[cfg(windows)]
+mod clipwin;
 
 use anyhow::{bail, Context, Result};
 use mtdss_ipc::{socket_path, Dispatcher, EventFrame, IpcClient};
@@ -670,6 +680,19 @@ impl Daemon {
                     tracing::warn!(error = format!("{err:#}"), "托盘启动失败,以无托盘模式继续");
                 }
             }
+            // 剪切板消息窗(V4-2 T9):与托盘同门(opts.tray)。恰一次
+            // 领取 clip_cmd 接收端(单槽;false = 已领走)并起专属消息窗
+            // 线程(WM_CLIPBOARDUPDATE 捕获/seq 防回声/Alt+Shift+V 热键/
+            // 延迟渲染壳)。不设无条件:测试 daemon(e2e opts 恒
+            // tray:false)不得长消息窗/抢热键/**真写系统剪贴板**(SetText
+            // 碰测试机真实剪贴板——仓库纪律是测试零机器副
+            // 作用,上方 #[cfg(not(test))] 注册表清扫同款顾虑);生产
+            // --no-tray 即 headless 形态,交互面(托盘/热键/捕获窗)一并
+            // 缺席,捕获默认关(settings §1#12),api 七臂命令缓冲/满弃
+            // 无害空转(T7 cmd 注)。
+            if !clipwin::start(state.clone()) {
+                tracing::debug!("clipwin 接收端已被领走,跳过重复启动");
+            }
         }
         #[cfg(not(windows))]
         let _ = quit_tx;
@@ -852,6 +875,232 @@ impl Daemon {
     #[doc(hidden)]
     pub fn punch_note_exhaust(&self, peer: &str) {
         self.state.punch_memory().note_exhaust(peer);
+    }
+
+    /// 剪切板文字条目注入(测试直驱面,V4-2 T5 e2e:clipboard.import
+    /// RPC 臂已随 R1 §4.2 摘除,A 侧注入走本缝——直插 store,id 随文,
+    /// 形态同 store 单测的 text_entry 速造)。返回条目 id(sha256 hex,
+    /// 断言面用)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_upsert_text(&self, text: &str, ts_ms: u64, device: &str) -> String {
+        let entry = crate::clipboard::ClipEntry {
+            id: crate::clipboard::text_entry_id(text),
+            is_files: false,
+            text: text.to_string(),
+            chars: text.chars().count() as u32,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        let id = entry.id.clone();
+        self.state.clipboard().upsert(&entry);
+        id
+    }
+
+    /// 剪切板本地 digest 直读(测试直驱面,V4-2 T5 e2e):store digest
+    /// 投影,e2e 以「线上 digest == 注入侧本地 digest」断言对账面。不进
+    /// RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_digest(&self) -> mtdss_proto::ctrl::ClipboardDigestResp {
+        self.state.clipboard().digest()
+    }
+
+    /// 剪切板条目 id 清单(测试直驱面,V4-2 T5 e2e):push 应用面断言
+    /// (B push 后 A 的 store 应见新 id / 删除后应消失)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_entry_ids(&self) -> Vec<String> {
+        self.state
+            .clipboard()
+            .entries()
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// 剪切板条目快照(测试直驱面,V4-2 T7 api e2e):全量条目的 JSON
+    /// 投影——ClipEntry 是 pub(crate) 类型不跨 crate,集成测试经本缝以
+    /// serde Value(camelCase 镜像)读 lastDevice/lastCopiedMs/thumbs 引用
+    /// 等断言面。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_entries_snapshot(&self) -> Vec<serde_json::Value> {
+        self.state
+            .clipboard()
+            .entries()
+            .into_iter()
+            .map(|e| serde_json::to_value(&e).expect("条目序列化"))
+            .collect()
+    }
+
+    /// 剪切板 ctrl 单帧请求(测试直驱面,V4-2 T5 e2e,同 preview_thumb
+    /// 先例——CtrlPool 为 pub(crate) 不可跨 crate 命名):digest/push 走
+    /// 池主路径([`CtrlPool::clipboard_request`])。不进 RPC 契约。
+    #[doc(hidden)]
+    pub async fn clipboard_ctrl(
+        &self,
+        device: &str,
+        req: mtdss_proto::ctrl::CtrlRequest,
+    ) -> Result<mtdss_proto::ctrl::CtrlResponse, String> {
+        self.state
+            .ctrl()
+            .clipboard_request(&self.state, device, req)
+            .await
+            .map_err(|e| e.rpc().1)
+    }
+
+    /// 剪切板 ctrl 流式请求(fetch;测试直驱面,V4-2 T5 e2e,同
+    /// preview_read_range 先例):走池流式缝
+    /// ([`CtrlPool::clipboard_streaming`]),返回 CtrlStreamOutcome 由测试
+    /// 投影(Frame 臂 = 对端单帧错)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub async fn clipboard_ctrl_stream(
+        &self,
+        device: &str,
+        req: mtdss_proto::ctrl::CtrlRequest,
+    ) -> Result<mtdss_core::transport::ctrl::CtrlStreamOutcome, String> {
+        self.state
+            .ctrl()
+            .clipboard_streaming(&self.state, device, req)
+            .await
+            .map_err(|e| e.rpc().1)
+    }
+
+    /// 剪切板带缩略图的文件条目注入(测试直驱面,V4-2 T6 e2e:blob 面
+    /// 的对账物化/孤儿断言原料——单文件条目 + 一张 blob;import RPC 面
+    /// 归 Task 7)。返回条目 id。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_upsert_file_entry(
+        &self,
+        name: &str,
+        ts_ms: u64,
+        device: &str,
+        thumb_jpeg: &[u8],
+    ) -> String {
+        let files = vec![crate::clipboard::ClipFile {
+            path: format!("C:\\sync-e2e\\{name}"),
+            name: name.to_string(),
+            size: 3,
+            mtime: ts_ms as i64,
+        }];
+        let thumb = self.state.clipboard().put_thumb(thumb_jpeg);
+        let entry = crate::clipboard::ClipEntry {
+            id: crate::clipboard::files_entry_id(device, &files),
+            is_files: true,
+            files,
+            thumbs: vec![thumb],
+            total_size: 3,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        let id = entry.id.clone();
+        self.state.clipboard().upsert(&entry);
+        id
+    }
+
+    /// 剪切板删除并录墓碑(T10 形态测试直驱面,V4-2 T6 e2e:store.delete
+    /// + 脏集记账 + 在线增量广播的生产接线形状——T10 的 api 臂即调本形)。
+    /// 返回是否变更。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_delete_entry(&self, id: &str, deleted_ms: u64, by: &str) -> bool {
+        let tomb = crate::clipboard::ClipTomb {
+            id: id.to_string(),
+            deleted_ms,
+            deleted_by: by.to_string(),
+        };
+        let changed = self.state.clipboard().delete(&tomb);
+        if changed {
+            crate::clipboard::sync::note_dirty(&self.state, &[id.to_string()]);
+            crate::clipboard::sync::broadcast_mutation(&self.state);
+        }
+        changed
+    }
+
+    /// 剪切板脏集记账(测试直驱面,V4-2 T6 e2e:广播前把本机变更 id 记入
+    /// 同步 actor;生产调用面归 T7/T8/T9 接线)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_note_mutation(&self, ids: &[String]) {
+        crate::clipboard::sync::note_dirty(&self.state, ids);
+    }
+
+    /// 剪切板在线增量广播(测试直驱面,V4-2 T6 e2e:对池内活连接对端发
+    /// clipboard_push;生产调用面归 T7/T8/T9/T10 接线)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_broadcast(&self) {
+        crate::clipboard::sync::broadcast_mutation(&self.state);
+    }
+
+    /// 剪切板连接即对账触发(测试直驱面,V4-2 T6 e2e:强制某对端的
+    /// reconcile——连接钩点(sync::on_peer_ready)的手动等价面。**先清
+    /// 该对端冷却再驱动**:结算窗内连接抖动会重布冷却(CI 慢机重连
+    /// 周期与 5s 冷却叠出的确定性陷阱——首轮 CI 红根因),显式驱动须
+    /// 确定性生效;单飞仍在途语义保留)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_on_peer_ready(&self, device: &str) {
+        self.state.clipboard_sync().clear_cooldown(device);
+        crate::clipboard::sync::on_peer_ready(&self.state, device);
+    }
+
+    /// 剪切板旧端形态注错开关(测试直驱面,V4-2 T6 e2e:置位即本机 serve
+    /// 剪切板三臂回「缺 body INTERNAL」单帧——旧端线上形态,对端的跳过
+    /// 集实机断言面;生产恒 false)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_set_old_peer_fault(&self, on: bool) {
+        self.state.set_clipboard_old_peer_fault(on);
+    }
+
+    /// 剪切板同步 actor 计数与跳过集快照(测试直驱面,V4-2 T6 e2e:
+    /// reconciles/pushSends/pushSkips 计数 + skipped 在册直读——无重试
+    /// 风暴与跳过集生效的可断言面)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_sync_stats(&self, device: &str) -> serde_json::Value {
+        let actor = self.state.clipboard_sync();
+        let (reconciles, push_sends, push_skips) = actor.counters();
+        serde_json::json!({
+            "reconciles": reconciles,
+            "pushSends": push_sends,
+            "pushSkips": push_skips,
+            "skipped": actor.is_skipped(device),
+        })
+    }
+
+    /// 剪切板墓碑 id 清单(测试直驱面,V4-2 T6 e2e:墓碑传播断言面——
+    /// 删除后 tombstone 应随广播/对账到对端)。不进 RPC 契约。
+    #[doc(hidden)]
+    pub fn clipboard_tombstone_ids(&self) -> Vec<String> {
+        self.state
+            .clipboard()
+            .tombstones()
+            .into_iter()
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// 延迟渲染拉取直驱(测试直驱面,V4-2 T10 e2e):条目定位 → 渲染决策
+    /// (render_plan,origin_device 指向)→ 执行(execute_pull:Local
+    /// 过滤 / Pull 缓存快路径+下载看门狗)整链转发——**与 clipwin 泵臂同
+    /// 体**(泵线程经运行时句柄 block_on 驱动同一 async 面;本缝不经消息
+    /// 窗/Explorer,决策与拉取核心窗口无关的钉死形态由此证明)。返回落盘
+    /// 路径表(Pull = clip-cache/<id>/ 下文件名路径,Local = 原路径),失败
+    /// 携原因文案(条目已不在/源离线/超时等,e2e 断言文案用)。不进 RPC
+    /// 契约。
+    #[doc(hidden)]
+    pub async fn clipboard_render_execute(&self, entry_id: &str) -> Result<Vec<PathBuf>, String> {
+        let entry = self
+            .state
+            .clipboard()
+            .get(entry_id)
+            .ok_or_else(|| "条目已不在".to_string())?;
+        let self_device = self.state.self_device_id().unwrap_or_default();
+        let plan = crate::clipboard::render_plan(
+            &entry,
+            &self_device,
+            &self.state.home().join(crate::clipboard::CLIP_CACHE_DIRNAME),
+        );
+        crate::clipboard::render::execute_pull(&self.state, &plan).await
     }
 
     /// 打洞失败记忆:armed 在册直读(测试直驱面,V3-6 T9 回切编舞的同步
@@ -1179,6 +1428,10 @@ impl Daemon {
         // 逐轮空转(WSL 五例实锤)。真实进程退出由 OS 关 socket(无 close
         // 帧,对端同样靠空闲超时显形)——进程内以 reset 显式收口对齐。
         self.state.ctrl().reset();
+        // 剪切板镜像收口(V4-2 T5):serve/同步面已停(ctrl 池已拆),写
+        // 线程 flush 屏障——此前全部变更落盘后再删启动锁;尽力而为屏障
+        // (写线程滞留限时放行,不挂死收尾,clipboard::store::flush 注)。
+        self.state.clipboard().flush();
         if let Err(err) = std::fs::remove_file(self.home.join(LOCK_FILE)) {
             tracing::warn!(%err, "删除启动锁失败");
         }

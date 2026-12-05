@@ -8,7 +8,11 @@
 //! 二次启动带 `--update-page`(托盘「检查更新…」拉起更新窗,Task 14)
 //! 另转发 `daemon://open-update`,前端据此打开更新页覆盖层。冷启动
 //! (无既有实例)同参数直接启动时,经 `OPEN_UPDATE_REQUESTED` 标记 +
-//! `take_open_update_request` 命令由前端挂载后拉取消费。
+//! `take_open_update_request` 命令由前端挂载后拉取消费。V4-2 Task 11
+//! 起 `--clipboard-page`(daemon Alt+Shift+V 热键拉起超级剪切板窗)
+//! 全套镜像同一双路:冷启动标记 `OPEN_CLIPBOARD_REQUESTED` +
+//! `take_clipboard_page_request`,热转发 `daemon://open-clipboard`——
+//! 前端消费后走 `open_clipboard_window` 开独立窗(单例置前)。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,11 +37,32 @@ fn take_open_update_request() -> bool {
     OPEN_UPDATE_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
+/// 冷启动 `--clipboard-page` 路由标记(V4-2 Task 11,镜像
+/// OPEN_UPDATE_REQUESTED 全套):daemon Alt+Shift+V 热键拉起 ui.exe 带
+/// `--clipboard-page` 且无既有实例可转发(单实例回调只在**第一个**实例
+/// 进程内触发)→ 置位。由前端挂载后的 [`take_clipboard_page_request`]
+/// 拉取消费(取走即清),消费面即调 `open_clipboard_window`(ipc_bridge)
+/// 开剪切板独立窗。不直接 emit:setup 先于 webview 加载完成,事件会落在
+/// 前端监听器注册之前而丢失(冷启动 WebView2 可达数秒),拉取式消费与
+/// 加载耗时彻底解耦。
+static OPEN_CLIPBOARD_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 冷启动 `--clipboard-page` 路由标记的取走口(V4-2 Task 11):true =
+/// 本次进程以 `--clipboard-page` 启动且尚未消费,前端应开剪切板独立窗。
+/// 取走即清(幂等:二次调用恒 false,防重复开窗)。
+#[tauri::command]
+fn take_clipboard_page_request() -> bool {
+    OPEN_CLIPBOARD_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 冷启动 `--update-page` 路由:置标记(见 OPEN_UPDATE_REQUESTED 注释)。
+    // 冷启动路由标记:置位(见各标记注释)。
     if std::env::args().any(|a| a == "--update-page") {
         OPEN_UPDATE_REQUESTED.store(true, Ordering::Release);
+    }
+    if std::env::args().any(|a| a == "--clipboard-page") {
+        OPEN_CLIPBOARD_REQUESTED.store(true, Ordering::Release);
     }
     tauri::Builder::default()
         // 单实例必须最先注册(官方建议):第二实例启动即触达回调——
@@ -49,12 +74,20 @@ pub fn run() {
         // `--update-page` 路由(Task 15):托盘「检查更新…」拉起 ui.exe
         // 带参 → 本回调转发 `daemon://open-update`,由既有前端打开更新
         // 页覆盖层(与唤起聚焦并存:更新页叠在既有界面上层)。
+        // `--clipboard-page` 路由(V4-2 Task 11):daemon Alt+Shift+V 热
+        // 键拉起 ui.exe 带参 → 本回调转发 `daemon://open-clipboard`,由
+        // 既有前端开剪切板独立窗(单例置前)。
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             use tauri::{Emitter as _, Manager as _};
             if args.iter().any(|a| a == "--update-page")
                 && let Err(err) = app.emit("daemon://open-update", ())
             {
                 tracing::warn!(%err, "单实例路由:更新页打开事件发送失败");
+            }
+            if args.iter().any(|a| a == "--clipboard-page")
+                && let Err(err) = app.emit("daemon://open-clipboard", ())
+            {
+                tracing::warn!(%err, "单实例路由:剪切板窗打开事件发送失败");
             }
             if let Some(win) = app.get_webview_window("main") {
                 if let Err(err) = win.unminimize() {
@@ -142,10 +175,23 @@ pub fn run() {
             ipc_bridge::preview_close,
             popout::preview_popout,
             ipc_bridge::logout,
+            ipc_bridge::open_clipboard_window,
+            ipc_bridge::close_clipboard_window,
+            ipc_bridge::clipboard_list,
+            ipc_bridge::clipboard_get,
+            ipc_bridge::clipboard_thumb,
+            ipc_bridge::clipboard_make_newest,
+            ipc_bridge::clipboard_copy,
+            ipc_bridge::clipboard_delete,
+            ipc_bridge::clipboard_capture_get,
+            ipc_bridge::clipboard_capture_set,
+            ipc_bridge::clipboard_sync_get,
+            ipc_bridge::clipboard_sync_set,
             cmd_settings::settings_get,
             cmd_settings::settings_set,
             cmd_settings::roots_set,
             take_open_update_request,
+            take_clipboard_page_request,
             dropresolve::drop_resolve_at_cursor,
         ])
         .run(tauri::generate_context!())
