@@ -1,13 +1,14 @@
 /// 当前页(V4-2 Task 12,spec §5):叠卡(每 last_device 最新一张,最新在
-/// 最上)+ 滚轮翻面(仅浏览,不动系统剪切板)+ 右下「确 定」主钮(置顶:
-/// 文字写系统剪切板/文件挂延迟渲染壳,同一 confirmEntry RPC,kind 分叉在
-/// daemon 侧)。
+/// 最上)+ 滚轮翻面(仅浏览,不动系统剪切板)+ 卡身右下双动作钮(R1 拆分,
+/// R2 落面)——「复制」(copyEntry=仅写系统剪切板,零 store 变更,顺序
+/// 不动)「设为最新」(makeNewest=置顶翻 last_device/last_copied_ms,不写
+/// 系统剪切板;顶卡即最新,该钮在卡组首位卡上隐藏)。
 ///
 /// 数据面:listClipboard("current")(daemon 已投影)进 **原始 entries**,
 /// 卡组经 currentCards(纯函数)客户端再投影——Task 14 mergeIncoming 增量
 /// 合并后同一管道复原投影,合并语义与刷新语义共用一条路。设备名/点色取
 /// devices 快照(daemonDevices;失败降级:id 直显/中性点色,不挡卡组)。
-/// refreshKey prop:父级翻转即整单重拉,本页自管翻面索引与确认在途态。
+/// refreshKey prop:父级翻转即整单重拉,本页自管翻面索引与动作在途态。
 /// mergeTick prop(Task 14):clipboard_changed 去抖节拍,本页拉 current
 /// 首页经 mergeIncoming 并入——不整拉,翻面索引/视态不动;新卡前置=最新
 /// 在顶(叠卡语义天然显新),devices 快照顺带刷新(失败不覆盖既有)。
@@ -15,9 +16,11 @@
 ///
 /// 翻面:原生非 passive wheel 监听(React onWheel 根节点 passive 化,
 /// preventDefault 会失效)叠增量累计(触控板动量一条流翻一档,不逐事件
-/// 翻穿),只翻本地索引;卡面永不出 confirm 侧效应。
-/// 「确 定」:在途禁用;成→toast「已置顶」+重拉(置顶后卡序变化);
-/// 败→底栏内联错误行(4s 自清),不动卡序。
+/// 翻穿),只翻本地索引;卡面动作钮直发,翻面零侧效应。
+/// 「复制」:在途禁用;成→toast「已复制」(零变更不重拉);败→底栏内联
+/// 错误行(4s 自清)。
+/// 「设为最新」:在途禁用;成→toast「剪切板已更新」+重拉(卡序已变)+
+/// 回顶;败→底栏内联错误行,卡序不动。
 ///
 /// 样式:React 内联样式 + themes.css 令牌,零字面色(壳同款;叠缝条/卡面
 /// 细则见 EntryCard)。
@@ -26,7 +29,7 @@ import { useTranslation } from "react-i18next";
 
 import EntryCard from "./EntryCard";
 import { currentCards, mergeIncoming } from "../lib/clipboardui";
-import { confirmEntry, listClipboard, type WireEntry } from "../lib/clipboardwire";
+import { copyEntry, listClipboard, makeNewest, type WireEntry } from "../lib/clipboardwire";
 import { daemonDevices } from "../lib/daemon";
 import type { DeviceInfo } from "../lib/derived";
 import { deviceColorMap } from "../lib/favorites";
@@ -99,19 +102,6 @@ const errStyle: CSSProperties = {
   color: "var(--err)",
 };
 
-const confirmBtnStyle: CSSProperties = {
-  marginLeft: "auto",
-  flexShrink: 0,
-  border: "none",
-  borderRadius: "var(--rctl)",
-  padding: "6px 20px",
-  fontSize: 12.5,
-  fontWeight: 600,
-  background: "var(--accent)",
-  color: "var(--on-accent)",
-  cursor: "pointer",
-};
-
 const centerStyle: CSSProperties = {
   position: "absolute",
   inset: 0,
@@ -179,7 +169,7 @@ export default function CurrentPage({
   /// 相对时间基准(装载/刷新时刻;不逐帧 Date.now,免时间戳抖动)。
   const [now, setNow] = useState(() => Date.now());
   const [flip, setFlip] = useState(0);
-  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [actBusy, setActBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [errLine, setErrLine] = useState<string | null>(null);
 
@@ -249,7 +239,7 @@ export default function CurrentPage({
   /// entries 重算);翻面索引不动(新卡前置=最新在顶,叠卡语义天然显新;
   /// 深翻位随前置右移一格,可接受的稳定序代价,不主动追平)。合并拉取
   /// 失败静默保旧(与 reload 失败同口径);devices 快照顺带刷新(失败不
-  /// 覆盖既有命名)。无互斥闸:与确 定后的 reload 并发时,谁后到谁覆盖,
+  /// 覆盖既有命名)。无互斥闸:与「设为最新」后的 reload 并发时,谁后到谁覆盖,
   /// 两者都取自服务端新态,收敛一致。
   useEffect(() => {
     if (mergeTick === lastMergeRef.current) return;
@@ -317,20 +307,31 @@ export default function CurrentPage({
     return () => window.clearTimeout(h);
   }, [errLine]);
 
-  /// 确 定(置顶):在途禁用防重入;成→toast + 重拉(卡序已变)+回顶;
-  /// 败→底栏内联错误行,卡序不动。
-  const onConfirm = (): void => {
-    const e = cards?.[idx];
-    if (e == null || confirmBusy) return;
-    setConfirmBusy(true);
-    void confirmEntry(e.id)
+  /// 「复制」(R1 拆分):仅写系统剪切板,零 store 变更零事件——成功只
+  /// 出 toast 不重拉(顺序不动);失败落底栏内联错误行。在途禁用防重入。
+  /// id 由卡面动作钮直递(= 当前面卡;叠卡后卡 pointerEvents none 不可达)。
+  const onCopyEntry = (id: string): void => {
+    if (actBusy) return;
+    setActBusy(true);
+    void copyEntry(id)
+      .then(() => setToast(t("clipact.copied")))
+      .catch(() => setErrLine(t("clipact.copyFailed")))
+      .finally(() => setActBusy(false));
+  };
+
+  /// 「设为最新」(R1 拆分):置顶翻 last_device/last_copied_ms——成功
+  /// toast + 重拉(卡序已变)+回顶;败→底栏内联错误行,卡序不动。
+  const onMakeNewest = (id: string): void => {
+    if (actBusy) return;
+    setActBusy(true);
+    void makeNewest(id)
       .then(() => {
-        setToast(t("clipcur.confirmed"));
+        setToast(t("clipact.madeNewest"));
         return reload();
       })
       .then(() => setFlip(0))
-      .catch(() => setErrLine(t("clipcur.confirmFailed")))
-      .finally(() => setConfirmBusy(false));
+      .catch(() => setErrLine(t("clipact.newestFailed")))
+      .finally(() => setActBusy(false));
   };
 
   // ---- 分态渲染:首拉错误 / 首拉中 / 空态 / 叠卡 ----
@@ -384,7 +385,16 @@ export default function CurrentPage({
                 opacity: j - idx > MAX_PEEK ? 0 : 1,
               }}
             >
-              <EntryCard entry={e} now={now} deviceName={badge.name} dotColor={badge.color} />
+              <EntryCard
+                entry={e}
+                now={now}
+                deviceName={badge.name}
+                dotColor={badge.color}
+                canMakeNewest={j > 0}
+                actionBusy={actBusy}
+                onCopy={onCopyEntry}
+                onMakeNewest={onMakeNewest}
+              />
             </div>
           );
         })}
@@ -395,18 +405,6 @@ export default function CurrentPage({
         ) : (
           <span style={hintStyle}>{t("clipcur.cardHint", { count: cards.length })}</span>
         )}
-        <button
-          type="button"
-          style={
-            confirmBusy
-              ? { ...confirmBtnStyle, opacity: 0.55, cursor: "default" }
-              : confirmBtnStyle
-          }
-          disabled={confirmBusy}
-          onClick={onConfirm}
-        >
-          {t("clipcur.confirm")}
-        </button>
       </div>
       {toast != null && (
         <div role="status" style={toastStyle}>

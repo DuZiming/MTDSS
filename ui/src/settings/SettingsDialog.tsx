@@ -1,5 +1,6 @@
 /// 设置对话框(V3-4 §5-0,Windows 设置面新建):工具栏齿轮入口的模态
-/// 面板,四项 + 「限制本机被浏览范围」+ 检查更新入口 + 关于。
+/// 面板,四项 + 「限制本机被浏览范围」+ 检查更新入口 + 关于 + 超级剪切板
+/// 双开关组(V4-2 R2)。
 ///
 /// 数据面:设置快照由 App 持有(daemon settings.get 拉取,引擎
 /// settings.json 为持久化权威),本组件纯受控渲染;全部变更即时应用——
@@ -7,14 +8,22 @@
 /// RPC 后回流新快照(信任段变更由 App 另发 roots.set 热注册,本组件
 /// 零感知)。检查更新复用既有更新页覆盖层(onOpenUpdate)。
 ///
+/// 超级剪切板组(R1 双开关,R2 落设置页):**独立 daemon RPC 面**——
+/// capture_get/set + sync_get/set(不在 settings.set 快照内;与托盘
+/// 设置▸超级剪切板 子菜单同一 settings 权威)。开组读权威值(null=读取
+/// 中灰显,不预设默认),翻转乐观更新败回滚 + 组内错误行——ClipboardWindow
+/// ⚙ 弹层(已摘除)同款纪律迁入。
+///
 /// 分组(spec §5-1..4):设备名(输入 + 保存,改名下次登录生效)/ 显示
 /// 隐藏文件 / 允许删除远端文件 / 限制本机被浏览范围(开关 + 目录选择
-/// 器列表,pick_folder 添加、逐行移除)/ 检查更新… / 关于(版本)。
-/// Escape 与遮罩点击 = 关闭(即时应用语义,无未保存态);busy 在途
-/// 禁全部控件防连点。样式沿 .dialog 面,新增 .settings-* 行族。
+/// 器列表,pick_folder 添加、逐行移除)/ 超级剪切板(自动捕获复制 /
+/// 自动同步到系统剪切板)/ 检查更新… / 关于(版本)。Escape 与遮罩点击
+/// = 关闭(即时应用语义,无未保存态);busy 在途禁全部控件防连点。
+/// 样式沿 .dialog 面,新增 .settings-* 行族。
 import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 
+import { captureGet, captureSet, syncGet, syncSet } from "../lib/clipboardwire";
 import { pickFolder } from "../lib/daemon";
 import { useFocusTrap } from "../lib/useFocusTrap";
 import type { SettingsPatch, V34Settings } from "./model";
@@ -81,9 +90,30 @@ export default function SettingsDialog({
   /// patch 流影响)。
   const [nameDraft, setNameDraft] = useState(settings.device_name ?? "");
   const [picking, setPicking] = useState(false);
+  /// 超级剪切板双开关(R2):开组读 daemon 权威值(null=读取中,灰显
+  /// 不预设);clipBusy 在途臂标(cap/sync,翻转乐观更新败回滚);组内
+  /// 错误行(读取/写失败共用一行)。
+  const [capEnabled, setCapEnabled] = useState<boolean | null>(null);
+  const [syncEnabled, setSyncEnabled] = useState<boolean | null>(null);
+  const [clipBusy, setClipBusy] = useState<"cap" | "sync" | null>(null);
+  const [clipErr, setClipErr] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) setNameDraft(settings.device_name ?? "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  /// 超级剪切板双开关读取(每次开组拉权威值;失败落组内错误行,开关
+  /// 保持灰显——无值不猜测,重开组重读)。
+  useEffect(() => {
+    if (!open) return;
+    setClipErr(null);
+    void Promise.all([captureGet(), syncGet()])
+      .then(([c, s]) => {
+        setCapEnabled(c.enabled);
+        setSyncEnabled(s.enabled);
+      })
+      .catch(() => setClipErr(t("settings.clipLoadFailed")));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -131,6 +161,38 @@ export default function SettingsDialog({
   const removeTrustDir = (dir: string) => {
     if (busy) return;
     onPatch({ trusted_roots: settings.trusted_roots.filter((d) => d !== dir) });
+  };
+
+  /// 翻转自动捕获(乐观+回滚):先落期望值再 captureSet;失败回滚并落
+  /// 组内错误行。在途臂标互斥(双开关任一在途双钮禁点,防连点竞写)。
+  const toggleCapture = () => {
+    if (capEnabled == null || clipBusy != null) return;
+    const next = !capEnabled;
+    setCapEnabled(next);
+    setClipErr(null);
+    setClipBusy("cap");
+    void captureSet(next)
+      .catch(() => {
+        setCapEnabled(!next);
+        setClipErr(t("settings.clipSetFailed"));
+      })
+      .finally(() => setClipBusy(null));
+  };
+
+  /// 翻转自动同步到系统剪切板(同款纪律;syncSet 落 settings 持久化,
+  /// 引擎逐变更读权威值,无通知面)。
+  const toggleSync = () => {
+    if (syncEnabled == null || clipBusy != null) return;
+    const next = !syncEnabled;
+    setSyncEnabled(next);
+    setClipErr(null);
+    setClipBusy("sync");
+    void syncSet(next)
+      .catch(() => {
+        setSyncEnabled(!next);
+        setClipErr(t("settings.clipSetFailed"));
+      })
+      .finally(() => setClipBusy(null));
   };
 
   return (
@@ -228,6 +290,30 @@ export default function SettingsDialog({
               <button type="button" className="btn" disabled={busy || picking} onClick={() => void addTrustDir()}>
                 {t("settings.trustAdd")}
               </button>
+            </div>
+          )}
+
+          {/* 超级剪切板双开关(V4-2 R1/R2):独立 daemon RPC 面(capture/
+              sync get+set,不在 settings.set 快照内);读取中灰显,翻转
+              乐观败回滚 + 组内错误行——与托盘 设置▸超级剪切板 同一权威 */}
+          <div className="settings-group-label">{t("settings.clipGroup")}</div>
+          <SwitchRow
+            label={t("settings.clipCapture")}
+            hint={t("settings.clipCaptureHint")}
+            checked={capEnabled === true}
+            disabled={capEnabled == null || clipBusy != null}
+            onToggle={toggleCapture}
+          />
+          <SwitchRow
+            label={t("settings.clipSync")}
+            hint={t("settings.clipSyncHint")}
+            checked={syncEnabled === true}
+            disabled={syncEnabled == null || clipBusy != null}
+            onToggle={toggleSync}
+          />
+          {clipErr != null && (
+            <div className="settings-row-hint" role="alert" style={{ color: "var(--err)" }}>
+              {clipErr}
             </div>
           )}
 

@@ -1,8 +1,9 @@
 /// 历史页(V4-2 Task 13,spec §5):过滤片(全部/文字/文件,单选)+ 搜索
 /// 输入(300ms 尾沿去抖)+ 按天分组列表(今天/昨天/YYYY-MM-DD 粘性组头)+
-/// 行展开(文字全文/文件清单+懒缩略格)+ 展开/悬停两路删除 + 确 定 +
-/// 滚动续载(页长 60;offset=位置游标——按原始页长推进、删除随扣、整拉
-/// 重立,展示层 id 去重,理由见 loadMore;loaded≥total 截停)。
+/// 行展开(文字全文/文件清单+懒缩略格)+ 展开/悬停两路删除 + 复制/设为
+/// 最新(R1 拆分,R2 落面)+ 滚动续载(页长 60;offset=位置游标——按原始
+/// 页长推进、删除随扣、整拉重立,展示层 id 去重,理由见 loadMore;loaded
+/// ≥total 截停)。
 ///
 /// **过滤/搜索分工(钉面)**:kind 片=客户端,对已装载切片即时切换
 /// (filterEntries 纯函数,**q 恒传 ""**——本函数的 q 臂对 list 页 4 KiB
@@ -15,13 +16,16 @@
 ///
 /// 删除=一键直达(行悬停 ✕ / 展开内 删除钮同 deleteEntry,无确认框——
 /// 墓碑跨端生效是产品语义)→ 本地摘行 + total-1,不整单重拉(免滚动跳
-/// 位)。确 定=confirmEntry(同当前页置顶语义:成功 toast「已置顶」+整单
-/// 重拉+收起展开+回顶——条目 last_copied_ms 已翻新,置顶后可见)。
+/// 位)。复制=copyEntry(仅写系统剪切板,零 store 变更——成 toast 不重拉
+/// 不收展开);设为最新=makeNewest(R1 改名自 confirm;置顶不写系统剪切
+/// 板,成 toast「剪切板已更新」+整单重拉+收起展开+回顶——条目
+/// last_copied_ms 已翻新,置顶后可见)。展开行双动作钮恒双显(任意行皆
+/// 可置顶,EntryCard ClipActionButtons 复用)。
 ///
 /// 悬停面:本窗不引 App.css(壳纪律=内联样式+themes.css 令牌),行悬停
 /// ✕ 显隐走 JS hover 态(onMouseEnter/Leave;✕ 槽位常驻免跳动,隐态
 /// opacity 0 + tabIndex=-1 出 Tab 序)。
-/// 滚动位置:续载=尾部追加浏览器不跳;整单重拉仅在 q 变化/确 定后回顶,
+/// 滚动位置:续载=尾部追加浏览器不跳;整单重拉仅在 q 变化/设为最新后回顶,
 /// refreshKey 触发的后台刷新不回顶(不扰阅读)。全文 getEntry 仅对
 /// text_truncated 条目发(非截断 list 页 text 即全文),模块级 FIFO 缓存
 /// 帽 50(EntryCard thumbCache 同炉:成功才长驻,展开往返不重取)。
@@ -33,7 +37,7 @@
 /// 续载在途时**不消耗节拍**(在途操作落地后 effect 重跑再并,事件不丢),
 /// 合并自身在途挡续载(两路 setEntries 互斥)。远端删除不做活体摘除
 /// (首页增量覆盖不到深处分页,缺席≠已删——mergeIncoming 注;墓碑可见
-/// 化走既有整拉路:换签/换 q/确 定)。
+/// 化走既有整拉路:换签/换 q/设为最新)。
 import {
   useCallback,
   useEffect,
@@ -46,13 +50,14 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { ThumbTile, TintedTile } from "./EntryCard";
+import { ClipActionButtons, ThumbTile, TintedTile } from "./EntryCard";
 import {
   CLIP_LIST_DEFAULT_LIMIT,
-  confirmEntry,
+  copyEntry,
   deleteEntry,
   getEntry,
   listClipboard,
+  makeNewest,
   type ClipFilter,
   type WireEntry,
 } from "../lib/clipboardwire";
@@ -319,16 +324,11 @@ const deleteBtnStyle: CSSProperties = {
   cursor: "pointer",
 };
 
-const confirmBtnStyle: CSSProperties = {
-  flexShrink: 0,
-  border: "none",
-  borderRadius: "var(--rctl)",
-  padding: "4px 18px",
-  fontSize: 12,
-  fontWeight: 600,
-  background: "var(--accent)",
-  color: "var(--on-accent)",
-  cursor: "pointer",
+/// 双动作钮行间距(展开动作行内;ClipActionButtons 自带行样式,此处只
+/// 补与 删除 钮的间隙)。
+const expandedActionsGapStyle: CSSProperties = {
+  ...actionRowStyle,
+  alignItems: "center",
 };
 
 const btnBusyStyle = (base: CSSProperties): CSSProperties => ({
@@ -543,7 +543,8 @@ function HistoryRow({
   onToggle,
   onHover,
   onDelete,
-  onConfirm,
+  onCopyEntry,
+  onMakeNewest,
 }: {
   entry: WireEntry;
   /// 相对时间基准(页面装载/刷新时刻;CurrentPage 同款,不逐帧抖)。
@@ -552,12 +553,14 @@ function HistoryRow({
   dotColor: string;
   expanded: boolean;
   hovered: boolean;
-  /// 任一动作(删除/确定)在途:本行按钮全禁(单槽,展开唯一故够用)。
+  /// 任一动作(删除/复制/设为最新)在途:本行按钮全禁(单槽,展开唯一
+  /// 故够用)。
   busy: boolean;
   onToggle: (id: string) => void;
   onHover: (id: string | null) => void;
   onDelete: (id: string) => void;
-  onConfirm: (id: string) => void;
+  onCopyEntry: (id: string) => void;
+  onMakeNewest: (id: string) => void;
 }) {
   const { t } = useTranslation();
   const snippet =
@@ -619,7 +622,7 @@ function HistoryRow({
           {/* 元行唯此一处(entrySubtitle zh 单源;文字/文件两 kind 共用) */}
           <div style={metaLineStyle}>{entrySubtitle(entry)}</div>
           {entry.kind === "text" ? <TextExpandedBody entry={entry} /> : <FileExpandedBody entry={entry} />}
-          <div style={actionRowStyle}>
+          <div style={expandedActionsGapStyle}>
             <button
               type="button"
               style={busy ? btnBusyStyle(deleteBtnStyle) : deleteBtnStyle}
@@ -628,14 +631,14 @@ function HistoryRow({
             >
               {t("cliphist.delete")}
             </button>
-            <button
-              type="button"
-              style={busy ? btnBusyStyle(confirmBtnStyle) : confirmBtnStyle}
-              disabled={busy}
-              onClick={() => onConfirm(entry.id)}
-            >
-              {t("cliphist.confirm")}
-            </button>
+            {/* 复制/设为最新(R1 拆分,R2):icon-only 双钮恒双显(任意
+                行皆可置顶),词面/语义与当前页卡身单源(EntryCard) */}
+            <ClipActionButtons
+              id={entry.id}
+              busy={busy}
+              onCopy={onCopyEntry}
+              onMakeNewest={onMakeNewest}
+            />
           </div>
         </div>
       )}
@@ -688,7 +691,7 @@ export default function HistoryPage({
   const entriesRef = useRef<WireEntry[] | null>(null);
   /// 首拉判位:失败时无旧数据才落错误面,复拉失败保旧(CurrentPage 同款)。
   const loadedRef = useRef(false);
-  /// 回顶判据:上次装载的 q(refreshKey/确 定重拉同 q 不回顶)。
+  /// 回顶判据:上次装载的 q(refreshKey/设为最新重拉同 q 不回顶)。
   const lastQRef = useRef<string | null>(null);
   /// 实时合并判位(初值=挂载时刻节拍:不追旧拍,换签重挂自整拉)。
   const lastMergeRef = useRef(mergeTick);
@@ -722,7 +725,7 @@ export default function HistoryPage({
   );
 
   /// 整单重拉(offset 0):q 经闭包进请求;回应按 seq 判新,q 变更的装载
-  /// 完成后回顶一次(refreshKey/确 定同 q 不回顶)。
+  /// 完成后回顶一次(refreshKey/设为最新同 q 不回顶)。
   const reload = useCallback(async () => {
     const my = ++seqRef.current;
     busyRef.current = true;
@@ -888,21 +891,32 @@ export default function HistoryPage({
       .finally(() => setBusyId(null));
   };
 
-  /// 确 定(置顶,当前页同语义):成功 toast + 整单重拉(条目已翻新到
-  /// 顶)+收起展开+回顶;败→底缝内联错误行。
-  const onConfirm = (id: string): void => {
+  /// 「复制」(R1 拆分):仅写系统剪切板,零 store 变更零事件——成功只
+  /// 出 toast(不重拉不收展开,列表原样);败→底缝内联错误行。
+  const onCopyEntry = (id: string): void => {
     if (busyId != null) return;
     setBusyId(id);
-    void confirmEntry(id)
+    void copyEntry(id)
+      .then(() => setToast(t("clipact.copied")))
+      .catch(() => setErrLine(t("clipact.copyFailed")))
+      .finally(() => setBusyId(null));
+  };
+
+  /// 「设为最新」(R1 改名自 confirm;置顶不写系统剪切板):成功 toast +
+  /// 整单重拉(条目已翻新到顶)+收起展开+回顶;败→底缝内联错误行。
+  const onMakeNewest = (id: string): void => {
+    if (busyId != null) return;
+    setBusyId(id);
+    void makeNewest(id)
       .then(() => {
-        setToast(t("cliphist.confirmed"));
+        setToast(t("clipact.madeNewest"));
         return reload();
       })
       .then(() => {
         setExpandedId(null);
         listRef.current?.scrollTo({ top: 0 });
       })
-      .catch(() => setErrLine(t("cliphist.confirmFailed")))
+      .catch(() => setErrLine(t("clipact.newestFailed")))
       .finally(() => setBusyId(null));
   };
 
@@ -1001,7 +1015,8 @@ export default function HistoryPage({
                   onToggle={onToggle}
                   onHover={onHover}
                   onDelete={onDelete}
-                  onConfirm={onConfirm}
+                  onCopyEntry={onCopyEntry}
+                  onMakeNewest={onMakeNewest}
                 />
               ))}
             </div>

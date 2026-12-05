@@ -26,6 +26,7 @@
     "viewTiles": "平铺",
     "viewList": "列表",
     "viewDetails": "详细信息",
+    "clipboard": "超级剪切板",
     "pasteNoTargetHint": "请先进入一个文件夹再粘贴",
     "settings": "设置"
   },
@@ -66,7 +67,6 @@
     "inbox": "收件箱",
     "manage": "管理",
     "devices": "Synshu 设备",
-    "clipboard": "超级剪切板",
     "loading": "加载中…",
     "loadFailed": "加载失败",
     "emptyDir": "空文件夹",
@@ -74,27 +74,15 @@
   },
   "clipboardwin": {
     "title": "超级剪切板",
-    "settingsHint": "自动捕获设置",
     "close": "关闭",
     "tabCurrent": "当前",
-    "tabHistory": "历史",
-    "importBtn": "导入系统剪切板",
-    "importOk": "已导入",
-    "importNone": "剪切板无新内容",
-    "importFailed": "导入失败",
-    "captureLabel": "自动捕获",
-    "captureCaption": "关闭时仅停本机自动捕获,接收不受影响",
-    "captureLoadFailed": "读取设置失败",
-    "captureSetFailed": "设置失败"
+    "tabHistory": "历史"
   },
   "clipcur": {
     "cardHint": "{{count}} 张卡 · 滚轮翻面",
-    "confirm": "确 定",
-    "confirmed": "已置顶",
-    "empty": "在任意应用按 Ctrl+C,或点右上「导入系统剪切板」;开启自动捕获请点 ⚙",
+    "empty": "在任意应用按 Ctrl+C 即可自动进入(可在 设置 ▸ 超级剪切板 调整)",
     "loading": "加载中…",
-    "loadFailed": "加载失败",
-    "confirmFailed": "确定失败"
+    "loadFailed": "加载失败"
   },
   "cliphist": {
     "filterAll": "全部",
@@ -106,13 +94,18 @@
     "loaded": "已加载 {{loaded}}/{{total}} 条",
     "delete": "删除",
     "deleteFailed": "删除失败",
-    "confirm": "确 定",
-    "confirmed": "已置顶",
-    "confirmFailed": "确定失败",
     "loading": "加载中…",
     "loadFailed": "加载失败",
     "fullLoading": "全文加载中…",
     "fullLoadFailed": "全文加载失败"
+  },
+  "clipact": {
+    "copy": "复制",
+    "makeNewest": "设为最新",
+    "copied": "已复制",
+    "madeNewest": "剪切板已更新",
+    "copyFailed": "复制失败",
+    "newestFailed": "设为最新失败"
   },
   "devices": {
     "column": {
@@ -442,6 +435,13 @@
     "trustAdd": "添加目录…",
     "trustEmpty": "未添加目录(仅收件箱可被浏览)",
     "trustRemove": "移除",
+    "clipGroup": "超级剪切板",
+    "clipCapture": "自动捕获复制",
+    "clipCaptureHint": "系统复制自动进入超级剪切板",
+    "clipSync": "自动同步到系统剪切板",
+    "clipSyncHint": "最新条目变化时自动写入系统剪切板,可直接粘贴",
+    "clipLoadFailed": "读取设置失败",
+    "clipSetFailed": "设置失败",
     "checkUpdate": "检查更新…",
     "about": "关于",
     "version": "版本",

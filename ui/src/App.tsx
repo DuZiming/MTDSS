@@ -3284,6 +3284,7 @@ export default function App() {
         }
         deleteEnabled={toolbarDeleteEnabled}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenClipboard={() => void openClipboardWindow().catch(() => {})}
       />
       <AddressBar
         current={nav.current}

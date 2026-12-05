@@ -6,6 +6,13 @@
 /// 卡在后面时只有这 12px 底边露出(叠卡深度/位移由 CurrentPage 摆,本件
 /// 只画满幅卡面)。
 ///
+/// 右下双动作钮(R1 拆分,V4-2 R2 落 UI):「复制」(IcCopy,copyEntry=
+/// 仅写系统剪切板)「设为最新」(IcToTop,makeNewest=置顶不写剪切板)——
+/// icon-only 28px,tooltip 走 title(窗壳无 App.css 的既有 tooltip 纪律
+/// 同 Toolbar tb-icon-btn);ClipActionButtons 导出供历史页展开行复用。
+/// 设为最新钮 canMakeNewest=false 隐藏(当前页叠卡顶卡即最新;历史页
+/// 展开行恒双钮)。
+///
 /// 样式纪律沿 ClipboardWindow 壳:React 内联样式 + themes.css 令牌,零新造
 /// 字面色;缩略图 `<img src=data:image/jpeg;base64,…>`(CSP img-src data:
 /// 已放行),取失败/缺位 → 类型淡染占位方块(fileTypeTintKey →
@@ -14,8 +21,9 @@
 /// 缩略格机件(ThumbTile/TintedTile,含会话级缩略图缓存)Task 13 起
 /// 导出供历史页展开行复用——本体零行为改动。
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 
-import { IcFileTyped, type IconTintKey } from "../components/icons";
+import { IcCopy, IcFileTyped, IcToTop, type IconTintKey } from "../components/icons";
 import { entrySubtitle, humanSize, kindText, relTime } from "../lib/clipboardui";
 import { getThumb, type WireEntry } from "../lib/clipboardwire";
 import { fileTypeTintKey, type FileTypeTintKey } from "../lib/filetype";
@@ -209,6 +217,38 @@ const sizeLineStyle: CSSProperties = {
   flexShrink: 0,
 };
 
+/// 右下双动作钮(R2):28px 方位 icon-only,transparent 底 + muted 色,
+/// tooltip/aria-label=动作词(title=窗壳 tooltip 纪律);在途禁点防重入。
+const clipActionBtnStyle: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  width: 28,
+  height: 28,
+  flexShrink: 0,
+  border: "none",
+  borderRadius: 6,
+  padding: 0,
+  background: "transparent",
+  color: "var(--muted)",
+  cursor: "pointer",
+};
+
+const clipActionBusyStyle: CSSProperties = {
+  ...clipActionBtnStyle,
+  opacity: 0.55,
+  cursor: "default",
+};
+
+const actionRowStyle: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "flex-end",
+  gap: 4,
+  flexShrink: 0,
+  margin: "0 -4px -2px",
+};
+
 /// 叠缝条(卡底 12px):后面卡只露这条,一行小字「设备 · 时间 · kind」。
 const peekStyle: CSSProperties = {
   flexShrink: 0,
@@ -264,11 +304,62 @@ export function ThumbTile({ id, index, name }: { id: string; index: number; name
 
 // ---------- 主件 ----------
 
+/// 右下双动作钮(导出,R1 拆分语义的共享落面):「复制」恒显;「设为最
+/// 新」canMakeNewest=false 隐藏(当前页叠卡顶卡即最新);busy 在途双钮
+/// 禁点。当前页卡身与历史页展开行两处消费(同词面同语义,单源)。
+export function ClipActionButtons({
+  id,
+  canMakeNewest = true,
+  busy = false,
+  onCopy,
+  onMakeNewest,
+}: {
+  id: string;
+  /// 设为最新钮显隐(叠卡顶卡 false;缺省 true=历史页展开行恒显)。
+  canMakeNewest?: boolean;
+  /// 任一动作在途:双钮禁点(单槽防重入)。
+  busy?: boolean;
+  onCopy(id: string): void;
+  onMakeNewest(id: string): void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div style={actionRowStyle}>
+      <button
+        type="button"
+        style={busy ? clipActionBusyStyle : clipActionBtnStyle}
+        disabled={busy}
+        title={t("clipact.copy")}
+        aria-label={t("clipact.copy")}
+        onClick={() => onCopy(id)}
+      >
+        <IcCopy size={15} />
+      </button>
+      {canMakeNewest && (
+        <button
+          type="button"
+          style={busy ? clipActionBusyStyle : clipActionBtnStyle}
+          disabled={busy}
+          title={t("clipact.makeNewest")}
+          aria-label={t("clipact.makeNewest")}
+          onClick={() => onMakeNewest(id)}
+        >
+          <IcToTop size={15} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export default function EntryCard({
   entry,
   now,
   deviceName,
   dotColor,
+  canMakeNewest = true,
+  actionBusy = false,
+  onCopy,
+  onMakeNewest,
 }: {
   entry: WireEntry;
   /// 相对时间基准(页面装载/刷新时刻,CurrentPage 下发;不取 Date.now()
@@ -278,6 +369,12 @@ export default function EntryCard({
   deviceName: string;
   /// 设备徽章点色(64 色板 deviceColorMap;未知设备回退 --muted)。
   dotColor: string;
+  /// 设为最新钮显隐(当前页叠卡顶卡=最新,false 隐藏;R2)。
+  canMakeNewest?: boolean;
+  /// 动作在途(复制/设为最新任一;页面级单槽下发,双钮禁点)。
+  actionBusy?: boolean;
+  onCopy(id: string): void;
+  onMakeNewest(id: string): void;
 }) {
   const time = relTime(entry.last_copied_ms, now);
   const peek = `${deviceName} · ${time} · ${kindText(entry.kind)}`;
@@ -299,6 +396,13 @@ export default function EntryCard({
         ) : (
           <FileCardBody entry={entry} />
         )}
+        <ClipActionButtons
+          id={entry.id}
+          canMakeNewest={canMakeNewest}
+          busy={actionBusy}
+          onCopy={onCopy}
+          onMakeNewest={onMakeNewest}
+        />
       </div>
       <div style={peekStyle}>{peek}</div>
     </div>

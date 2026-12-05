@@ -1348,6 +1348,12 @@ button.crumb:hover {
   display: flex;
   flex-direction: column;
 }
+.settings-group-label {
+  margin: 10px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
 .settings-row {
   display: flex;
   align-items: center;
