@@ -71,6 +71,10 @@ class ContractGoldenTest {
     /** 形态样本 golden(v2-P5 T5b:list resp 条目形状,children 可选面)。 */
     private val shapeVariants = setOf("list.resp.entries.json")
 
+    /** 剪切板状态变体 golden(V4-2:capture_get 开启态投影;PC-only 波
+     * 无客户端绑定,解析校验在「全量文件无遗漏」用例)。 */
+    private val clipboardVariants = setOf("clipboard.capture_get.enabled.json")
+
     /** 登录步进变体 golden(V3-1:verify approval/limit 投影 + qr_status
      * pending;typed 解析在专项用例,forms 只锁主形态)。 */
     private val loginStepVariants = setOf(
@@ -746,6 +750,7 @@ class ContractGoldenTest {
             forms.keys.forEach { add("$it.req.json"); add("$it.resp.json") }
             addAll(androidVariants)
             addAll(shapeVariants)
+            addAll(clipboardVariants)
             addAll(loginStepVariants)
             addAll(qrApprovalVariants)
             addAll(requestCodeVariants)

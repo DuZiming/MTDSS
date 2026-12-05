@@ -54,6 +54,10 @@ final class ContractGoldenTests: XCTestCase {
     /// 形态样本 golden(v2-P5 T5b:list resp 条目形状,children 可选面)。
     private let shapeVariants: Set<String> = ["list.resp.entries.json"]
 
+    /// 剪切板状态变体 golden(V4-2:capture_get 开启态投影;PC-only 波
+    /// 无客户端绑定,解析校验在「全量文件无遗漏」用例)。
+    private let clipboardVariants: Set<String> = ["clipboard.capture_get.enabled.json"]
+
     /// 登录步进变体 golden(V3-1:verify approval/limit 投影 + qr_status
     /// pending + kv not_found typed 错误;typed 解析在专项用例,forms 只锁
     /// 主形态)。
@@ -469,6 +473,7 @@ final class ContractGoldenTests: XCTestCase {
         }
         consumed.formUnion(platformVariants)
         consumed.formUnion(shapeVariants)
+        consumed.formUnion(clipboardVariants)
         consumed.formUnion(loginStepVariants)
         consumed.formUnion(qrApprovalVariants)
         consumed.formUnion(requestCodeVariants)
