@@ -55,6 +55,10 @@ use crate::state::DaemonState;
 
 /// 文字条目构建(见模块注):超帽 None,其余字段按捕获语义落定
 /// (origin/last_device 同源,时刻 = now_ms)。
+/// 唯一生产消费面=clipwin(Windows 消息窗);非 Windows 无系统剪切板
+/// 捕获,lib 面 dead——cfg_attr 门沿 jobs.rs `not(unix)` 先例(移动端波
+/// 实装消费时摘除;单测面恒用)。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_text_entry(device: &str, text: &str, now_ms: u64) -> Option<ClipEntry> {
     // 帽在字节面(严格大于才拒;恰 1 MiB 收)。String 恒合法 UTF-8,无
     // 半字符面;截断不拒收的口径下超限 = 事件整体不入条(brief 钉死 None)。

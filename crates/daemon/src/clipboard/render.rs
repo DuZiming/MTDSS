@@ -128,6 +128,9 @@ pub(crate) fn cache_hit(dest_dir: &Path, names: &[String]) -> Option<Vec<PathBuf
 /// NUL 终结(末段自带的 NUL + 补一粒空段)。**空表输入 = 仅头 + 终结**
 /// (合法空 HDROP——失败臂「渲染空表」的载体:对端粘贴得零文件而非坏
 /// 句柄)。
+/// 唯一生产消费面=clipwin 延迟渲染(Windows);往返测试同门——非 Windows
+/// lib 面 dead,cfg_attr 门沿先例(移动端波实装消费时摘除)。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
     // DROPFILES 头布局(DWORD×5 = 20 字节;windows-sys 的 DROPFILES 仅
     // Windows 依赖图内,手工铺保全平台编译——windows 门内测试另与真实

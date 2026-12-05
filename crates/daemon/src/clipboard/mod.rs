@@ -59,7 +59,11 @@ pub(crate) use cmd::{emit_changed, ClipCmd, CLIP_CMD_CAP};
 // 已接线(T10 clipwin 泵臂 + lib.rs doc(hidden) 直驱缝):延迟渲染决策/
 // 装配/缓存根名三面(execute_pull 经 render 模块路径直调——签名含
 // Arc<DaemonState>,经模块路径消歧)。
-pub(crate) use render::{build_hdrop_bytes, render_plan, CLIP_CACHE_DIRNAME};
+pub(crate) use render::{render_plan, CLIP_CACHE_DIRNAME};
+/// HDROP 装配的再导出:唯一消费面=clipwin 与 windows 门内 e2e(非 Windows
+/// 再导出即 unused import——CI clippy 1.100 -D warnings 实红;随门走)。
+#[cfg(windows)]
+pub(crate) use render::build_hdrop_bytes;
 
 // 已接线(T8 capture 消费的上限与 id 哈希;text_entry_id 另有 T5 lib.rs
 // 注入缝)。
