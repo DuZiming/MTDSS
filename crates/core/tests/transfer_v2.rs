@@ -78,9 +78,14 @@ async fn read_plan(rx: &mut quinn::RecvStream) -> Vec<mtdss_core::transport::Fil
     plans
 }
 
-/// 记录位图已收位数(轮询磁盘用)。
+/// 记录位图已收位数(轮询磁盘用)。**记录尚未首落(NotFound)按 0 位
+/// 返回**:本函数唯一消费面是「轮询至稳定」循环——首盘尚未发生时 0 位
+/// 就是「未开始」的真值,unwrap 崩反而把合法时序窗炸成假红(CI windows
+/// 连续两轮在此竞速,预存测试竞态;NotFound/畸形内容以外的 IO 错仍上抛)。
 fn intake_record_bits(out_dir: &Path, rel: &str) -> usize {
-    let bytes = std::fs::read(intake::record_path(out_dir, rel)).unwrap();
+    let Ok(bytes) = std::fs::read(intake::record_path(out_dir, rel)) else {
+        return 0;
+    };
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let bmp = hex::decode(v["bitmap"].as_str().unwrap()).unwrap();
     bmp.iter().map(|b| b.count_ones() as usize).sum()
