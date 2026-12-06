@@ -1,0 +1,1900 @@
+# Review package: 30c18bf..6152429
+
+## Commits
+6152429 feat(v4p2): 剪切板同步 actor(连接即对账/增量推/墓碑传播/旧端跳过)
+
+## Files changed
+ crates/daemon/src/clipboard/mod.rs        |  23 +-
+ crates/daemon/src/clipboard/serve.rs      |  15 +-
+ crates/daemon/src/clipboard/store.rs      | 129 ++++++-
+ crates/daemon/src/clipboard/sync.rs       | 616 ++++++++++++++++++++++++++++++
+ crates/daemon/src/ctrl.rs                 |  78 +++-
+ crates/daemon/src/lib.rs                  | 110 ++++++
+ crates/daemon/src/state.rs                |  28 ++
+ crates/daemon/tests/clipboard_sync_e2e.rs | 522 +++++++++++++++++++++++++
+ 8 files changed, 1495 insertions(+), 26 deletions(-)
+
+## Diff
+diff --git a/crates/daemon/src/clipboard/mod.rs b/crates/daemon/src/clipboard/mod.rs
+index 8c2b5f3..6347abf 100644
+--- a/crates/daemon/src/clipboard/mod.rs
++++ b/crates/daemon/src/clipboard/mod.rs
+@@ -1,45 +1,52 @@
+ //! 剪切板(V4-2 超级剪切板):条目模型、合并规则与本地存储。
+ //!
+-//! 本模块汇出四面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
++//! 本模块汇出五面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
+ //! 转换、常量)、[`merge`](T4:合并规则/轮换/digest 折叠哈希)、[`store`]
+ //! (T3:内存权威 + 250ms 去抖原子写 + 轮换/保险丝 + blob)、[`serve`]
+-//! (T5:ctrl 响应端三臂 digest/push 单帧、fetch 流式,serve 双缝链头)。
+-//! 发起端同步编排(sync)归 Task 6。
++//! (T5:ctrl 响应端三臂 digest/push 单帧、fetch 流式,serve 双缝链头)、
++//! [`sync`](T6:发起端同步 actor——连接即对账/在线增量广播/旧端跳过)。
+ //!
+ //! **窄豁免注**(T3 摘除 T2 的模块级 `#![allow]` 后的逐面留因):捕获
+ //! (Task 8)面接线前,`model` 的捕获上限、id 哈希面在 crate 内尚无消费
+-//! 点(proto 转换面已由 T5 serve 接线),`store` 的 sync/api/capture 面
+-//! 消费未齐(sync T6 /api 七臂 T7/capture T8)——各自 `#[allow]` 上注明
+-//! 接线任务,到任务即摘。
++//! 点(proto 转换面已由 T5 serve 接线),`store` 的 api/capture 面消费
++//! 未齐(api 七臂 T7/capture T8;sync 面 T6 已接)——各自 `#[allow]` 上
++//! 注明接线任务,到任务即摘。
+ 
+ pub(crate) mod merge;
+ // model 内捕获(Task 8)面接线前暂无 crate 消费点(proto 转换面 T5 起
+ // 经 serve 消费)。
+ #[allow(dead_code)]
+ pub(crate) mod model;
+-// store 的消费面 T5 已接 state 句柄/serve 三臂/digest;剩余面挂线于
+-// Task 6(sync)、Task 7(api 七臂)、Task 8(capture):接线前整模块暂
++// store 的消费面 T5 已接 state 句柄/serve 三臂/digest;T6 已接 sync
++// 面(digest/entries/get/tombstones/thumb_bytes/upsert/delete/sweep);
++// 剩余面挂线于 Task 7(api 七臂)、Task 8(capture):接线前整模块暂
+ // 宽 dead_code,消费齐即摘。
+ #[allow(dead_code)]
+ pub(crate) mod store;
+ /// ctrl 响应端三臂(V4-2 T5):serve 双缝统一链头,语义见 [`serve`]。
+ pub(crate) mod serve;
++/// 发起端同步 actor(V4-2 T6):连接即对账/在线增量/旧端跳过,语义见
++/// [`sync`]。
++pub(crate) mod sync;
+ 
+ // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
+ // 与存储常量。
+ pub(crate) use model::{
+     ClipEntry, ClipFile, ClipTomb, ThumbRef, HISTORY_KEEP, HISTORY_TTL_MS, STORE_FUSE_BYTES,
+     TOMB_TTL_MS, WRITE_DEBOUNCE_MS,
+ };
+ pub(crate) use store::ClipboardStore;
+ 
++// 已接线(T6 ctrl.rs 连接钩点消费面):sync actor 的对账入口。
++pub(crate) use sync::on_peer_ready;
++
+ // 已接线(T5 serve 的线上形态转换):serve.rs 为 crate 内唯一消费面。
+ pub(crate) use model::{from_proto, to_proto};
+ 
+ // 待接线(Task 8 捕获的上限与 id 哈希;id 哈希的 text_entry_id 已由 T5
+ // lib.rs 注入缝消费,其余待 Task 8):窄豁免至接线即摘。
+ #[allow(unused_imports)]
+ pub(crate) use model::{
+     files_entry_id, text_entry_id, FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES,
+     THUMB_WIDTH, THUMBS_PER_ENTRY,
+ };
+diff --git a/crates/daemon/src/clipboard/serve.rs b/crates/daemon/src/clipboard/serve.rs
+index 98d6784..4735806 100644
+--- a/crates/daemon/src/clipboard/serve.rs
++++ b/crates/daemon/src/clipboard/serve.rs
+@@ -38,22 +38,24 @@
+ //! spawn_blocking 收尾异常以 INTERNAL 单帧回执(理论不可达防线)。
+ 
+ /// 批打包目标(累计编码;评审 Ruling 定值 2 MiB,spec §2 预算 4 MiB 内
+ /// 收敛):逐条打包至越界即止,末项回落下一批;**单条自身越界仍自成一批**
+ /// (评审否决了「拒收 >256KiB 条目」的 ingest 闸——那会把本地历史与同步
+ /// 历史劈叉,违 spec §4.1 完整历史互通,而 §2 允许 1 MiB 文字条目)。
+ /// 一帧 = `[u32 LE len][批编码]`,泵按 `STREAM_CHUNK_CAP` 拆帧不破批
+ /// (发起端重组后按长度前缀切批解码,见模块注)。
+ const BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
+ 
+-/// fetch 生产端通道窗口(批数):批 ≤256 KiB,4 批窗口 = 1 MiB 应用级
+-/// 窗口,消费慢即经泵的 write_all 与 QUIC 流控逐级回压(T2 泵链同款)。
++/// fetch 生产端通道窗口(批数):批打包目标 2 MiB([`BATCH_TARGET_BYTES`],
++/// 单条越界批可再大),4 批通道窗口 ≈ 8 MiB、单条越界批满窗的最坏在飞
++/// ~10 MiB 量级——消费慢即经泵的 write_all 与 QUIC 流控逐级回压(T2 泵
++/// 链同款)。
+ const BATCH_WINDOW: usize = 4;
+ 
+ /// 变更广播事件方法名(state::EV_LOGIN 先例;UI 据此刷新剪切板列表)。
+ const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
+ 
+ use mtdss_core::transport::ctrl::{CtrlChunk, CtrlReply, CtrlStreamOut};
+ use mtdss_proto::ctrl::{ctrl_response, ClipboardBatch, CtrlRequest, CtrlResponse};
+ use prost::Message as _;
+ use std::sync::Arc;
+ 
+@@ -65,20 +67,29 @@ use crate::state::DaemonState;
+ pub(crate) async fn handle_ctrl_request_reply(
+     state: &Arc<DaemonState>,
+     req: CtrlRequest,
+ ) -> Option<CtrlReply> {
+     use mtdss_proto::ctrl::ctrl_request::Body as Req;
+     // 版本闸:不符不接(preview 缝同纪律)——落既有链回
+     // UNSUPPORTED_VERSION 单帧。
+     if req.version != mtdss_proto::CTRL_VERSION {
+         return None;
+     }
++    // 旧端形态注错(V4-2 T6 e2e 专用,生产恒 false):置位即三臂回
++    // 「缺 body INTERNAL」单帧——旧端不识剪切板变体的线上形态(prost
++    // 未知变体落 body None → 既有缺 body 臂),sync 跳过集的 e2e 断言面。
++    if state.clipboard_old_peer_fault() {
++        return Some(CtrlReply::Frame(crate::ctrl::err_response(
++            "INTERNAL",
++            "ctrl 请求缺 body".into(),
++        )));
++    }
+     match req.body {
+         Some(Req::ClipboardDigest(_)) => Some(CtrlReply::Frame(ok_frame(
+             ctrl_response::Body::ClipboardDigestResp(digest_body(state)),
+         ))),
+         Some(Req::ClipboardPush(p)) => {
+             Some(CtrlReply::Frame(match push_body(state, p).await {
+                 Ok(r) => ok_frame(ctrl_response::Body::ClipboardPushResp(r)),
+                 Err(msg) => crate::ctrl::err_response("INTERNAL", msg),
+             }))
+         }
+diff --git a/crates/daemon/src/clipboard/store.rs b/crates/daemon/src/clipboard/store.rs
+index 0bc97e6..60375dc 100644
+--- a/crates/daemon/src/clipboard/store.rs
++++ b/crates/daemon/src/clipboard/store.rs
+@@ -175,37 +175,54 @@ impl ClipboardStore {
+         }
+         if changed {
+             self.schedule_write_locked(&inner);
+         }
+         changed
+     }
+ 
+     /// 删除一条并录墓碑(跨端墓碑传播的本地落地面):同步清该条目
+     /// thumbs blob 与 clip-cache;同 id 已有墓碑保留较新;条目不在场也
+     /// 录墓碑(压制未来对账回灌)。返回是否变更。
++    ///
++    /// **墓碑 vs 在场条目的时刻仲裁**(V4-2 T6 携带修,reconcile 全量
++    /// fetch 回放面的发散环收口):墓碑时刻**不早于**在场条目 = 删胜才
++    /// 摘除;**早于**在场条目(陈旧墓碑,典型 = 对端 fetch 全量回放里
++    /// 的旧删除撞上本端「复活晚于删除」的新态)只录墓碑不摘条目——无
++    /// 仲裁摘除会把较新条目错误抹掉,并在下次全量对账形成「条目被抹 →
++    /// digest 永不等 → 再 fetch 再抹」的发散环(apply 序条目先行、墓碑
++    /// 随行,陈旧墓碑会反向吞掉刚应用的条目)。等于删除时刻 = 墓碑胜
++    /// ([`super::merge::tomb_wins`] 同口径)。本机用户删除恒 now-ms >
++    /// 条目时刻,删除路径行为不变。
+     pub(crate) fn delete(&self, t: &ClipTomb) -> bool {
+         let mut inner = lock_ok(&self.inner);
+         let mut changed = false;
+         match inner.tombs.get_mut(&t.id) {
+             Some(existing) if existing.deleted_ms < t.deleted_ms => {
+                 *existing = t.clone();
+                 changed = true;
+             }
+             None => {
+                 inner.tombs.insert(t.id.clone(), t.clone());
+                 changed = true;
+             }
+             _ => {}
+         }
+-        if let Some(e) = inner.entries.remove(&t.id) {
+-            purge_artifacts(&self.home, &e.id, &e.thumbs);
+-            changed = true;
++        // 时刻仲裁(见方法注):删胜才摘除
++        let tomb_wins_locally = inner
++            .entries
++            .get(&t.id)
++            .is_some_and(|e| t.deleted_ms >= e.last_copied_ms);
++        if tomb_wins_locally {
++            if let Some(e) = inner.entries.remove(&t.id) {
++                purge_artifacts(&self.home, &e.id, &e.thumbs);
++                changed = true;
++            }
+         }
+         if changed {
+             // 墓碑 30 天过期同写路径清扫
+             if sweep_expired_tombs(&mut inner.tombs, now_ms()) {
+                 tracing::debug!("剪切板过期墓碑清扫");
+             }
+             self.schedule_write_locked(&inner);
+         }
+         changed
+     }
+@@ -261,20 +278,53 @@ impl ClipboardStore {
+             );
+         }
+     }
+ 
+     /// 写线程成功落盘次数(仅测试构建:去抖合并断言缝)。
+     #[cfg(test)]
+     fn write_count(&self) -> u64 {
+         self.writes.load(Ordering::Relaxed)
+     }
+ 
++    /// 孤儿缩略图清扫(V4-2 T6 缓债②的余下半边):枚举
++    /// `clipboard-thumbs/` 盘上文件,删除**无活条目引用**的(名称差集)
++    /// ——serve push 臂只收口了「被压制/无变更条目本次新落件即撤」的
++    /// 一半;「upsert true 走折叠臂时既有条目保留旧 refs、本次新落 refs
++    /// 被弃」的另一半是 store 级缓债,差集清扫一并收口(全量对账收口
++    /// 处调一次,sync 消费;测试直驱)。返回删除数。尽力而为(读目录
++    /// 失败 = 目录未建,零孤儿;单件删除失败不拦)。竞态面:并发
++    /// put_thumb(捕获/对端应用)刚落未挂引用的窗内可被误扫——后果 =
++    /// 引用悬空取图 None(UI 无封面,条目照常),store 注既定口径,
++    /// 可丢便利数据下不成比例防御。
++    pub(crate) fn sweep_orphan_thumbs(&self) -> usize {
++        let referenced: std::collections::HashSet<String> = lock_ok(&self.inner)
++            .entries
++            .values()
++            .flat_map(|e| e.thumbs.iter().map(|t| t.file.clone()))
++            .collect();
++        let dir = self.home.join(THUMBS_DIR);
++        let Ok(rd) = std::fs::read_dir(&dir) else {
++            return 0; // 目录未建 = 零孤儿
++        };
++        let mut removed = 0usize;
++        for entry in rd.flatten() {
++            let name = entry.file_name().to_string_lossy().into_owned();
++            if !referenced.contains(&name) && std::fs::remove_file(entry.path()).is_ok() {
++                removed += 1;
++            }
++        }
++        if removed > 0 {
++            tracing::debug!(removed, "剪切板孤儿缩略图清扫(差集面)");
++        }
++        removed
++    }
++
+     /// 写路径收口:轮换三闸(条数/TTL/保险丝,经 [`merge::rotate`])+
+     /// 墓碑 30 天清扫;退役条目同步清 thumbs blob 与 clip-cache(差集
+     /// 面识别退役者,不 clone 全量)。返回是否发生轮换/清扫(并入本次
+     /// 变更面)。**持 inner 锁调用**。
+     fn rotate_and_gc_locked(&self, inner: &mut StoreInner) -> bool {
+         let now = now_ms();
+         let tombs_swept = sweep_expired_tombs(&mut inner.tombs, now);
+         // 轮换走 Vec 面(merge 纯函数签名);退役 = 前后差集,清产物
+         let mut entries: Vec<ClipEntry> = inner.entries.values().cloned().collect();
+         let before: Vec<(String, Vec<ThumbRef>)> = entries
+@@ -1033,11 +1083,84 @@ mod tests {
+         assert!(store.upsert(&text_entry("trigger", now, "dev-a")));
+         assert_eq!(
+             store.tombstones(),
+             vec![fresh.clone()],
+             "过期墓碑扫出,新鲜保留"
+         );
+         store.flush();
+         let reopened = ClipboardStore::start(dir.path());
+         assert_eq!(reopened.tombstones(), vec![fresh], "清扫随镜像持久");
+     }
++
++    /// delete 的墓碑 vs 在场条目时刻仲裁(V4-2 T6 携带修,reconcile 全量
++    /// 回放发散环收口):陈旧墓碑(早于在场条目)只录墓碑不摘条目;新鲜
++    /// 墓碑(不早于条目)照常摘除;条目不在场照常录墓碑。
++    #[test]
++    fn stale_tomb_keeps_newer_entry_fresh_tomb_removes() {
++        let dir = tempfile::tempdir().unwrap();
++        let store = ClipboardStore::start(dir.path());
++        let base = now_ms();
++        let e = text_entry("revived", base + 100, "dev-a");
++        assert!(store.upsert(&e));
++        // 陈旧墓碑(早于条目 100ms):只录墓碑,条目保留(复活态不被抹)
++        let stale = ClipTomb {
++            id: e.id.clone(),
++            deleted_ms: base,
++            deleted_by: "dev-b".into(),
++        };
++        assert!(store.delete(&stale), "录墓碑 = 变更");
++        assert!(store.get(&e.id).is_some(), "陈旧墓碑不得摘除较新条目");
++        assert_eq!(store.tombstones(), vec![stale.clone()], "墓碑在场(压制后续迟到回灌)");
++        // 同 id 更新复制迟到(不晚于墓碑)仍被压制(仲裁面只管在场摘除,
++        // upsert 的 tomb_wins 面不变)
++        let mut stale_copy = e.clone();
++        stale_copy.last_copied_ms = base;
++        assert!(!store.upsert(&stale_copy), "迟到旧复制仍被墓碑压制");
++        assert!(store.get(&e.id).is_some(), "压制不摘除既存条目");
++        // 新鲜墓碑(晚于条目):照常摘除
++        let fresh = ClipTomb {
++            id: e.id.clone(),
++            deleted_ms: base + 200,
++            deleted_by: "dev-b".into(),
++        };
++        assert!(store.delete(&fresh));
++        assert!(store.get(&e.id).is_none(), "删胜摘除");
++        assert_eq!(store.tombstones(), vec![fresh], "较新墓碑覆盖");
++    }
++
++    /// 孤儿缩略图差集清扫(V4-2 T6 缓债②):无引用盘上件扫除,活条目
++    /// 引用件保留;目录未建 = 零孤儿零错。
++    #[test]
++    fn sweep_orphan_thumbs_removes_unreferenced_only() {
++        let dir = tempfile::tempdir().unwrap();
++        let store = ClipboardStore::start(dir.path());
++        // 活条目 + 其引用 blob
++        let e = text_entry("with-thumb", now_ms(), "dev-a");
++        let keep = store.put_thumb(b"referenced-jpeg");
++        let mut with_thumb = e.clone();
++        with_thumb.thumbs = vec![keep.clone()];
++        store.upsert(&with_thumb);
++        // 孤儿两件:无主 put(返回引用即弃)+ 手造陌生名
++        store.put_thumb(b"never-referenced");
++        std::fs::write(
++            dir.path().join(THUMBS_DIR).join("stranger.jpg"),
++            b"orphan",
++        )
++        .unwrap();
++        let removed = store.sweep_orphan_thumbs();
++        assert_eq!(removed, 2, "恰两孤儿扫除: {removed}");
++        assert!(
++            dir.path().join(THUMBS_DIR).join(&keep.file).exists(),
++            "活条目引用件保留"
++        );
++        assert_eq!(
++            store.thumb_bytes(&keep).unwrap(),
++            b"referenced-jpeg",
++            "保留件字节完好"
++        );
++        // 再扫:稳态零删除(幂等)
++        assert_eq!(store.sweep_orphan_thumbs(), 0, "稳态再扫零删除");
++        // 目录未建的空 home:零孤儿零错
++        let empty = ClipboardStore::start(tempfile::tempdir().unwrap().path());
++        assert_eq!(empty.sweep_orphan_thumbs(), 0);
++    }
+ }
+diff --git a/crates/daemon/src/clipboard/sync.rs b/crates/daemon/src/clipboard/sync.rs
+new file mode 100644
+index 0000000..0792ec7
+--- /dev/null
++++ b/crates/daemon/src/clipboard/sync.rs
+@@ -0,0 +1,616 @@
++//! 剪切板同步 actor(V4-2 T6):连接即对账 + 在线增量广播 + 旧端跳过。
++//!
++//! 三面(plan/spec §4 的发起端编排;响应端三臂归 T5 serve):
++//! - **连接即对账**([`on_peer_ready`]):ctrl.rs 的连接建立钩点(发起端
++//!   拨号入池直连 = [`crate::ctrl`] `spawn_initiator_serve` 缝;中继条目
++//!   = request 拨号臂的入池点;被动侧 accept = respond_session 入池点)
++//!   触发对端 reconcile——digest 一致即止,不一致 fetch 流式拉全量(重组
++//!   契约见 [`FETCH_REASSEMBLY_CAP`] 注)经 serve 同一应用面落库,再把
++//!   比对端 max_last_copied_ms 新的本机条目尾推回去(单侧对账即双向收敛;
++//!   per-device 5s 冷却 + 单飞在 actor 内收口,多钩点并发触发幂等);
++//! - **在线增量**([`broadcast_mutation`] + [`note_dirty`]):本机 store
++//!   变更后(import/capture/confirm/delete 调用面归 T7/T8/T9/T10 接线)
++//!   向池内活连接的在线对端发 clipboard_push(脏集按 id 记账,broadcast
++//!   排干一次;载荷按 id 从 store 现读,含删除 id 的墓碑);
++//! - **旧端跳过**:对端回「缺 body INTERNAL」形态(旧端不识剪切板变体,
++//!   prost 未知变体落 body=None → 既有缺 body 臂,判定缝
++//!   [`is_old_peer_form`])→ 记入本代际跳过集,增量推不再发(计数照记),
++//!   直至下次对账成功清出([`on_peer_ready`] 的收尾缝)。
++//!
++//! 状态面:per-DaemonState 单份([`ClipboardSyncActor`],state.rs 持
++//! Arc),簿记一把 std 锁(冷却/单飞/脏集/跳过集),计数走原子量(测试
++//! 断言面,`Daemon::clipboard_sync_stats` 透出;生产零消费)。
++//!
++//! 尾推启发式的漏面(钉档):只推比对端 max 新的条目——本机**较旧**的独有
++//! 条目(≤对端 max)漏推,由对端自己的对账 fetch 全量自愈;墓碑不随尾推
++//! (fetch 已携带全量墓碑,且陈旧墓碑推回会在 store.delete 的无仲裁摘除
++//! 面误删对端较新条目——该仲裁面本任务已在 store 边界收口,见 store 注)。
++
++use std::collections::{HashMap, HashSet};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
++
++use mtdss_proto::ctrl::{
++    ctrl_request, ctrl_response, ClipboardBatch, ClipboardDigest, ClipboardFetch, ClipboardPush,
++    CtrlRequest,
++};
++use prost::Message as _;
++
++use crate::clipboard::{to_proto, ClipEntry};
++use crate::ctrl::CtrlErr;
++use crate::state::DaemonState;
++
++/// 同一对端两次对账的最小间隔(冷却):连接风暴(warmer 重打/被动 accept
++/// /浏览拨号多钩点)与双侧同拍触发下的去抖闸——同拍只跑一程,余触发静默。
++const RECONCILE_COOLDOWN: Duration = Duration::from_secs(5);
++
++/// fetch 流重组字节上限(协议错误闸):store 保险丝 32 MiB 的 2× 余量。
++/// 超限 = 对端破约/不可信载荷,中止对账(内存有界,不吃满进程)——发起
++/// 端先全量缓冲再切帧(线上契约:DataChunk 拼接 = `[u32 LE len][批]` 帧序
++/// 列,泵拆帧不破批),缓冲面是唯一的无界风险点,在此收口。
++const FETCH_REASSEMBLY_CAP: usize = 64 * 1024 * 1024;
++
++/// 剪切板错误的两臂分类(增量推的错误处置面):旧端形态记跳过集,其余
++/// debug 留痕(下一程对账自愈,不重试风暴)。
++enum PushFail {
++    /// 旧端「缺 body INTERNAL」形态:记跳过集,info 一条(预期形态,非错)。
++    OldPeer(String),
++    /// 其余:连通性/协议/对端拒——debug 一条,靠下一程对账自愈。
++    Other(String),
++}
++
++/// per-DaemonState 同步 actor(见模块注)。锁内字段不跨 await(判定与
++/// 标记同临界区收口);计数原子量免锁读。
++pub(crate) struct ClipboardSyncActor {
++    /// 冷却/单飞/脏集/跳过集簿记。
++    inner: Mutex<ActorInner>,
++    /// 对账发起计数(含被对端拒的程次;on_peer_ready 判定过闸即 +1,
++    /// 测试断言「触发了几程」的面)。
++    reconciles: AtomicU64,
++    /// 增量推发送计数(broadcast 排干后逐对端 spawn 前 +1)。
++    push_sends: AtomicU64,
++    /// 增量推拦截面计数(跳过集命中即 +1,发送不发生)。
++    push_skips: AtomicU64,
++}
++
++#[derive(Default)]
++struct ActorInner {
++    /// 对端 → 上次对账发起时刻(冷却窗基准)。
++    last_reconcile: HashMap<String, Instant>,
++    /// 对端 → 在途对账标记(单飞;spawn 任务收尾摘除)。
++    in_flight: HashSet<String>,
++    /// 待广播的 store 变更 id 集(条目 id 与墓碑 id 同域,按 id 记账)。
++    dirty: HashSet<String>,
++    /// 旧端跳过集(对账成功清出;成员的增量推被拦)。
++    skip: HashSet<String>,
++}
++
++impl ClipboardSyncActor {
++    pub(crate) fn new() -> Self {
++        Self {
++            inner: Mutex::new(ActorInner::default()),
++            reconciles: AtomicU64::new(0),
++            push_sends: AtomicU64::new(0),
++            push_skips: AtomicU64::new(0),
++        }
++    }
++
++    /// 计数快照(测试断言面后端)。
++    pub(crate) fn counters(&self) -> (u64, u64, u64) {
++        (
++            self.reconciles.load(Ordering::Relaxed),
++            self.push_sends.load(Ordering::Relaxed),
++            self.push_skips.load(Ordering::Relaxed),
++        )
++    }
++
++    /// 跳过集在册直读(测试断言面后端)。
++    pub(crate) fn is_skipped(&self, device: &str) -> bool {
++        self.inner.lock().unwrap().skip.contains(device)
++    }
++}
++
++/// 一程对账的终态(收尾缝按臂分派;[From\<String>] 供 `?` 透传失败)。
++enum ReconcileOutcome {
++    /// 对账收口(digest 一致即止或全量同步完成):成功清跳过集。
++    Done,
++    /// 旧端止步(缺 body INTERNAL,跳过集已记):**保持**跳过集至下程
++    /// 成功对账——收尾若按 Ok 清集会把本程刚记的跳过立即撤销。
++    OldPeerMarked,
++    /// 失败(debug 留痕;跳过集不动,连接事件是重试源)。
++    Failed(String),
++}
++
++impl From<String> for ReconcileOutcome {
++    fn from(e: String) -> Self {
++        ReconcileOutcome::Failed(e)
++    }
++}
++
++/// 连接即对账(连接建立钩点的统一入口,ctrl.rs 三处调用):per-device
++/// 冷却 + 单飞过闸即 spawn reconcile 任务。闸判定与标记同 std 锁临界区,
++/// 并发触发恰一程胜出(两程 on_peer_ready 快速连发 → 一程 reconcile);
++/// 收尾摘单飞,Done 清跳过集(「直至下次对账重试」的出口),其余臂留
++/// 痕不重试(连接事件是重试源,不空转)。
++pub(crate) fn on_peer_ready(state: &Arc<DaemonState>, device: &str) {
++    let actor = state.clipboard_sync();
++    {
++        let mut g = actor.inner.lock().unwrap();
++        if g.in_flight.contains(device) {
++            return; // 单飞:在途对账吞并发触发
++        }
++        if g.last_reconcile
++            .get(device)
++            .is_some_and(|t| t.elapsed() < RECONCILE_COOLDOWN)
++        {
++            return; // 冷却:同一对端 5s 内不重复对账
++        }
++        g.in_flight.insert(device.to_string());
++        g.last_reconcile.insert(device.to_string(), Instant::now());
++    }
++    actor.reconciles.fetch_add(1, Ordering::Relaxed);
++    let st = Arc::clone(state);
++    let dev = device.to_string();
++    tokio::spawn(async move {
++        let outcome = reconcile(&st, &dev).await;
++        let actor = st.clipboard_sync();
++        let mut g = actor.inner.lock().unwrap();
++        g.in_flight.remove(&dev);
++        match outcome {
++            ReconcileOutcome::Done => {
++                if g.skip.remove(&dev) {
++                    tracing::info!(device = %dev, "剪切板对账成功,解除旧端跳过");
++                }
++            }
++            ReconcileOutcome::OldPeerMarked => {}
++            ReconcileOutcome::Failed(err) => {
++                tracing::debug!(device = %dev, err = %err, "剪切板对账未完成(下一连接事件重试)")
++            }
++        }
++    });
++}
++
++/// 记一笔 store 变更进脏集(T7/T8/T9/T10 的调用面与本任务的测试缝共用;
++/// id 域 = 条目 id,删除面的墓碑同 id 记账)。空表零开销。
++pub(crate) fn note_dirty(state: &Arc<DaemonState>, ids: &[String]) {
++    if ids.is_empty() {
++        return;
++    }
++    let actor = state.clipboard_sync();
++    actor.inner.lock().unwrap().dirty.extend(ids.iter().cloned());
++}
++
++/// 在线增量广播(本机 store 变更后调;调用面归 T7/T8/T9/T10 接线):排干
++/// 脏集(整集 take,原子无丢——排干后新变更入新集,下程广播覆盖),对
++/// 池内活连接的每个在线对端 spawn 一程 clipboard_push(载荷按 id 从 store
++/// 现读,含删除 id 的墓碑)。发送前查跳过集:命中即拦(计数照记,不发送
++/// ——无重试风暴);发送失败按 [`PushFail`] 分类处置。无对端/无变更静默。
++pub(crate) fn broadcast_mutation(state: &Arc<DaemonState>) {
++    let ids: Vec<String> = {
++        let actor = state.clipboard_sync();
++        let mut g = actor.inner.lock().unwrap();
++        std::mem::take(&mut g.dirty).into_iter().collect()
++    };
++    if ids.is_empty() {
++        return;
++    }
++    for device in state.ctrl().pooled_online_peers() {
++        let actor = state.clipboard_sync();
++        {
++            let g = actor.inner.lock().unwrap();
++            if g.skip.contains(&device) {
++                actor.push_skips.fetch_add(1, Ordering::Relaxed);
++                continue; // 旧端跳过集:不发送(直至下次对账成功清出)
++            }
++        }
++        actor.push_sends.fetch_add(1, Ordering::Relaxed);
++        let st = Arc::clone(state);
++        let dev = device.clone();
++        let ids = ids.clone();
++        tokio::spawn(async move {
++            if let Err(fail) = push_ids_to(&st, &dev, &ids).await {
++                match fail {
++                    PushFail::OldPeer(m) => {
++                        // 旧端形态:记跳过集(本代际不再推,对账成功清出)
++                        let actor = st.clipboard_sync();
++                        actor.inner.lock().unwrap().skip.insert(dev.clone());
++                        tracing::info!(device = %dev, "对端为旧端(缺 body INTERNAL),记入跳过集,增量推停发: {m}");
++                    }
++                    PushFail::Other(m) => {
++                        tracing::debug!(device = %dev, err = %m, "剪切板增量推未达(下一程对账自愈)");
++                    }
++                }
++            }
++        });
++    }
++}
++
++/// 对账一程(单飞任务体内):digest 往返 → 一致即止;不一致 fetch 流式
++/// 拉全量(重组 → serve 同一应用面逐批落库)→ 尾推比对端 max 新的本机
++/// 条目(漏面见模块注)→ 孤儿缩略图清扫收口。每程恰一条 info 收尾
++/// (一致/全量/旧端止步三形态)。
++async fn reconcile(state: &Arc<DaemonState>, device: &str) -> ReconcileOutcome {
++    let store = state.clipboard();
++    // ① digest 往返(count/fold/max 同帧;一致性判定取 count+fold——
++    //    max 是同一条目集的派生量,fold 相等则 max 必相等)
++    let local = store.digest();
++    let resp = match state
++        .ctrl()
++        .clipboard_request(state, device, digest_req())
++        .await
++    {
++        Ok(r) => r,
++        Err(e) => return ReconcileOutcome::Failed(format!("digest 往返失败: {}", e.rpc().1)),
++    };
++    if !resp.ok {
++        if let Some(ctrl_response::Body::Error(e)) = resp.body.as_ref() {
++            if is_old_peer_form(&e.code, &e.message) {
++                // 旧端形态:记跳过集(增量推停发),本程 info 收尾;
++                // OldPeerMarked 臂保集不清(收尾缝注)
++                let actor = state.clipboard_sync();
++                actor.inner.lock().unwrap().skip.insert(device.to_string());
++                tracing::info!(device = %device, "对端为旧端(缺 body INTERNAL),记入跳过集,对账止步");
++                return ReconcileOutcome::OldPeerMarked;
++            }
++            return ReconcileOutcome::Failed(format!("digest 被拒({}): {}", e.code, e.message));
++        }
++        return ReconcileOutcome::Failed(format!("digest 应答形态不符: {resp:?}"));
++    }
++    let peer = match resp.body {
++        Some(ctrl_response::Body::ClipboardDigestResp(d)) => d,
++        _ => return ReconcileOutcome::Failed(format!("digest 应答体不符: {resp:?}")),
++    };
++    if peer.count == local.count && peer.fold == local.fold {
++        tracing::info!(device = %device, count = local.count, "剪切板对账:digest 一致,无需同步");
++        return ReconcileOutcome::Done;
++    }
++    // ② fetch 流式拉全量(长度前缀帧序重组,契约见 FETCH_REASSEMBLY_CAP 注)
++    let outcome = match state
++        .ctrl()
++        .clipboard_fetch_stream(state, device, fetch_req())
++        .await
++    {
++        Ok(o) => o,
++        Err(e) => return ReconcileOutcome::Failed(format!("fetch 发起失败: {}", e.rpc().1)),
++    };
++    let batches = match reassemble_batches(outcome).await {
++        Ok(b) => b,
++        Err(e) => return ReconcileOutcome::Failed(e),
++    };
++    // ③ 逐批经 serve 同一应用面落库(fold/压制/轮换/事件广播全在边界内;
++    //    重复条目重放幂等,upsert false 不空写)
++    let mut applied = 0usize;
++    for b in batches {
++        let resp = match crate::clipboard::serve::push_body(
++            state,
++            ClipboardPush {
++                entries: b.entries,
++                tombstones: b.tombstones,
++            },
++        )
++        .await
++        {
++            Ok(r) => r,
++            Err(e) => return ReconcileOutcome::Failed(format!("fetch 批应用失败: {e}")),
++        };
++        applied += resp.applied as usize;
++    }
++    // ④ 尾推:比对端 max 新的本机条目(≤HISTORY_KEEP,轮换帽已收敛;
++    //    装配含缩略图 blob 读,阻塞池收口)
++    let tail = {
++        let store2 = Arc::clone(&store);
++        let max_peer = peer.max_last_copied_ms;
++        match tokio::task::spawn_blocking(move || build_tail_push(&store2, max_peer)).await {
++            Ok(v) => v,
++            Err(e) => return ReconcileOutcome::Failed(format!("尾推装配任务收尾失败: {e}")),
++        }
++    };
++    let mut pushed = 0usize;
++    if let Some(push) = tail {
++        let resp = match state
++            .ctrl()
++            .clipboard_request(state, device, tail_req(push))
++            .await
++        {
++            Ok(r) => r,
++            Err(e) => return ReconcileOutcome::Failed(format!("尾推往返失败: {}", e.rpc().1)),
++        };
++        if !resp.ok {
++            return ReconcileOutcome::Failed(format!("尾推被拒: {resp:?}"));
++        }
++        if let Some(ctrl_response::Body::ClipboardPushResp(r)) = resp.body.as_ref() {
++            pushed = r.applied as usize;
++        }
++    }
++    // ⑤ 孤儿缩略图清扫(整场全量对账收口;缓债②,store 注)
++    let swept = store.sweep_orphan_thumbs();
++    tracing::info!(
++        device = %device,
++        applied,
++        pushed,
++        swept_thumbs = swept,
++        "剪切板对账完成(fetch 全量 + 尾推)"
++    );
++    ReconcileOutcome::Done
++}
++
++/// digest 请求速构。
++fn digest_req() -> CtrlRequest {
++    CtrlRequest {
++        version: mtdss_proto::CTRL_VERSION,
++        body: Some(ctrl_request::Body::ClipboardDigest(ClipboardDigest {})),
++    }
++}
++
++/// fetch 请求速构。
++fn fetch_req() -> CtrlRequest {
++    CtrlRequest {
++        version: mtdss_proto::CTRL_VERSION,
++        body: Some(ctrl_request::Body::ClipboardFetch(ClipboardFetch {})),
++    }
++}
++
++/// 尾推请求速构。
++fn tail_req(push: ClipboardPush) -> CtrlRequest {
++    CtrlRequest {
++        version: mtdss_proto::CTRL_VERSION,
++        body: Some(ctrl_request::Body::ClipboardPush(push)),
++    }
++}
++
++/// 旧端「缺 body INTERNAL」形态判定(对端 CtrlError 原样面):旧端不识
++/// 剪切板变体,prost 未知变体落 body=None → 既有「ctrl 请求缺 body」
++/// INTERNAL 臂( Distribute 与版本无关——CTRL_VERSION 未随剪切板升版,
++/// proto3 加变体互通面)。code INTERNAL + 文案点名缺 body 的合取,不放
++/// 大到任意 INTERNAL(真实内部错误不误记跳过)。
++fn is_old_peer_form(code: &str, message: &str) -> bool {
++    code == "INTERNAL" && message.contains("缺 body")
++}
++
++/// fetch 流重组至批序(线上契约,评审 Ruling):收齐 DataChunk 拼接字节
++/// 至 DataEnd(累计超 [`FETCH_REASSEMBLY_CAP`] 即协议错误中止;流中
++/// CtrlError 帧以 Err 透传),再按 `[u32 LE len][ClipboardBatch]` 切帧逐
++/// 批解码。全路径真 Result(无 assert——e2e 辅助的 panic 语义不进生产):
++/// 前缀残缺/帧体越界/批不可解码 = 协议错误,中止对账。
++async fn reassemble_batches(
++    outcome: mtdss_core::transport::ctrl::CtrlStreamOutcome,
++) -> Result<Vec<ClipboardBatch>, String> {
++    let mut s = match outcome {
++        mtdss_core::transport::ctrl::CtrlStreamOutcome::Stream(s) => s,
++        mtdss_core::transport::ctrl::CtrlStreamOutcome::Frame(r) => {
++            // 单帧臂:典型 = 对端拒(旧端缺 body INTERNAL / 未接线桩)。
++            return match r.body {
++                Some(ctrl_response::Body::Error(e)) => {
++                    Err(format!("fetch 被拒({}): {}", e.code, e.message))
++                }
++                _ => Err(format!("fetch 应答非流式形态: {r:?}")),
++            };
++        }
++    };
++    let mut bytes: Vec<u8> = Vec::new();
++    while let Some(item) = s.next_chunk().await {
++        match item {
++            Ok(chunk) => {
++                if bytes.len() + chunk.len() > FETCH_REASSEMBLY_CAP {
++                    return Err(format!(
++                        "fetch 流重组超限(>{FETCH_REASSEMBLY_CAP}B),对端破约,中止对账"
++                    ));
++                }
++                bytes.extend_from_slice(&chunk);
++            }
++            Err(e) => return Err(format!("fetch 流中失败({}): {}", e.code, e.message)),
++        }
++    }
++    decode_frames(&bytes)
++}
++
++/// 长度前缀切帧解码(纯函数,单测钉协议错误三臂):空字节 = 良构空流
++/// (空仓零帧);前缀残缺/帧体越界/批不可解码 = 协议错误。
++fn decode_frames(bytes: &[u8]) -> Result<Vec<ClipboardBatch>, String> {
++    let mut out = Vec::new();
++    let mut rest: &[u8] = bytes;
++    while !rest.is_empty() {
++        if rest.len() < 4 {
++            return Err(format!(
++                "fetch 流帧长前缀残缺(剩 {}B,协议错误)",
++                rest.len()
++            ));
++        }
++        let len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
++        rest = &rest[4..];
++        if len > rest.len() {
++            return Err(format!(
++                "fetch 流帧体残缺(需 {len}B 剩 {}B,协议错误)",
++                rest.len()
++            ));
++        }
++        let batch =
++            ClipboardBatch::decode(&rest[..len]).map_err(|e| format!("fetch 批解码失败: {e}"))?;
++        out.push(batch);
++        rest = &rest[len..];
++    }
++    Ok(out)
++}
++
++/// 尾推装配(阻塞池内跑):本机条目中比对端 max_last_copied_ms **严格更
++/// 新**者(独有/置顶翻新的并集子集;≤HISTORY_KEEP,轮换帽已收敛),全量
++/// 载荷(缩略图 blob 现读,悬空引用 → 空字节与 serve 同口径)。无推面
++/// 返回 None(零往返)。墓碑不随尾推(漏面见模块注)。
++fn build_tail_push(store: &crate::clipboard::ClipboardStore, max_peer: u64) -> Option<ClipboardPush> {
++    let tail: Vec<ClipEntry> = store
++        .entries()
++        .into_iter()
++        .filter(|e| e.last_copied_ms > max_peer)
++        .collect();
++    if tail.is_empty() {
++        return None;
++    }
++    let entries = tail
++        .iter()
++        .map(|e| {
++            let jpegs: Vec<Vec<u8>> = e
++                .thumbs
++                .iter()
++                .map(|r| store.thumb_bytes(r).unwrap_or_default())
++                .collect();
++            to_proto(e, &jpegs)
++        })
++        .collect();
++    Some(ClipboardPush {
++        entries,
++        tombstones: Vec::new(),
++    })
++}
++
++/// 增量推一程(广播 spawn 任务体内):按 id 从 store 现读载荷——在场 =
++/// 条目全量(thumb blob 现读,阻塞池收口);不在场且墓碑在场 = 墓碑
++/// (删除 id 的传播面);双缺(已被轮换退役)静默跳过。空载荷零往返。
++async fn push_ids_to(
++    state: &Arc<DaemonState>,
++    device: &str,
++    ids: &[String],
++) -> Result<(), PushFail> {
++    let store = state.clipboard();
++    let ids = ids.to_vec();
++    let push = {
++        let store2 = Arc::clone(&store);
++        let ids2 = ids.clone();
++        tokio::task::spawn_blocking(move || {
++            let mut entries = Vec::new();
++            let mut tombs = Vec::new();
++            let all_tombs = store2.tombstones();
++            for id in &ids2 {
++                if let Some(e) = store2.get(id) {
++                    let jpegs: Vec<Vec<u8>> = e
++                        .thumbs
++                        .iter()
++                        .map(|r| store2.thumb_bytes(r).unwrap_or_default())
++                        .collect();
++                    entries.push(to_proto(&e, &jpegs));
++                } else if let Some(t) = all_tombs.iter().find(|t| &t.id == id) {
++                    tombs.push(mtdss_proto::ctrl::ClipboardTombstone::from(t));
++                }
++                // 双缺:轮换已退役,载荷无从读起;对端下程对账按 fold 收敛
++            }
++            ClipboardPush {
++                entries,
++                tombstones: tombs,
++            }
++        })
++        .await
++        .map_err(|e| PushFail::Other(format!("push 装配任务收尾失败: {e}")))?
++    };
++    if push.entries.is_empty() && push.tombstones.is_empty() {
++        return Ok(());
++    }
++    let resp = state
++        .ctrl()
++        .clipboard_request(state, device, tail_req(push))
++        .await
++        .map_err(classify_ctrl_err)?;
++    if !resp.ok {
++        if let Some(ctrl_response::Body::Error(e)) = resp.body.as_ref() {
++            if is_old_peer_form(&e.code, &e.message) {
++                return Err(PushFail::OldPeer(format!("{}: {}", e.code, e.message)));
++            }
++            return Err(PushFail::Other(format!("push 被拒({}): {}", e.code, e.message)));
++        }
++        return Err(PushFail::Other(format!("push 应答形态不符: {resp:?}")));
++    }
++    Ok(())
++}
++
++/// CtrlErr 的两臂分类(增量推错误处置面;CtrlErr 是连通性/超时面,旧端
++/// 形态只在 CtrlError 单帧体里到达,此处恒 Other)。
++fn classify_ctrl_err(e: CtrlErr) -> PushFail {
++    PushFail::Other(format!("push 往返失败: {}", e.rpc().1))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// 旧端形态判定合取面:INTERNAL + 缺 body 才是旧端;其余 INTERNAL
++    /// (真实内部错误)与其它 code 不误判。
++    #[test]
++    fn old_peer_form_pinned() {
++        assert!(is_old_peer_form("INTERNAL", "ctrl 请求缺 body"));
++        assert!(is_old_peer_form("INTERNAL", "远端些微变体也认: ctrl 请求缺 body"));
++        assert!(!is_old_peer_form("INTERNAL", "预览数据面未接线"), "真实 INTERNAL 不误判");
++        assert!(!is_old_peer_form("NOT_FOUND", "ctrl 请求缺 body"), "非 INTERNAL 不误判");
++        assert!(!is_old_peer_form("UNSUPPORTED_VERSION", "unsupported ctrl version"));
++    }
++
++    /// 长度前缀切帧解码(协议错误三臂 + 空流/单批/多批):空字节 = 良构
++    /// 空流(空仓);合法帧序逐批解出;前缀残缺/帧体越界/坏批编码 = Err。
++    #[test]
++    fn decode_frames_validates_prefix_body_and_decode() {
++        use mtdss_proto::ctrl::{ClipboardBatch, ClipboardEntry};
++        // 空流:良构空仓(零帧)
++        assert!(decode_frames(&[]).unwrap().is_empty());
++        // 单批:合法编码入帧
++        let batch = ClipboardBatch {
++            entries: vec![ClipboardEntry {
++                id: "x".into(),
++                text: "hi".into(),
++                ..Default::default()
++            }],
++            tombstones: Vec::new(),
++        };
++        let body = batch.encode_to_vec();
++        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
++        frame.extend_from_slice(&body);
++        let out = decode_frames(&frame).unwrap();
++        assert_eq!(out.len(), 1);
++        assert_eq!(out[0].entries[0].id, "x");
++        // 多批:两帧拼接解码
++        let mut two = frame.clone();
++        two.extend_from_slice(&frame);
++        assert_eq!(decode_frames(&two).unwrap().len(), 2);
++        // 前缀残缺:3 字节尾巴
++        assert!(decode_frames(&[1, 2, 3]).is_err());
++        // 帧体越界:声明 100B 实给 5B
++        let mut over = 100u32.to_le_bytes().to_vec();
++        over.extend_from_slice(&body);
++        assert!(decode_frames(&over).is_err());
++        // 帧体不可解码(合法前缀 + 垃圾体)
++        let mut junk = 4u32.to_le_bytes().to_vec();
++        junk.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
++        assert!(decode_frames(&junk).is_err());
++    }
++
++    /// 尾推选择:严格新于对端 max 者入选,平局/更早不推;空选 = None
++    /// (零往返)。墓碑不随尾推。时标用现实值(TTL 误触,store 单测同款
++    /// 纪律)。
++    #[test]
++    fn tail_push_selects_strictly_newer() {
++        use crate::clipboard::{text_entry_id, ClipEntry};
++        let dir = tempfile::tempdir().unwrap();
++        let store = crate::clipboard::ClipboardStore::start(dir.path());
++        let base = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_millis() as u64)
++            .unwrap_or(0);
++        let mk = |text: &str, off: u64| ClipEntry {
++            id: text_entry_id(text),
++            is_files: false,
++            text: text.to_string(),
++            chars: 2,
++            last_copied_ms: base + off,
++            origin_ms: base + off,
++            ..Default::default()
++        };
++        store.upsert(&mk("a", 100));
++        store.upsert(&mk("b", 200));
++        // 对端 max=base+200:无严格更新者 → None
++        assert!(build_tail_push(&store, base + 200).is_none());
++        // 对端 max=base+199:恰 b 入选
++        let push = build_tail_push(&store, base + 199).unwrap();
++        assert_eq!(push.entries.len(), 1);
++        assert_eq!(push.entries[0].id, text_entry_id("b"));
++        assert!(push.tombstones.is_empty(), "墓碑不随尾推");
++        // 对端 max=0(空仓对端):全量入选
++        assert_eq!(build_tail_push(&store, 0).unwrap().entries.len(), 2);
++    }
++}
+diff --git a/crates/daemon/src/ctrl.rs b/crates/daemon/src/ctrl.rs
+index 652feba..e144a78 100644
+--- a/crates/daemon/src/ctrl.rs
++++ b/crates/daemon/src/ctrl.rs
+@@ -1067,29 +1067,39 @@ impl CtrlPool {
+             }
+             // 拨号 + 入池 + 挂 serve(锁内;发送锁外 → 入池必须先行,保
+             // 「并发首查不双打洞」)。入池统一走 [`CtrlPool::warm_insert`]
+             // (留活弃新):单飞锁内池必空(上方驱逐已移除旧条目),恒
+             // insert;竞态窗(respond_session 恰好插入了该对端的活连接)则
+             // 留旧弃新——本程连接不入池,紧随其后的当程发送仍走它,请求
+             // 收尾末柄 drop 自然收尾。
+             let (ep, conn, relay, mux) = self.dial_session(state, device, true).await?;
+             let relay_is_none = relay.is_none();
+             let pooled_mux = pool_mux(mux, relay.is_some());
+-            if self.warm_insert(device, ep, conn.clone(), relay, pooled_mux) && relay_is_none {
+-                // 直连入池 → 本端挂 serve 双职责(spec §3.1(3)「单侧主动即暖
+-                // 双方」的另一半):本端池内连接既能发(对端 serve 应答)也能
+-                // 收(本端 serve 应答),对端暖池命中后反向浏览免打洞。serve
+-                // 为分离任务,随连接关闭自然收尾(对端关/本端驱逐显式 close);
+-                // 中继连接不挂(§3.1(5) 短命自灭,对端不池化中继,无反向消费
+-                // 面)。serve 模式随入池 mux 位分流([`serve_pooled`]:mux 直连
+-                // 标签分派,旧端/中继裸 serve 逐字节不变)。
+-                spawn_initiator_serve(conn.clone(), state.clone(), device, pooled_mux);
++            let inserted = self.warm_insert(device, ep, conn.clone(), relay, pooled_mux);
++            if inserted {
++                if relay_is_none {
++                    // 直连入池 → 本端挂 serve 双职责(spec §3.1(3)「单侧主动即暖
++                    // 双方」的另一半):本端池内连接既能发(对端 serve 应答)也能
++                    // 收(本端 serve 应答),对端暖池命中后反向浏览免打洞。serve
++                    // 为分离任务,随连接关闭自然收尾(对端关/本端驱逐显式 close);
++                    // 中继连接不挂(§3.1(5) 短命自灭,对端不池化中继,无反向消费
++                    // 面)。serve 模式随入池 mux 位分流([`serve_pooled`]:mux 直连
++                    // 标签分派,旧端/中继裸 serve 逐字节不变)。连接即对账的挂钩
++                    // 在 [`spawn_initiator_serve`] 缝内。
++                    spawn_initiator_serve(conn.clone(), state.clone(), device, pooled_mux);
++                } else {
++                    // V4-2 T6 连接即对账(中继条目臂):中继连接不挂 serve,
++                    // 发起端的对账挂钩在此兜住中继拓扑(直连臂的挂钩在
++                    // spawn_initiator_serve 缝;单侧对账已双向收敛,被动侧
++                    // 中继臂无池条目、对端经自端连接事件各自驱动)。
++                    crate::clipboard::on_peer_ready(state, device);
++                }
+             }
+             drop(guard);
+             // 发送模式:中继兜底命中 → 裸(连接不入标签模式,对端中继臂裸
+             // serve);直连 ∧ 协商 → tagged(Stage B 池内直连)。
+             let tagged = request_send_mode(mux, !relay_is_none);
+             // r67 #6:照片虚拟根 list 同样放宽(新拨臂照片慢列不再烧 15s)
+             let fresh_budget = if photo_list_budget(&req) > POOL_HIT_SEND_TIMEOUT {
+                 photo_list_budget(&req)
+             } else {
+                 CTRL_SEND_TIMEOUT
+@@ -1329,32 +1339,60 @@ impl CtrlPool {
+     /// [`spawn_initiator_serve`] 注:薄包转发,剪发起端 opaque 环。
+     pub(crate) async fn clipboard_request(
+         &self,
+         state: &Arc<DaemonState>,
+         device: &str,
+         req: CtrlRequest,
+     ) -> Result<CtrlResponse, CtrlErr> {
+         self.request(state, device, req).await
+     }
+ 
+-    /// 剪切板流式请求主路径(fetch;V4-2 T5 e2e 直驱面后端,与
+-    /// [`Self::preview_streaming`] 同缝同语义——首帧后即回消费手柄;消费
+-    /// 面同上注)。
+-    pub(crate) async fn clipboard_streaming(
++    /// 剪切板 fetch 流式请求主路径(V4-2 T6 sync 的生产消费面):与
++    /// [`Self::preview_read_range`] 同缝同语义(离线预检/池命中/拨号/
++    /// 失败分派全复用 [`Self::preview_streaming`],首帧后即回消费手柄,
++    /// 逐块消费与重组归调用方 sync)。T5 的 e2e 直驱面
++    /// ([`Daemon::clipboard_ctrl_stream`] 经 [`Self::clipboard_streaming`])
++    /// 归并至此薄转发。
++    pub(crate) async fn clipboard_fetch_stream(
+         &self,
+         state: &Arc<DaemonState>,
+         device: &str,
+         req: CtrlRequest,
+     ) -> Result<CtrlStreamOutcome, CtrlErr> {
+         self.preview_streaming(state, device, req).await
+     }
+ 
++    /// 剪切板流式请求(V4-2 T5 e2e 直驱面后端,fetch 生产面归
++    /// [`Self::clipboard_fetch_stream`]):薄包转发。
++    pub(crate) async fn clipboard_streaming(
++        &self,
++        state: &Arc<DaemonState>,
++        device: &str,
++        req: CtrlRequest,
++    ) -> Result<CtrlStreamOutcome, CtrlErr> {
++        self.clipboard_fetch_stream(state, device, req).await
++    }
++
++    /// 池内活连接的设备清单(V4-2 T6 sync 的 broadcast_mutation 消费面
++    /// 「当前池内在线对端」):条目在池 ∧ 连接活([`conn_alive`])即入列
++    /// ——池条目只含对端(本机请求走短路,永不入池),死条目不滤出等待
++    /// 既有惰性驱逐,仅不进广播目标。
++    pub(crate) fn pooled_online_peers(&self) -> Vec<String> {
++        self.conns
++            .lock()
++            .unwrap()
++            .iter()
++            .filter(|(_, p)| conn_alive(&p.conn))
++            .map(|(d, _)| d.clone())
++            .collect()
++    }
++
+     /// [`Self::preview_read_range`] 注)。
+     async fn preview_streaming(
+         &self,
+         state: &Arc<DaemonState>,
+         device: &str,
+         creq: CtrlRequest,
+     ) -> Result<CtrlStreamOutcome, CtrlErr> {
+         // 建立期总闸(V4-1b T6):setup 段(dial+首帧 outcome 前)≤20s;
+         // 超界 = Timeout 携稳定词(客户端错误面直显,引擎先败)。
+         match tokio::time::timeout(
+@@ -1906,22 +1944,29 @@ fn device_online(state: &DaemonState, device: &str) -> bool {
+         .unwrap_or(false)
+ }
+ 
+ /// 发起端 serve 双职责的分离任务挂载([`CtrlPool::request`] 直连入池后
+ /// 调用):handler 与响应端 serve 同一分发([`handle_ctrl_request`])。
+ /// 独立成模块级 fn 是编译器约束而非风格:闭包若内联在 `request` 的
+ /// async 体里,其未来类型经 handle_ctrl_request→jobs(上传驱动 await
+ /// CtrlPool 方法)→request 自身的 opaque 回指成环(E0391);置模块级后
+ /// request 协程内型只含本次调用的实参类型,环剪断。`mux` = 入池 mux 位
+ /// (协商 ∧ 直连):serve 分流见 [`serve_pooled`]。
++///
++/// V4-2 T6 连接即对账(发起端钩点):本缝是「本端拨号建立直连并挂 serve」
++/// 的四个收口点(request 新拨/preview 新拨/ensure_warm/验证缝换新)的
++/// 统一挂载面,在此触发该对端的 reconcile(冷却 + 单飞在 sync actor 内
++/// 收口,多钩点并发触发幂等)——预热路径(ensure_warm)是单侧主动的主
++/// 连接源,挂钩在缝内即覆盖,无须逐调用点插桩。
+ fn spawn_initiator_serve(conn: quinn::Connection, state: Arc<DaemonState>, device: &str, mux: bool) {
+     let device = device.to_string();
++    crate::clipboard::on_peer_ready(&state, &device);
+     tokio::spawn(async move {
+         serve_pooled(conn, state, &device, mux).await;
+     });
+ }
+ 
+ /// 池化连接的统一 serve 分流(V3-5 Stage B T3):`mux` →
+ /// [`crate::mux::serve_conn_mux`](首字节流类型标签分派:TAG_CTRL 走
+ /// 帧原语 + [`handle_ctrl_request`],TAG_TRANSFER T4 接管);`false` →
+ /// 既有裸 [`serve_conn`]——旧端条目/中继连接走这里,行为逐字节不变。
+ /// 挂载点三处(request 新拨收口 / ensure_warm / respond_session 含
+@@ -2448,20 +2493,27 @@ async fn respond_session(
+             // 池条目持端点锚(本地 ep 克隆随条目,serve 返回即弃);decline
+             // = 本地 ep 锚持连接过限时窗,窗到随连接一并 drop,对端见连接
+             // 关闭。入池 mux 位 = 协商位(直连臂 relay 恒 None,pool_mux
+             // 退化恒等);decline 连接**同样**按协商位走 serve_pooled 分流
+             // ——它协商过 mux,发起端可能在它上面开 tagged 流(Review
+             // Focus 2),裸 serve 会把标签字节当长度前缀读。
+             let inserted = state
+                 .ctrl()
+                 .warm_insert(&from, ep.clone(), o.conn.clone(), None, mux);
+             if inserted {
++                // V4-2 T6 连接即对账(被动侧钩点):accept 入池即触发本端
++                // 对该对端的 reconcile——大 pk 侧从不主动拨(单侧主动由公
++                // 钥序破缺),被动侧的对账由此缝驱动;发起端的挂钩在
++                // spawn_initiator_serve 缝(直连)/request 拨号臂(中继)。
++                // 单侧对账已双向收敛(fetch 全量 + 尾推),双侧触发是幂等
++                // 加速(冷却 + 单飞收口,不双跑)。
++                crate::clipboard::on_peer_ready(&state, &from);
+                 serve_pooled(o.conn, state, &from, mux).await;
+             } else {
+                 let grace = warm_decline_grace();
+                 tracing::info!(from = %from, ?grace, "ctrl 池已有该对端活连接,当次连接限时服务(decline)");
+                 tokio::select! {
+                     () = serve_pooled(o.conn, state, &from, mux) => {}
+                     _ = tokio::time::sleep(grace) => {
+                         tracing::info!(from = %from, "ctrl decline 限时窗到,关闭当次连接");
+                     }
+                 }
+diff --git a/crates/daemon/src/lib.rs b/crates/daemon/src/lib.rs
+index 6dba454..9f0552a 100644
+--- a/crates/daemon/src/lib.rs
++++ b/crates/daemon/src/lib.rs
+@@ -925,20 +925,130 @@ impl Daemon {
+         device: &str,
+         req: mtdss_proto::ctrl::CtrlRequest,
+     ) -> Result<mtdss_core::transport::ctrl::CtrlStreamOutcome, String> {
+         self.state
+             .ctrl()
+             .clipboard_streaming(&self.state, device, req)
+             .await
+             .map_err(|e| e.rpc().1)
+     }
+ 
++    /// 剪切板带缩略图的文件条目注入(测试直驱面,V4-2 T6 e2e:blob 面
++    /// 的对账物化/孤儿断言原料——单文件条目 + 一张 blob;import RPC 面
++    /// 归 Task 7)。返回条目 id。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_upsert_file_entry(
++        &self,
++        name: &str,
++        ts_ms: u64,
++        device: &str,
++        thumb_jpeg: &[u8],
++    ) -> String {
++        let files = vec![crate::clipboard::ClipFile {
++            path: format!("C:\\sync-e2e\\{name}"),
++            name: name.to_string(),
++            size: 3,
++            mtime: ts_ms as i64,
++        }];
++        let thumb = self.state.clipboard().put_thumb(thumb_jpeg);
++        let entry = crate::clipboard::ClipEntry {
++            id: crate::clipboard::files_entry_id(device, &files),
++            is_files: true,
++            files,
++            thumbs: vec![thumb],
++            total_size: 3,
++            origin_device: device.into(),
++            last_device: device.into(),
++            last_copied_ms: ts_ms,
++            origin_ms: ts_ms,
++            ..Default::default()
++        };
++        let id = entry.id.clone();
++        self.state.clipboard().upsert(&entry);
++        id
++    }
++
++    /// 剪切板删除并录墓碑(T10 形态测试直驱面,V4-2 T6 e2e:store.delete
++    /// + 脏集记账 + 在线增量广播的生产接线形状——T10 的 api 臂即调本形)。
++    /// 返回是否变更。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_delete_entry(&self, id: &str, deleted_ms: u64, by: &str) -> bool {
++        let tomb = crate::clipboard::ClipTomb {
++            id: id.to_string(),
++            deleted_ms,
++            deleted_by: by.to_string(),
++        };
++        let changed = self.state.clipboard().delete(&tomb);
++        if changed {
++            crate::clipboard::sync::note_dirty(&self.state, &[id.to_string()]);
++            crate::clipboard::sync::broadcast_mutation(&self.state);
++        }
++        changed
++    }
++
++    /// 剪切板脏集记账(测试直驱面,V4-2 T6 e2e:广播前把本机变更 id 记入
++    /// 同步 actor;生产调用面归 T7/T8/T9 接线)。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_note_mutation(&self, ids: &[String]) {
++        crate::clipboard::sync::note_dirty(&self.state, ids);
++    }
++
++    /// 剪切板在线增量广播(测试直驱面,V4-2 T6 e2e:对池内活连接对端发
++    /// clipboard_push;生产调用面归 T7/T8/T9/T10 接线)。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_broadcast(&self) {
++        crate::clipboard::sync::broadcast_mutation(&self.state);
++    }
++
++    /// 剪切板连接即对账触发(测试直驱面,V4-2 T6 e2e:强制某对端的
++    /// reconcile——连接钩点(sync::on_peer_ready)的手动等价面;冷却 +
++    /// 单飞同生产语义)。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_on_peer_ready(&self, device: &str) {
++        crate::clipboard::sync::on_peer_ready(&self.state, device);
++    }
++
++    /// 剪切板旧端形态注错开关(测试直驱面,V4-2 T6 e2e:置位即本机 serve
++    /// 剪切板三臂回「缺 body INTERNAL」单帧——旧端线上形态,对端的跳过
++    /// 集实机断言面;生产恒 false)。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_set_old_peer_fault(&self, on: bool) {
++        self.state.set_clipboard_old_peer_fault(on);
++    }
++
++    /// 剪切板同步 actor 计数与跳过集快照(测试直驱面,V4-2 T6 e2e:
++    /// reconciles/pushSends/pushSkips 计数 + skipped 在册直读——无重试
++    /// 风暴与跳过集生效的可断言面)。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_sync_stats(&self, device: &str) -> serde_json::Value {
++        let actor = self.state.clipboard_sync();
++        let (reconciles, push_sends, push_skips) = actor.counters();
++        serde_json::json!({
++            "reconciles": reconciles,
++            "pushSends": push_sends,
++            "pushSkips": push_skips,
++            "skipped": actor.is_skipped(device),
++        })
++    }
++
++    /// 剪切板墓碑 id 清单(测试直驱面,V4-2 T6 e2e:墓碑传播断言面——
++    /// 删除后 tombstone 应随广播/对账到对端)。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_tombstone_ids(&self) -> Vec<String> {
++        self.state
++            .clipboard()
++            .tombstones()
++            .into_iter()
++            .map(|t| t.id)
++            .collect()
++    }
++
+     /// 打洞失败记忆:armed 在册直读(测试直驱面,V3-6 T9 回切编舞的同步
+     /// 点——armed 清即回切已发)。不进 RPC 契约。
+     #[doc(hidden)]
+     pub fn punch_armed(&self, peer: &str) -> bool {
+         self.state.punch_memory().is_armed(peer)
+     }
+ 
+     /// 活跃中继轮登记在场直读(测试直驱面,V3-6 T9:轮落地即注册的观测
+     /// 面)。不进 RPC 契约。
+     #[doc(hidden)]
+diff --git a/crates/daemon/src/state.rs b/crates/daemon/src/state.rs
+index e4f35c6..9fb86c5 100644
+--- a/crates/daemon/src/state.rs
++++ b/crates/daemon/src/state.rs
+@@ -155,20 +155,28 @@ pub(crate) struct DaemonState {
+     /// 节流镜像进 `{home}/tasks.json`,transfer.list 以它打底历史面;
+     /// `TaskStore::load` 起机整载时已把非终态标 interrupted(重启恢复
+     /// 语义,无需额外恢复代码)。
+     tasks: Arc<TaskStore>,
+     /// 剪切板本地存储(V4-2 T5):内存权威 + 250ms 去抖原子写 + 轮换/
+     /// 保险丝 + blob(语义见 clipboard::store)。构造即 `start(home)`
+     /// (读镜像入内存 + 拉专属写线程);serve 三臂(T5 digest/fetch/push)
+     /// 与 Task 6 sync / Task 7 api / Task 8 capture 共享本单份;shutdown
+     /// 走 flush 屏障(见 lib.rs Daemon::shutdown)。
+     clipboard: Arc<crate::clipboard::ClipboardStore>,
++    /// 剪切板同步 actor(V4-2 T6):连接即对账/在线增量广播/旧端跳过的
++    /// 簿记与计数单份(语义见 clipboard::sync)。随 state 常驻(进程内
++    /// 单份,双 daemon 测试态各持独立实例互不串扰)。
++    clipboard_sync: Arc<crate::clipboard::sync::ClipboardSyncActor>,
++    /// 剪切板 serve 旧端形态注错(V4-2 T6 e2e 专用,生产恒 false):
++    /// 置位即剪切板三臂回「缺 body INTERNAL」单帧(旧端线上形态),
++    /// sync 跳过集的实机断言面;经 doc(hidden) Daemon 缝翻转。
++    clipboard_old_peer_fault: AtomicBool,
+     /// 更新服务(M4b Task 11):update.* RPC 的执行体与后台检查循环的状态。
+     /// Windows = 真服务;非 Windows 单元占位(见 [`UpdateSvc`])。配置由
+     /// Daemon::start 装配(生产 env 推导 / 测试注入),此处只持句柄。
+     /// 非 Windows 占位无读取点(消费面全在 Windows),按平台保留 allow。
+     #[cfg_attr(not(windows), allow(dead_code))]
+     update: UpdateSvc,
+     /// 授权根守卫(v2-P5 T2,spec §3):ctrl 浏览/操作与 jobs 发送源的
+     /// 路径收口;None 注入 = 直通(桌面默认,行为不变)。V3-4 §4.1 起
+     /// **可换**:`RwLock<Arc<RootGuard>>` 读端 clone Arc 出借(与
+     /// `ctrl()`/`tasks()` 同共享句柄模式——消费面 `state.guard().check()`
+@@ -284,20 +292,22 @@ impl DaemonState {
+             login_tx,
+             login_rx,
+             hub: SignalHub::new(),
+             ctrl: Arc::new(CtrlPool::new(ctrl_tuning)),
+             xfer_slots: Default::default(),
+             xfer_dials: AtomicU64::new(0),
+             punch_memory: Default::default(),
+             jobs,
+             tasks,
+             clipboard,
++            clipboard_sync: Arc::new(crate::clipboard::sync::ClipboardSyncActor::new()),
++            clipboard_old_peer_fault: AtomicBool::new(false),
+             update,
+             guard: RwLock::new(Arc::new(RootGuard::new(authorized_roots))),
+             photo,
+             serve: Arc::new(std::sync::RwLock::new(None)),
+             preview: Arc::new(crate::preview::limiter::PreviewLimiter::new()),
+             preview_gate,
+             preview_cache,
+             preview_thumb_cache,
+             rendition_sessions,
+         })
+@@ -576,20 +586,38 @@ impl DaemonState {
+         self.tasks.clone()
+     }
+ 
+     /// 剪切板本地存储(V4-2 T5):serve 三臂(digest/fetch/push)与
+     /// Task 6 sync / Task 7 api / Task 8 capture 的共享单份。克隆 Arc
+     /// 出借(store 无 &self 借用面;同 [`Self::tasks`] 模式)。
+     pub(crate) fn clipboard(&self) -> Arc<crate::clipboard::ClipboardStore> {
+         self.clipboard.clone()
+     }
+ 
++    /// 剪切板同步 actor(V4-2 T6):sync 面(on_peer_ready/note_dirty/
++    /// broadcast_mutation/reconcile)与 serve 旧端注错缝的共享句柄。
++    /// 克隆 Arc 出借(同 [`Self::clipboard`] 模式)。
++    pub(crate) fn clipboard_sync(&self) -> Arc<crate::clipboard::sync::ClipboardSyncActor> {
++        self.clipboard_sync.clone()
++    }
++
++    /// 剪切板 serve 旧端形态注错直读(serve 剪切板臂的注错缝;生产恒
++    /// false,e2e 经 doc(hidden) 缝翻转)。
++    pub(crate) fn clipboard_old_peer_fault(&self) -> bool {
++        self.clipboard_old_peer_fault.load(Ordering::SeqCst)
++    }
++
++    /// 剪切板 serve 旧端形态注错置位(e2e 注入面后端)。
++    pub(crate) fn set_clipboard_old_peer_fault(&self, on: bool) {
++        self.clipboard_old_peer_fault.store(on, Ordering::SeqCst);
++    }
++
+     /// 更新服务句柄(Task 11;仅 Windows 有真实现——后台循环经它 run,
+     /// api 层 update.* 臂经它 check/state/apply;非 Windows 无调用方)。
+     #[cfg(windows)]
+     pub(crate) fn update(&self) -> std::sync::Arc<crate::update::UpdateService> {
+         self.update.clone()
+     }
+ 
+     /// 设备数据目录副本。
+     pub(crate) fn home(&self) -> PathBuf {
+         self.home.clone()
+diff --git a/crates/daemon/tests/clipboard_sync_e2e.rs b/crates/daemon/tests/clipboard_sync_e2e.rs
+new file mode 100644
+index 0000000..5d3d6df
+--- /dev/null
++++ b/crates/daemon/tests/clipboard_sync_e2e.rs
+@@ -0,0 +1,522 @@
++//! 剪切板同步 actor 端到端(V4-2 T6):进程内双 daemon(spawn_test_server
++//! 同 ctrl_e2e 模板),钉住连接即对账 / 在线增量广播 / 墓碑传播 / 幂等
++//! / 旧端跳过 / 强制中继拓扑六面:
++//! - ①对账补齐:A 侧注入 3 条(含 1 条带缩略图 blob 的文件条目)→ 关闭
++//!   既有暖连逼真实重建路径(warmer 重打 / 被动 accept 双钩点)→ B 的
++//!   store 限期收齐且 blob 已物化;
++//! - ②在线增量:A 再插 1 条 → note+broadcast → B 秒级收到 push;
++//! - ③墓碑传播:B 删 1 条(T10 形态:store.delete + note + broadcast)
++//!   → A 条目消失且墓碑在场;
++//! - ④幂等:B 侧本地独有条目制造 digest 差异 → 冷却窗走完强制二次
++//!   on_peer_ready → 全量对账重放后条数不变无重复、blob 目录零孤儿风暴;
++//! - ⑤旧端模拟:对端 serve 注错回「缺 body INTERNAL」形态 → 跳过集生效
++//!   (广播被抑制、计数可断言)→ 注错解除后对账重试成功清跳过、fetch
++//!   自愈、增量推恢复;
++//! - 中继:双侧 fault_force_relay 注错(镜像 relay_e2e 装配)下单侧驱动
++//!   对账,digest/fetch/push 三臂全走真中继数据面——池条目为中继条目 +
++//!   服务器 relay_usage 台账落库双铁证(第三缝:respond_session 中继臂
++//!   的剪切板 serve 链)。
++//!
++//! 计时纪律:全断言走有界轮询(100-200ms 步进,10-30s 界),不紧贴睡眠;
++//! 冷却窗(5s)清空用一次性 6.5s 静置(装配期空仓对账的冷却残窗)。
++//! 全部测试限定 worker_threads = 2(并行负载下过度订阅会饿穿 ctrl 请求
++//! 预算,ctrl_e2e 同款)。
++
++use mtdss_core::identity::DeviceIdentity;
++use mtdss_daemon::{Daemon, DaemonOpts};
++use mtdss_ipc::IpcClient;
++use serde_json::{json, Value};
++use signaling::AppState;
++use std::net::SocketAddr;
++use std::path::Path;
++use std::sync::Arc;
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++
++/// 常规调用超时(登录装配面)。
++const CALL_TIMEOUT: Duration = Duration::from_secs(60);
++
++/// 同文件用例并发闸(ctrl_e2e 同款:每用例双 daemon + 独立信令服务器,
++/// 削峰防打洞预算被并行饿穿)。
++static CASE_GATE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
++    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
++
++/// 持有至用例体结束的并发许可。
++async fn case_gate() -> tokio::sync::OwnedSemaphorePermit {
++    CASE_GATE
++        .clone()
++        .acquire_owned()
++        .await
++        .expect("semaphore never closed")
++}
++
++/// 对账冷却窗(5s)+ 余量的静置时长:任何强制触发前走一次,防装配期
++/// 空仓对账把后续触发吞进冷却。
++const COOLDOWN_SETTLE: Duration = Duration::from_millis(6500);
++
++/// 临时 home + 显式 recv_dir 的启动选项(不碰真实 mtdss_home)。
++fn opts(home: &Path) -> DaemonOpts {
++    DaemonOpts {
++        recv_dir: home.join("inbox"),
++        tray: false,
++        authorized_roots: None,
++        inbox_staging: None,
++        inbox_publish: false,
++        photo_serve: false,
++        ctrl_tuning: None,
++    }
++}
++
++/// 本机时钟(Unix 毫秒;注入时标用现实值,防 TTL/轮换误触)。
++fn now_ms() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_millis() as u64)
++        .unwrap_or(0)
++}
++
++/// 限时 IPC 调用。
++async fn call(client: &IpcClient, method: &str, params: Value) -> Value {
++    match tokio::time::timeout(CALL_TIMEOUT, client.call(method, params)).await {
++        Ok(Ok(v)) => v,
++        Ok(Err(e)) => panic!("call {method} 失败: {e:?}"),
++        Err(_) => panic!("call {method} 超时({CALL_TIMEOUT:?})"),
++    }
++}
++
++/// IPC 完整登录(ctrl_e2e 同款)。
++async fn ipc_login(client: &IpcClient, server: &str, email: &str, name: &str) -> Value {
++    let code = call(client, "login.request_code", json!({ "server": server, "email": email })).await;
++    let code = code["code"].as_str().expect("result 必含 code 字符串");
++    call(
++        client,
++        "login.verify",
++        json!({ "email": email, "code": code, "name": name }),
++    )
++    .await
++}
++
++/// 轮询 status.online 直到等于 want。
++async fn wait_online(client: &IpcClient, want: bool, secs: u64) {
++    let deadline = Instant::now() + Duration::from_secs(secs);
++    loop {
++        let s = call(client, "status", json!({})).await;
++        if s["online"].as_bool() == Some(want) {
++            return;
++        }
++        assert!(
++            Instant::now() < deadline,
++            "status.online 未在 {secs}s 内到 {want}: {s}"
++        );
++        tokio::time::sleep(Duration::from_millis(100)).await;
++    }
++}
++
++/// 轮询 devices 快照直到 peer 的 online 等于 want。
++async fn wait_peer_online(client: &IpcClient, dev: &str, want: bool, secs: u64) {
++    let deadline = Instant::now() + Duration::from_secs(secs);
++    loop {
++        let devs = call(client, "devices", json!({})).await;
++        let hit = devs["devices"]
++            .as_array()
++            .map(|l| {
++                l.iter()
++                    .any(|d| d["device_id"].as_str() == Some(dev) && d["online"].as_bool() == Some(want))
++            })
++            .unwrap_or(false);
++        if hit {
++            return;
++        }
++        assert!(
++            Instant::now() < deadline,
++            "devices 快照未在 {secs}s 内看到 {dev} online={want}: {devs}"
++        );
++        tokio::time::sleep(Duration::from_millis(200)).await;
++    }
++}
++
++/// V3-1 审批状态机:任何上线发生前 REST 预置一台设备行。
++async fn preregister_identity(addr: SocketAddr, home: &Path, email: &str, name: &str) {
++    let id = DeviceIdentity::generate();
++    id.save_seed(&home.join("identity.seed")).unwrap();
++    let http = reqwest::Client::new();
++    let c: Value = http
++        .post(format!("http://{addr}/auth/request-code"))
++        .json(&json!({ "email": email }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    let v: Value = http
++        .post(format!("http://{addr}/auth/verify"))
++        .json(&json!({
++            "email": email,
++            "code": c["code"].as_str().unwrap(),
++            "pubkey": hex::encode(id.public_key().as_bytes()),
++            "name": name,
++            "platform": "test"
++        }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(v["status"], "ok", "预置注册必须直入 ok: {v}");
++}
++
++/// 在随机端口起中继数据面,以真实端口作通告地址(relay_e2e 同款)。
++async fn spawn_relay_on(state: &Arc<AppState>) -> SocketAddr {
++    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
++    let port = probe.local_addr().unwrap().port();
++    drop(probe);
++    signaling::relay::spawn_relay(state.clone(), port, format!("127.0.0.1:{port}")).unwrap();
++    SocketAddr::from(([127, 0, 0, 1], port))
++}
++
++/// 进程内双 daemon 测试台(clipboard_serve_e2e::Pair 同构;relay 变体加
++/// 中继数据面与双侧 force_relay 注错,relay_e2e::Pair::new_forced 同形)。
++struct Pair {
++    _home_a: tempfile::TempDir,
++    _home_b: tempfile::TempDir,
++    _state: Arc<AppState>,
++    daemon_a: Daemon,
++    daemon_b: Daemon,
++    dev_a: String,
++    dev_b: String,
++}
++
++impl Pair {
++    async fn new(email: &str) -> Self {
++        Self::new_inner(email, false).await
++    }
++
++    /// 强制中继变体(镜像 relay_e2e::Pair::new_forced):中继数据面 + 双侧
++    /// fault_force_relay 注错。
++    async fn new_forced(email: &str) -> Self {
++        Self::new_inner(email, true).await
++    }
++
++    async fn new_inner(email: &str, force_relay: bool) -> Self {
++        static LOG_INIT: std::sync::Once = std::sync::Once::new();
++        LOG_INIT.call_once(|| {
++            let _ = tracing_subscriber::fmt()
++                .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
++                .with_test_writer()
++                .try_init();
++        });
++        let (addr, state) = signaling::spawn_test_server().await;
++        signaling::admin::user_add(&state.db.lock().unwrap(), email).unwrap();
++        if force_relay {
++            // 中继开通 + 数据面装配(force 轮的分配门禁两前提,relay_e2e 同款)
++            signaling::admin::relay_set_enabled(&state.db.lock().unwrap(), email, true).unwrap();
++            let _relay_addr = spawn_relay_on(&state).await;
++        }
++        let server = format!("http://{addr}");
++        let home_a = tempfile::tempdir().unwrap();
++        let home_b = tempfile::tempdir().unwrap();
++        preregister_identity(addr, home_a.path(), email, "A").await;
++        preregister_identity(addr, home_b.path(), email, "B").await;
++        let daemon_a = if force_relay {
++            Daemon::start_with_force_relay(home_a.path(), opts(home_a.path()))
++                .await
++                .unwrap()
++        } else {
++            Daemon::start(home_a.path(), opts(home_a.path())).await.unwrap()
++        };
++        let daemon_b = if force_relay {
++            Daemon::start_with_force_relay(home_b.path(), opts(home_b.path()))
++                .await
++                .unwrap()
++        } else {
++            Daemon::start(home_b.path(), opts(home_b.path())).await.unwrap()
++        };
++        let ca = IpcClient::connect(home_a.path()).await.unwrap();
++        let cb = IpcClient::connect(home_b.path()).await.unwrap();
++        let ra = ipc_login(&ca, &server, email, "A").await;
++        let rb = ipc_login(&cb, &server, email, "B").await;
++        wait_online(&ca, true, 30).await;
++        wait_online(&cb, true, 30).await;
++        let dev_a = ra["device_id"].as_str().unwrap().to_string();
++        let dev_b = rb["device_id"].as_str().unwrap().to_string();
++        assert_ne!(dev_a, dev_b, "双侧必须是不同设备");
++        wait_peer_online(&ca, &dev_b, true, 30).await;
++        wait_peer_online(&cb, &dev_a, true, 30).await;
++        Self {
++            _home_a: home_a,
++            _home_b: home_b,
++            _state: state,
++            daemon_a,
++            daemon_b,
++            dev_a,
++            dev_b,
++        }
++    }
++
++    async fn shutdown(self) {
++        let _ = self.daemon_b.shutdown().await;
++        let _ = self.daemon_a.shutdown().await;
++    }
++}
++
++/// 轮询到 daemon 的 store 收齐 want 全部条目 id(有界,超界即败)。
++async fn wait_ids(d: &Daemon, want: &[&String], secs: u64, what: &str) {
++    let deadline = Instant::now() + Duration::from_secs(secs);
++    loop {
++        let got = d.clipboard_entry_ids();
++        let missing: Vec<&&String> = want.iter().filter(|w| !got.contains(**w)).collect();
++        if missing.is_empty() {
++            return;
++        }
++        assert!(
++            Instant::now() < deadline,
++            "{what}: 未在 {secs}s 内收齐(缺 {missing:?},现有 {:?})",
++            d.clipboard_entry_ids()
++        );
++        tokio::time::sleep(Duration::from_millis(200)).await;
++    }
++}
++
++/// 轮询到 daemon 的 store 摘除 id(墓碑传播面)。
++async fn wait_absent(d: &Daemon, id: &str, secs: u64, what: &str) {
++    let deadline = Instant::now() + Duration::from_secs(secs);
++    loop {
++        if !d.clipboard_entry_ids().iter().any(|x| x == id) {
++            return;
++        }
++        assert!(Instant::now() < deadline, "{what}: 条目 {id} 未在 {secs}s 内消失");
++        tokio::time::sleep(Duration::from_millis(200)).await;
++    }
++}
++
++/// 轮询到谓词成立(有界)。
++async fn wait_until(secs: u64, mut cond: impl FnMut() -> bool, what: &str) {
++    let deadline = Instant::now() + Duration::from_secs(secs);
++    while !cond() {
++        assert!(Instant::now() < deadline, "{what}: 未在 {secs}s 内成立");
++        tokio::time::sleep(Duration::from_millis(200)).await;
++    }
++}
++
++/// daemon home 的 clipboard-thumbs 目录文件数(blob 孤儿风暴断言面)。
++fn thumb_count(home: &Path) -> usize {
++    let dir = home.join("clipboard-thumbs");
++    std::fs::read_dir(&dir)
++        .map(|rd| rd.filter_map(|e| e.ok()).count())
++        .unwrap_or(0)
++}
++
++/// 同步 actor 计数投影(stats JSON 的字段直取)。
++fn stat(v: &Value, key: &str) -> u64 {
++    v[key].as_u64().unwrap_or_else(|| panic!("stats 缺 {key}: {v}"))
++}
++
++/// ①对账补齐 + ②在线增量 + ③墓碑传播 + ④幂等(同一对端对上顺序演进)。
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn sync_reconcile_increment_tomb_and_idempotent() {
++    let _gate = case_gate().await;
++    let run = tokio::time::timeout(Duration::from_secs(180), async {
++        let p = Pair::new("v4p2-sync@example.com").await;
++        // 装配期 warmer/respond 可能已建首连(空仓对账);静置过冷却窗,
++        // 后续连接/强制触发不被吞。
++        tokio::time::sleep(COOLDOWN_SETTLE).await;
++
++        let base = now_ms();
++        let id1 = p.daemon_a.clipboard_upsert_text("sync-alpha", base, "dev-a");
++        let id2 = p.daemon_a.clipboard_upsert_text("sync-beta", base + 1, "dev-a");
++        // 带缩略图 blob 的文件条目:对账链路的 blob 物化 + 孤儿断言原料
++        let id3 = p
++            .daemon_a
++            .clipboard_upsert_file_entry("sync-gamma.jpg", base + 2, "dev-a", b"fake-jpeg-01");
++
++        // ① 连接(重)建触发 on_peer_ready:关闭 B 侧暖连句柄(QUIC 连接
++        // 全局死亡),重建路径(warmer 重打 / 被动 accept,视 pk 序而定)
++        // 必挂 on_peer_ready → 对账补齐。
++        if let Some(conn) = p.daemon_b.ctrl_warm_conn(&p.dev_a) {
++            conn.close(0u32.into(), b"sync-e2e-reconnect");
++        }
++        wait_ids(&p.daemon_b, &[&id1, &id2, &id3], 20, "①对账补齐").await;
++        assert!(
++            thumb_count(p._home_b.path()) >= 1,
++            "①文件条目的缩略图 blob 须随对账物化"
++        );
++
++        // ② 在线增量:note+broadcast → B 秒级收到 push
++        let sends_before = stat(&p.daemon_a.clipboard_sync_stats(&p.dev_b), "pushSends");
++        let id4 = p.daemon_a.clipboard_upsert_text("sync-delta", base + 3, "dev-a");
++        p.daemon_a.clipboard_note_mutation(std::slice::from_ref(&id4));
++        p.daemon_a.clipboard_broadcast();
++        wait_ids(&p.daemon_b, &[&id4], 10, "②增量推").await;
++        let sends_after = stat(&p.daemon_a.clipboard_sync_stats(&p.dev_b), "pushSends");
++        assert!(sends_after > sends_before, "②广播 push 计数须推进: {sends_before}→{sends_after}");
++
++        // ③ 墓碑传播:B 删 id2(T10 形态缝)→ A 条目消失且墓碑在场
++        p.daemon_b
++            .clipboard_delete_entry(&id2, base + 100, "dev-b");
++        wait_absent(&p.daemon_b, &id2, 10, "③本地摘除").await;
++        wait_absent(&p.daemon_a, &id2, 10, "③墓碑传播").await;
++        assert!(
++            p.daemon_a.clipboard_tombstone_ids().contains(&id2),
++            "③墓碑须随广播到 A: {:?}",
++            p.daemon_a.clipboard_tombstone_ids()
++        );
++
++        // ④ 幂等:B 侧本地独有条目制造 digest 差异 → 冷却窗走完强制二次
++        //    on_peer_ready → 全量对账重放(重 apply 已有条目 + 尾推 id5)
++        //    → 条数不变无重复、blob 零孤儿风暴
++        let id5 = p.daemon_b.clipboard_upsert_text("sync-local", base + 200, "dev-b");
++        tokio::time::sleep(COOLDOWN_SETTLE).await;
++        let thumbs_before = thumb_count(p._home_b.path());
++        p.daemon_b.clipboard_on_peer_ready(&p.dev_a);
++        wait_ids(&p.daemon_a, &[&id5], 15, "④尾推到 A").await;
++        let ids_b = p.daemon_b.clipboard_entry_ids();
++        assert_eq!(ids_b.len(), 4, "④B 条数不变无重复: {ids_b:?}");
++        for id in [&id1, &id3, &id4, &id5] {
++            assert!(ids_b.contains(id), "④B 集合缺 {id}: {ids_b:?}");
++        }
++        let ids_a = p.daemon_a.clipboard_entry_ids();
++        assert_eq!(ids_a.len(), 4, "④A 收敛同形: {ids_a:?}");
++        assert_eq!(
++            thumb_count(p._home_b.path()),
++            thumbs_before,
++            "④幂等重放不得产生 blob 孤儿风暴"
++        );
++        assert_eq!(
++            p.daemon_a.clipboard_digest(),
++            p.daemon_b.clipboard_digest(),
++            "④收敛后双侧 digest 全等"
++        );
++
++        p.shutdown().await;
++    });
++    run.await.expect("sync ①-④ e2e exceeded 180s");
++}
++
++/// ⑤旧端模拟:对端 serve 三臂注错回「缺 body INTERNAL」形态 → 跳过集
++/// 生效(广播被抑制,无重试风暴,计数可断言)→ 注错解除后对账重试成功
++/// 清跳过、fetch 自愈补齐、增量推恢复。
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn sync_old_peer_skip_blocks_push_until_reconcile_heals() {
++    let _gate = case_gate().await;
++    let run = tokio::time::timeout(Duration::from_secs(180), async {
++        let p = Pair::new("v4p2-sync-old@example.com").await;
++        tokio::time::sleep(COOLDOWN_SETTLE).await;
++
++        let base = now_ms();
++        let id1 = p.daemon_a.clipboard_upsert_text("old-alpha", base, "dev-a");
++        // 基线:驱动一次对账(顺带建连),id1 补到 B
++        p.daemon_a.clipboard_on_peer_ready(&p.dev_b);
++        wait_ids(&p.daemon_b, &[&id1], 20, "基线对账").await;
++
++        // 旧端注错:B 的剪切板三臂回「缺 body INTERNAL」单帧
++        p.daemon_b.clipboard_set_old_peer_fault(true);
++        tokio::time::sleep(COOLDOWN_SETTLE).await;
++        p.daemon_a.clipboard_on_peer_ready(&p.dev_b);
++        wait_until(
++            8,
++            || {
++                p.daemon_a
++                    .clipboard_sync_stats(&p.dev_b)["skipped"]
++                    .as_bool()
++                    == Some(true)
++            },
++            "⑤旧端形态后跳过集须生效",
++        )
++        .await;
++        // 跳过集生效:广播被抑制,无重试风暴(计数可断言)
++        let before = p.daemon_a.clipboard_sync_stats(&p.dev_b);
++        let id6 = p.daemon_a.clipboard_upsert_text("old-beta", base + 10, "dev-a");
++        p.daemon_a.clipboard_note_mutation(std::slice::from_ref(&id6));
++        p.daemon_a.clipboard_broadcast();
++        tokio::time::sleep(Duration::from_secs(2)).await;
++        assert!(
++            !p.daemon_b.clipboard_entry_ids().contains(&id6),
++            "⑤跳过集须拦住对旧端的增量推: {:?}",
++            p.daemon_b.clipboard_entry_ids()
++        );
++        let after = p.daemon_a.clipboard_sync_stats(&p.dev_b);
++        assert_eq!(
++            stat(&after, "pushSends"),
++            stat(&before, "pushSends"),
++            "⑤被拦广播不得产生 push 发送(无重试风暴): {before}→{after}"
++        );
++        assert!(
++            stat(&after, "pushSkips") > stat(&before, "pushSkips"),
++            "⑤拦截面计数须推进: {before}→{after}"
++        );
++
++        // 注错解除 → 下次对账重试 → 成功清跳过 + fetch 自愈补齐 id6
++        p.daemon_b.clipboard_set_old_peer_fault(false);
++        tokio::time::sleep(COOLDOWN_SETTLE).await;
++        p.daemon_a.clipboard_on_peer_ready(&p.dev_b);
++        wait_ids(&p.daemon_b, &[&id6], 20, "⑤对账自愈").await;
++        assert_eq!(
++            p.daemon_a.clipboard_sync_stats(&p.dev_b)["skipped"],
++            json!(false),
++            "⑤对账成功须清跳过集"
++        );
++        // 增量推恢复:跳过集已清,新变更秒级到 B
++        let id7 = p.daemon_a.clipboard_upsert_text("old-gamma", base + 20, "dev-a");
++        p.daemon_a.clipboard_note_mutation(std::slice::from_ref(&id7));
++        p.daemon_a.clipboard_broadcast();
++        wait_ids(&p.daemon_b, &[&id7], 10, "⑤增量推恢复").await;
++
++        p.shutdown().await;
++    });
++    run.await.expect("sync ⑤ old-peer e2e exceeded 180s");
++}
++
++/// 中继拓扑对账(携带债①):双侧 fault_force_relay 注错(镜像
++/// relay_e2e::Pair::new_forced 装配)下单侧驱动对账——digest/fetch/push
++/// 三臂全走真中继数据面,证明第三缝(respond_session 中继臂的剪切板
++/// serve 链,T5 已接)。铁证双份:发起端池条目为中继条目(直连竞速败
++/// 即 Some(false) 显形)+ 服务器 relay_usage 台账落库(直连恒 0)。
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn sync_reconcile_over_forced_relay() {
++    let _gate = case_gate().await;
++    let run = tokio::time::timeout(Duration::from_secs(180), async {
++        let p = Pair::new_forced("v4p2-sync-relay@example.com").await;
++        // 注入后立即驱动(与 ctrl_browse_via_relay 同形:装配完成即发起,
++        // 发起端池尚空 → CtrlPool 拨号走 force 注错臂 → 中继线)
++        let base = now_ms();
++        let id1 = p.daemon_a.clipboard_upsert_text("relay-alpha", base, "dev-a");
++        let id2 = p.daemon_a.clipboard_upsert_text("relay-beta", base + 1, "dev-a");
++        p.daemon_a.clipboard_on_peer_ready(&p.dev_b);
++        wait_ids(&p.daemon_b, &[&id1, &id2], 30, "中继对账补齐").await;
++        // 铁证一:池条目须为中继条目(warm_state: Some(true)=中继)
++        assert_eq!(
++            p.daemon_a.ctrl_warm_state(&p.dev_b),
++            Some(true),
++            "对账所建池条目须为中继路径(直连竞速胜出即本断言显形)"
++        );
++        // 铁证二:服务器台账落库(5s 刷库,wait_until 收口;直连恒 0)
++        let acc: String = p._state
++            .db
++            .lock()
++            .unwrap()
++            .query_row(
++                "SELECT id FROM accounts WHERE email=?1",
++                ["v4p2-sync-relay@example.com"],
++                |r| r.get(0),
++            )
++            .unwrap();
++        let usage = || -> u64 {
++            let period = signaling::admin::current_period();
++            p._state
++                .db
++                .lock()
++                .unwrap()
++                .query_row(
++                    "SELECT COALESCE(bytes_forwarded, 0) FROM relay_usage WHERE account_id=?1 AND period=?2",
++                    [&acc, period.as_str()],
++                    |r| r.get::<_, i64>(0),
++                )
++                .unwrap_or(0) as u64
++        };
++        wait_until(20, || usage() >= 1, "relay_usage 台账(剪切板对账经中继)").await;
++
++        p.shutdown().await;
++    });
++    run.await.expect("sync relay e2e exceeded 180s");
++}

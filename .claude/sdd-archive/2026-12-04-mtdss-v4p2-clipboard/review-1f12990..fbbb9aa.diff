@@ -1,0 +1,1210 @@
+# Review package: 1f12990..fbbb9aa
+
+## Commits
+fbbb9aa feat(v4p2): 当前页叠卡(每终端最新/滚轮翻面/确定置顶)
+
+## Files changed
+ ui/src-tauri/capabilities/default.json |   4 +-
+ ui/src/clipboard/ClipboardWindow.tsx   |  53 ++++-
+ ui/src/clipboard/CurrentPage.tsx       | 365 +++++++++++++++++++++++++++++++++
+ ui/src/clipboard/EntryCard.tsx         | 324 +++++++++++++++++++++++++++++
+ ui/src/i18n/zh.json                    |   9 +
+ ui/src/lib/clipboardui.test.ts         | 179 ++++++++++++++++
+ ui/src/lib/clipboardui.ts              | 101 +++++++++
+ 7 files changed, 1022 insertions(+), 13 deletions(-)
+
+## Diff
+diff --git a/ui/src-tauri/capabilities/default.json b/ui/src-tauri/capabilities/default.json
+index f30e2cb..67d265f 100644
+--- a/ui/src-tauri/capabilities/default.json
++++ b/ui/src-tauri/capabilities/default.json
+@@ -1,15 +1,15 @@
+ {
+   "$schema": "../gen/schemas/desktop-schema.json",
+   "identifier": "default",
+-  "description": "Capability for the main window and preview popout windows",
+-  "windows": ["main", "preview-popout", "preview-popout-*"],
++  "description": "Capability for the main window, preview popout windows and the clipboard window",
++  "windows": ["main", "preview-popout", "preview-popout-*", "clipboard"],
+   "permissions": [
+     "core:default",
+     "core:window:allow-close",
+     "core:window:allow-destroy",
+     "core:window:allow-set-position",
+     "core:window:allow-center",
+     "opener:default",
+     "opener:allow-open-path"
+   ]
+ }
+diff --git a/ui/src/clipboard/ClipboardWindow.tsx b/ui/src/clipboard/ClipboardWindow.tsx
+index 81ccf97..f4204c3 100644
+--- a/ui/src/clipboard/ClipboardWindow.tsx
++++ b/ui/src/clipboard/ClipboardWindow.tsx
+@@ -1,28 +1,32 @@
+-/// 超级剪切板独立窗壳(V4-2 Task 11):标题栏(「超级剪切板」+ ⚙ 占位 +
+-/// 关闭)+ 当前/历史两页签的空壳页。本任务只落窗壳,列表/卡片内容随
+-/// 下一任务点亮;窗体由 ipc_bridge `open_clipboard_window` 运行时创建
+-/// (label="clipboard" 单例置前),Esc/✕ 经 `close_clipboard_window`
+-/// 收口(Rust destroy,自定义命令面免 capabilities)。
++/// 超级剪切板独立窗(V4-2):标题栏(「超级剪切板」+ ⚙ 占位 + 关闭)+
++/// 当前/历史两页签。Task 11 落窗壳;Task 12 点亮当前页(CurrentPage 叠
++/// 卡)+ 热键唤起自听(主窗已关时 `daemon://open-clipboard` 只达本窗,自
++/// 听补位开/置前——ACL 面 capabilities default.json windows 已补
++/// "clipboard");历史页仍占位(Task 13)。窗体由 ipc_bridge
++/// `open_clipboard_window` 运行时创建(label="clipboard" 单例置前),
++/// Esc/✕ 经 `close_clipboard_window` 收口(Rust destroy,自定义命令面免
++/// capabilities)。
+ ///
+ /// 样式纪律:全部走 React 内联样式 + themes.css 令牌(零字面色)——
+ /// field r14 #2 教训:运行时 <style> 注入会被服务面 CSP 拒,内联样式
+ /// 属性走 CSSOM 不受限;themes.css 由入口 main.tsx 构建期引入(<link>
+ /// 同源放行)。主题:入口 main.tsx 挂载前落 data-theme(无闪烁);挂载
+ /// 后监听 storage 事件尽力跟随主窗切换(同源 localStorage 共享,跨窗
+ /// 事件为尽力面,窗重开必然正确)。
+ import { useEffect, useState, type CSSProperties } from "react";
+ import { useTranslation } from "react-i18next";
+ 
+-import { closeClipboardWindow, type ClipTab } from "../lib/clipboardwire";
++import { closeClipboardWindow, clipboardPageRequested, openClipboardWindow, type ClipTab } from "../lib/clipboardwire";
+ import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
+ import { IcGear, IcX } from "../components/icons";
++import CurrentPage from "./CurrentPage";
+ 
+ /// 标题栏:chrome 面 + 发丝底缘,左题右钮(单行 40px,420px 窗宽不折行)。
+ const titleBarStyle: CSSProperties = {
+   display: "flex",
+   alignItems: "center",
+   gap: 6,
+   height: 40,
+   flexShrink: 0,
+   padding: "0 8px 0 12px",
+   background: "var(--chrome)",
+@@ -76,30 +80,38 @@ const tabBtnStyle: CSSProperties = {
+   cursor: "pointer",
+ };
+ 
+ const tabActiveStyle: CSSProperties = {
+   ...tabBtnStyle,
+   background: "var(--sel)",
+   color: "var(--accent)",
+   fontWeight: 600,
+ };
+ 
+-/// 内容占位面(flex 1 撑满;居中灰字,列表随下一任务点亮)。
++/// 内容面(flex 1 撑满):当前页 = CurrentPage 叠卡(Task 12 点亮,自管
++/// 装载/翻面/确认);历史页 = 居中占位(Task 13 点亮)。
+ const contentStyle: CSSProperties = {
+   flex: "1 1 auto",
+   minHeight: 0,
+-  overflowY: "auto",
++  display: "flex",
++  flexDirection: "column",
++  overflow: "hidden",
++  background: "var(--surface)",
++};
++
++const placeholderWrapStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minHeight: 0,
+   display: "flex",
+   alignItems: "center",
+   justifyContent: "center",
+   padding: 12,
+-  background: "var(--surface)",
+ };
+ 
+ const placeholderStyle: CSSProperties = {
+   color: "var(--muted)",
+   fontSize: 12.5,
+   textAlign: "center",
+   lineHeight: 1.7,
+ };
+ 
+ export default function ClipboardWindow() {
+@@ -111,20 +123,33 @@ export default function ClipboardWindow() {
+   useEffect(() => {
+     const onKey = (e: KeyboardEvent): void => {
+       if (e.key === "Escape") {
+         void closeClipboardWindow().catch(() => {});
+       }
+     };
+     document.addEventListener("keydown", onKey);
+     return () => document.removeEventListener("keydown", onKey);
+   }, []);
+ 
++  /// 热键唤起自听(V4-2 Task 12 carried fix):daemon Alt+Shift+V 拉起
++  /// ui.exe --clipboard-page → 单实例回调转发 `daemon://open-clipboard`。
++  /// 主窗在场时主窗监听器开窗(既有);**主窗已关**(托盘模式)时转发
++  /// 只达本窗——自听补位,同样走 openClipboardWindow(窗在场=单例置前,
++  /// 缺席不可能——本监听器就活在该窗里)。ACL 面:capabilities
++  /// default.json windows 数组已补 "clipboard",event.listen 方可达。
++  useEffect(() => {
++    const un = clipboardPageRequested(() => void openClipboardWindow().catch(() => {}));
++    return () => {
++      void un.then((u) => u());
++    };
++  }, []);
++
+   /// 主题跟随(尽力面):主窗切换主题落 localStorage,同源 storage 事件
+   /// 到达即重落 data-theme;事件不达(WebView2 跨窗实现差异)不碍正确性
+   /// ——窗重开时入口 main.tsx 必取最新持久化主题。
+   useEffect(() => {
+     const onStorage = (e: StorageEvent): void => {
+       if (e.key === THEME_STORAGE_KEY || e.key === null) {
+         document.documentElement.dataset.theme = loadTheme();
+       }
+     };
+     window.addEventListener("storage", onStorage);
+@@ -169,17 +194,23 @@ export default function ClipboardWindow() {
+         <button
+           type="button"
+           role="tab"
+           aria-selected={tab === "history"}
+           style={tab === "history" ? tabActiveStyle : tabBtnStyle}
+           onClick={() => setTab("history")}
+         >
+           {t("clipboardwin.tabHistory")}
+         </button>
+       </div>
+-      {/* 壳占位内容(本任务纯视觉):两签各一枚空占位,内容随下一任务 */}
++      {/* 当前页=叠卡(Task 12);历史页仍占位(Task 13 点亮) */}
+       <div style={contentStyle} role="tabpanel">
+-        <div style={placeholderStyle}>{t("clipboardwin.placeholder")}</div>
++        {tab === "current" ? (
++          <CurrentPage />
++        ) : (
++          <div style={placeholderWrapStyle}>
++            <div style={placeholderStyle}>{t("clipboardwin.placeholder")}</div>
++          </div>
++        )}
+       </div>
+     </div>
+   );
+ }
+diff --git a/ui/src/clipboard/CurrentPage.tsx b/ui/src/clipboard/CurrentPage.tsx
+new file mode 100644
+index 0000000..4105efb
+--- /dev/null
++++ b/ui/src/clipboard/CurrentPage.tsx
+@@ -0,0 +1,365 @@
++/// 当前页(V4-2 Task 12,spec §5):叠卡(每 last_device 最新一张,最新在
++/// 最上)+ 滚轮翻面(仅浏览,不动系统剪切板)+ 右下「确 定」主钮(置顶:
++/// 文字写系统剪切板/文件挂延迟渲染壳,同一 confirmEntry RPC,kind 分叉在
++/// daemon 侧)。
++///
++/// 数据面:listClipboard("current")(daemon 已投影)进 **原始 entries**,
++/// 卡组经 currentCards(纯函数)客户端再投影——Task 14 mergeIncoming 增量
++/// 合并后同一管道复原投影,合并语义与刷新语义共用一条路。设备名/点色取
++/// devices 快照(daemonDevices;失败降级:id 直显/中性点色,不挡卡组)。
++/// refreshKey prop:父级(Task 14 live updates)翻转即整单重拉,本页自管
++/// 翻面索引与确认在途态。
++///
++/// 翻面:原生非 passive wheel 监听(React onWheel 根节点 passive 化,
++/// preventDefault 会失效)叠增量累计(触控板动量一条流翻一档,不逐事件
++/// 翻穿),只翻本地索引;卡面永不出 confirm 侧效应。
++/// 「确 定」:在途禁用;成→toast「已置顶」+重拉(置顶后卡序变化);
++/// 败→底栏内联错误行(4s 自清),不动卡序。
++///
++/// 样式:React 内联样式 + themes.css 令牌,零字面色(壳同款;叠缝条/卡面
++/// 细则见 EntryCard)。
++import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
++import { useTranslation } from "react-i18next";
++
++import EntryCard from "./EntryCard";
++import { currentCards } from "../lib/clipboardui";
++import { confirmEntry, listClipboard, type WireEntry } from "../lib/clipboardwire";
++import { daemonDevices } from "../lib/daemon";
++import type { DeviceInfo } from "../lib/derived";
++import { deviceColorMap } from "../lib/favorites";
++
++/// 叠卡几何:后卡露 12px 底边(spec §5),最多可视 4 层(更深的盖在层下,
++/// 淡出防重复边),叠位区底部留 4 层储备。
++const PEEK_STEP = 12;
++const MAX_PEEK = 4;
++const PEEK_RESERVE = PEEK_STEP * MAX_PEEK;
++
++/// 滚轮翻一档的增量阈值(dpi/ notch 折算:一格 notch ≈100,触控板单事件
++/// 常 1-20;累计过阈翻一档并清零,动量流自然限速)。
++const WHEEL_STEP = 24;
++
++/// 窗内小 toast / 内联错误自清时长(确认成功回执短驻;错误行稍长)。
++const TOAST_TTL_MS = 2000;
++const ERR_TTL_MS = 4000;
++
++// ---------- 样式(内联 + token) ----------
++
++const rootStyle: CSSProperties = {
++  position: "relative",
++  display: "flex",
++  flexDirection: "column",
++  height: "100%",
++  minHeight: 0,
++  background: "var(--surface)",
++};
++
++const stackStyle: CSSProperties = {
++  position: "relative",
++  flex: "1 1 auto",
++  minHeight: 0,
++  margin: "12px 12px 0",
++};
++
++const cardSlotStyle: CSSProperties = {
++  position: "absolute",
++  inset: 0,
++  bottom: PEEK_RESERVE,
++  transition: "transform 150ms ease",
++};
++
++const barStyle: CSSProperties = {
++  flexShrink: 0,
++  display: "flex",
++  alignItems: "center",
++  gap: 8,
++  height: 44,
++  padding: "0 12px",
++  borderTop: "1px solid var(--hair)",
++  background: "var(--chrome)",
++};
++
++const hintStyle: CSSProperties = {
++  fontSize: 11.5,
++  color: "var(--muted)",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++  minWidth: 0,
++};
++
++const errStyle: CSSProperties = {
++  ...hintStyle,
++  color: "var(--err)",
++};
++
++const confirmBtnStyle: CSSProperties = {
++  marginLeft: "auto",
++  flexShrink: 0,
++  border: "none",
++  borderRadius: "var(--rctl)",
++  padding: "6px 20px",
++  fontSize: 12.5,
++  fontWeight: 600,
++  background: "var(--accent)",
++  color: "var(--on-accent)",
++  cursor: "pointer",
++};
++
++const centerStyle: CSSProperties = {
++  position: "absolute",
++  inset: 0,
++  display: "flex",
++  flexDirection: "column",
++  alignItems: "center",
++  justifyContent: "center",
++  gap: 10,
++  padding: 24,
++};
++
++const emptyStyle: CSSProperties = {
++  fontSize: 12.5,
++  color: "var(--muted)",
++  lineHeight: 1.9,
++  textAlign: "center",
++  maxWidth: 300,
++};
++
++const mutedTextStyle: CSSProperties = {
++  fontSize: 12.5,
++  color: "var(--muted)",
++};
++
++const retryBtnStyle: CSSProperties = {
++  border: "1px solid var(--hair)",
++  borderRadius: "var(--rctl)",
++  padding: "4px 14px",
++  fontSize: 12,
++  background: "var(--surface)",
++  color: "var(--text)",
++  cursor: "pointer",
++};
++
++const toastStyle: CSSProperties = {
++  position: "absolute",
++  bottom: 54,
++  left: "50%",
++  transform: "translateX(-50%)",
++  zIndex: 200,
++  background: "var(--toast-bg)",
++  color: "var(--toast-fg)",
++  borderRadius: 999,
++  padding: "6px 16px",
++  fontSize: 12,
++  whiteSpace: "nowrap",
++  boxShadow: "var(--shadow-toast)",
++};
++
++// ---------- 主件 ----------
++
++export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number }) {
++  const { t } = useTranslation();
++  /// 原始 entries(daemon current 投影;null=首拉中)→ 卡组客户端再投影
++  /// (currentCards 幂等,Task 14 merge 后同管道复原投影)。
++  const [entries, setEntries] = useState<WireEntry[] | null>(null);
++  const [loadFailed, setLoadFailed] = useState(false);
++  const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
++  /// 相对时间基准(装载/刷新时刻;不逐帧 Date.now,免时间戳抖动)。
++  const [now, setNow] = useState(() => Date.now());
++  const [flip, setFlip] = useState(0);
++  const [confirmBusy, setConfirmBusy] = useState(false);
++  const [toast, setToast] = useState<string | null>(null);
++  const [errLine, setErrLine] = useState<string | null>(null);
++
++  /// 首拉判位 ref:失败时无旧数据才落错误面;有旧数据静默保旧。
++  const loadedRef = useRef(false);
++  /// wheel 处理器读卡组长度用(ref 免重绑监听器)。
++  const countRef = useRef(0);
++  const stackRef = useRef<HTMLDivElement | null>(null);
++  const accRef = useRef(0);
++
++  const cards = useMemo(() => (entries != null ? currentCards(entries) : null), [entries]);
++  /// 翻面索引渲染期钳制(卡组缩水/重拉后不悬空)。
++  const idx = cards != null && cards.length > 0 ? Math.min(flip, cards.length - 1) : 0;
++  /// 卡组在场布尔(wheel 监听绑定的 effect 键;装载分支里 stackRef 尚空,
++  /// 挂载即绑会扑空,须待叠卡分支上屏后绑)。
++  const cardsPresent = cards != null;
++
++  /// 设备名/点色投影(devices 快照失败 → null,卡面回退 id/中性点)。
++  const nameById = useMemo(() => {
++    const m = new Map<string, string>();
++    for (const d of devices ?? []) m.set(d.device_id, d.name ?? d.device_id);
++    return m;
++  }, [devices]);
++  const colorById = useMemo(
++    () => (devices != null ? deviceColorMap(devices) : new Map<string, string>()),
++    [devices],
++  );
++  const badgeOf = useCallback(
++    (id: string): { name: string; color: string } => ({
++      name: nameById.get(id) ?? id,
++      color: colorById.get(id) ?? "var(--muted)",
++    }),
++    [nameById, colorById],
++  );
++
++  /// 整单重拉:entries + devices 并行(devices 失败不拖累卡组);成功清
++  /// 错误面。首拉失败落错误面(带重试钮),复拉失败保旧数据。
++  const reload = useCallback(async () => {
++    try {
++      const [page, devs] = await Promise.all([
++        listClipboard("current"),
++        daemonDevices().catch(() => null),
++      ]);
++      setDevices(devs?.devices ?? null);
++      setEntries(page.entries);
++      setNow(Date.now());
++      setLoadFailed(false);
++      loadedRef.current = true;
++    } catch {
++      if (!loadedRef.current) setLoadFailed(true);
++    }
++  }, []);
++
++  useEffect(() => {
++    void reload();
++  }, [reload, refreshKey]);
++
++  /// 卡组长度镜像(effect 同步,不在渲染期写 ref);wheel 处理器事件期读。
++  useEffect(() => {
++    countRef.current = cards?.length ?? 0;
++  }, [cards]);
++
++  /// 滚轮翻面(原生非 passive;React 根面 wheel 监听 passive 化,
++  /// preventDefault 会失效——翻面绝不滚动壳页)。增量累计过阈翻一档,
++  /// 首尾钳制;0/1 张卡不响应。仅动本地索引,零剪贴板侧效应。依赖
++  /// cardsPresent:装载/错误分支上 stackRef 为空,叠卡上屏后才绑得上。
++  useEffect(() => {
++    if (!cardsPresent) return;
++    const el = stackRef.current;
++    if (el == null) return;
++    const onWheel = (e: WheelEvent): void => {
++      const n = countRef.current;
++      if (n <= 1) return;
++      const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
++      if (d === 0) return;
++      e.preventDefault();
++      accRef.current += d;
++      if (Math.abs(accRef.current) < WHEEL_STEP) return;
++      const dir = accRef.current > 0 ? 1 : -1;
++      accRef.current = 0;
++      setFlip((i) => Math.min(n - 1, Math.max(0, i + dir)));
++    };
++    el.addEventListener("wheel", onWheel, { passive: false });
++    return () => el.removeEventListener("wheel", onWheel);
++  }, [cardsPresent]);
++
++  /// toast / 内联错误自清(短驻回执,不堆叠——单槽后到换前)。
++  useEffect(() => {
++    if (toast == null) return;
++    const h = window.setTimeout(() => setToast(null), TOAST_TTL_MS);
++    return () => window.clearTimeout(h);
++  }, [toast]);
++  useEffect(() => {
++    if (errLine == null) return;
++    const h = window.setTimeout(() => setErrLine(null), ERR_TTL_MS);
++    return () => window.clearTimeout(h);
++  }, [errLine]);
++
++  /// 确 定(置顶):在途禁用防重入;成→toast + 重拉(卡序已变)+回顶;
++  /// 败→底栏内联错误行,卡序不动。
++  const onConfirm = (): void => {
++    const e = cards?.[idx];
++    if (e == null || confirmBusy) return;
++    setConfirmBusy(true);
++    void confirmEntry(e.id)
++      .then(() => {
++        setToast(t("clipcur.confirmed"));
++        return reload();
++      })
++      .then(() => setFlip(0))
++      .catch(() => setErrLine(t("clipcur.confirmFailed")))
++      .finally(() => setConfirmBusy(false));
++  };
++
++  // ---- 分态渲染:首拉错误 / 首拉中 / 空态 / 叠卡 ----
++  if (loadFailed) {
++    return (
++      <div style={rootStyle}>
++        <div style={centerStyle}>
++          <div style={mutedTextStyle}>{t("clipcur.loadFailed")}</div>
++          <button type="button" style={retryBtnStyle} onClick={() => void reload()}>
++            {t("common.retry")}
++          </button>
++        </div>
++      </div>
++    );
++  }
++  if (cards == null) {
++    return (
++      <div style={rootStyle}>
++        <div style={centerStyle}>
++          <div style={mutedTextStyle}>{t("clipcur.loading")}</div>
++        </div>
++      </div>
++    );
++  }
++  if (cards.length === 0) {
++    return (
++      <div style={rootStyle}>
++        <div style={centerStyle}>
++          <div style={emptyStyle}>{t("clipcur.empty")}</div>
++        </div>
++      </div>
++    );
++  }
++
++  return (
++    <div style={rootStyle}>
++      <div style={stackStyle} ref={stackRef}>
++        {cards.map((e, j) => {
++          const isTop = j === idx;
++          const step = Math.min(Math.max(j - idx, 0), MAX_PEEK);
++          const badge = badgeOf(e.last_device);
++          return (
++            <div
++              key={e.id}
++              style={{
++                ...cardSlotStyle,
++                transform: `translateY(${step * PEEK_STEP}px)`,
++                zIndex: isTop ? cards.length + 1 : cards.length - j,
++                pointerEvents: isTop ? "auto" : "none",
++                opacity: j - idx > MAX_PEEK ? 0 : 1,
++              }}
++            >
++              <EntryCard entry={e} now={now} deviceName={badge.name} dotColor={badge.color} />
++            </div>
++          );
++        })}
++      </div>
++      <div style={barStyle}>
++        {errLine != null ? (
++          <span style={errStyle} role="alert">{errLine}</span>
++        ) : (
++          <span style={hintStyle}>{t("clipcur.cardHint", { count: cards.length })}</span>
++        )}
++        <button
++          type="button"
++          style={
++            confirmBusy
++              ? { ...confirmBtnStyle, opacity: 0.55, cursor: "default" }
++              : confirmBtnStyle
++          }
++          disabled={confirmBusy}
++          onClick={onConfirm}
++        >
++          {t("clipcur.confirm")}
++        </button>
++      </div>
++      {toast != null && (
++        <div role="status" style={toastStyle}>
++          {toast}
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/ui/src/clipboard/EntryCard.tsx b/ui/src/clipboard/EntryCard.tsx
+new file mode 100644
+index 0000000..57534dc
+--- /dev/null
++++ b/ui/src/clipboard/EntryCard.tsx
+@@ -0,0 +1,324 @@
++/// 剪切板条目卡面(V4-2 Task 12):当前页叠卡的单张卡(文字/文件两形态)。
++/// 头部 = 设备徽章(64 色板点 + 名)+ 相对时间 + kind/size 徽章
++/// (entrySubtitle zh 单源);文字卡 = 多行预览(list 页 4 KiB 帽截断附
++/// 省略号);文件卡 = ≤4 缩略图(懒取 getThumb,会话级缓存)+「+N」块 +
++/// 文件名行 + 总大小行;底部叠缝条 = 设备 · 相对时间 · kind 一行小字——
++/// 卡在后面时只有这 12px 底边露出(叠卡深度/位移由 CurrentPage 摆,本件
++/// 只画满幅卡面)。
++///
++/// 样式纪律沿 ClipboardWindow 壳:React 内联样式 + themes.css 令牌,零新造
++/// 字面色;缩略图 `<img src=data:image/jpeg;base64,…>`(CSP img-src data:
++/// 已放行),取失败/缺位 → 类型淡染占位方块(fileTypeTintKey →
++/// --icon-tint-* color-mix 淡底 + IcFileTyped 页形,App.css color-mix 同炉;
++/// generic 无专属 token,回退页缘色,icons.tsx TINT_FILL 同款裁定)。
++import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
++
++import { IcFileTyped, type IconTintKey } from "../components/icons";
++import { entrySubtitle, humanSize, kindText, relTime } from "../lib/clipboardui";
++import { getThumb, type WireEntry } from "../lib/clipboardwire";
++import { fileTypeTintKey, type FileTypeTintKey } from "../lib/filetype";
++
++/// 文件卡缩略图上限(spec §5「≤4 缩略图」)。
++const THUMB_MAX = 4;
++
++/// 文件名行最多点名数(超出走省略号;总数在徽章/大小行另有)。
++const NAME_PREVIEW = 3;
++
++/// tintKey → 淡染底色变量(generic/folder 无专属 --icon-tint-*,回退页缘
++/// 色——icons.tsx TINT_FILL generic 臂同源裁定;文件条目不涉 folder)。
++function tintVar(tint: FileTypeTintKey): string {
++  return tint === "generic" || tint === "folder"
++    ? "var(--icon-file-edge)"
++    : `var(--icon-tint-${tint})`;
++}
++
++// ---------- 缩略图懒取(会话级模块缓存) ----------
++
++/// 缓存(模块级,key=`${id}:${index}`):值 = dataURL 或 null(取失败)。
++/// 缩略图按 (id,index) 不可变(blob 引用计数在 daemon 侧),无失效面;
++/// 并发去重同 Promise。体量:每张几 KB base64 × 条目数×≤4,会话窗自清。
++const thumbCache = new Map<string, Promise<string | null>>();
++
++function fetchThumb(id: string, index: number): Promise<string | null> {
++  const key = `${id}:${index}`;
++  let p = thumbCache.get(key);
++  if (p == null) {
++    p = getThumb(id, index)
++      .then((r) => `data:image/jpeg;base64,${r.jpeg_b64}`)
++      .catch(() => null);
++    thumbCache.set(key, p);
++  }
++  return p;
++}
++
++/// 单格缩略图装载:挂载即取(叠卡每张 ≤4 格,窗 420px 可见面小,无需
++/// IntersectionObserver 门);迟火经 live 守卫丢弃,卸载不落态。
++function useThumb(id: string, index: number): string | null {
++  const [url, setUrl] = useState<string | null>(null);
++  useEffect(() => {
++    let live = true;
++    void fetchThumb(id, index).then((u) => {
++      if (live) setUrl(u);
++    });
++    return () => {
++      live = false;
++    };
++  }, [id, index]);
++  return url;
++}
++
++// ---------- 样式(内联 + token) ----------
++
++const cardStyle: CSSProperties = {
++  width: "100%",
++  height: "100%",
++  display: "flex",
++  flexDirection: "column",
++  background: "var(--surface)",
++  borderRadius: 10,
++  border: "1px solid var(--hair)",
++  boxShadow: "var(--shadow-card)",
++  overflow: "hidden",
++};
++
++const bodyStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minHeight: 0,
++  overflow: "hidden",
++  padding: "12px 14px 8px",
++  display: "flex",
++  flexDirection: "column",
++  gap: 8,
++};
++
++const headRowStyle: CSSProperties = {
++  display: "flex",
++  alignItems: "center",
++  gap: 6,
++  minWidth: 0,
++};
++
++const dotStyle: CSSProperties = {
++  width: 8,
++  height: 8,
++  borderRadius: "50%",
++  flexShrink: 0,
++};
++
++const deviceNameStyle: CSSProperties = {
++  fontSize: 12.5,
++  fontWeight: 600,
++  color: "var(--text)",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++  minWidth: 0,
++};
++
++const timeStyle: CSSProperties = {
++  fontSize: 11.5,
++  color: "var(--muted)",
++  marginLeft: "auto",
++  flexShrink: 0,
++};
++
++const chipStyle: CSSProperties = {
++  alignSelf: "flex-start",
++  fontSize: 11,
++  color: "var(--muted)",
++  background: "var(--sel)",
++  borderRadius: 999,
++  padding: "2px 10px",
++  maxWidth: "100%",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++};
++
++const textPreviewStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minHeight: 0,
++  margin: 0,
++  fontSize: 13,
++  lineHeight: 1.6,
++  color: "var(--text)",
++  whiteSpace: "pre-wrap",
++  wordBreak: "break-word",
++  overflow: "hidden",
++  display: "-webkit-box",
++  WebkitLineClamp: 6,
++  WebkitBoxOrient: "vertical",
++};
++
++const thumbRowStyle: CSSProperties = {
++  display: "flex",
++  gap: 8,
++  flexShrink: 0,
++  overflow: "hidden",
++};
++
++/// 格 64px:满配 5 格(4 图 +「+N」)在 420px 窗幅卡身(~366px 内容宽)
++/// 内恰可容(5×64+4×8=352);72px 会把「+N」裁出卡外。
++const tileSize = 64;
++const tileBaseStyle: CSSProperties = {
++  width: tileSize,
++  height: tileSize,
++  borderRadius: 8,
++  border: "1px solid var(--hair)",
++  overflow: "hidden",
++  display: "flex",
++  alignItems: "center",
++  justifyContent: "center",
++  flexShrink: 0,
++};
++
++const moreTileStyle: CSSProperties = {
++  ...tileBaseStyle,
++  background: "var(--rowhair)",
++  fontSize: 15,
++  fontWeight: 600,
++  color: "var(--muted)",
++};
++
++const namesLineStyle: CSSProperties = {
++  fontSize: 12,
++  color: "var(--muted)",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++  minWidth: 0,
++};
++
++const sizeLineStyle: CSSProperties = {
++  fontSize: 11.5,
++  color: "var(--muted)",
++  flexShrink: 0,
++};
++
++/// 叠缝条(卡底 12px):后面卡只露这条,一行小字「设备 · 时间 · kind」。
++const peekStyle: CSSProperties = {
++  flexShrink: 0,
++  height: 12,
++  lineHeight: "12px",
++  padding: "0 10px",
++  fontSize: 10,
++  color: "var(--muted)",
++  background: "var(--chrome)",
++  borderTop: "1px solid var(--rowhair)",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++};
++
++// ---------- 子件 ----------
++
++/// 占位方块(缩略图缺位/缺图):对应文件类型淡染底 + 角标页形。
++function TintedTile({ name }: { name: string }) {
++  const tint = fileTypeTintKey(name, false);
++  return (
++    <span
++      style={{
++        ...tileBaseStyle,
++        background: `color-mix(in srgb, ${tintVar(tint)} 10%, var(--rowhair))`,
++      }}
++      title={name}
++    >
++      <IcFileTyped tintKey={tint as IconTintKey} size={22} />
++    </span>
++  );
++}
++
++/// 单格缩略图:得图出图,缺图落类型淡染占位方块。
++function ThumbTile({ id, index, name }: { id: string; index: number; name: string }) {
++  const url = useThumb(id, index);
++  if (url != null) {
++    return (
++      <span style={{ ...tileBaseStyle, background: "var(--rowhair)" }}>
++        <img
++          src={url}
++          alt=""
++          draggable={false}
++          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
++        />
++      </span>
++    );
++  }
++  return <TintedTile name={name} />;
++}
++
++// ---------- 主件 ----------
++
++export default function EntryCard({
++  entry,
++  now,
++  deviceName,
++  dotColor,
++}: {
++  entry: WireEntry;
++  /// 相对时间基准(页面装载/刷新时刻,CurrentPage 下发;不取 Date.now()
++  /// 避免每次渲染抖动)。
++  now: number;
++  /// 设备显示名(devices 快照投影;未知设备回退 id,CurrentPage 装配)。
++  deviceName: string;
++  /// 设备徽章点色(64 色板 deviceColorMap;未知设备回退 --muted)。
++  dotColor: string;
++}) {
++  const time = relTime(entry.last_copied_ms, now);
++  const peek = `${deviceName} · ${time} · ${kindText(entry.kind)}`;
++
++  return (
++    <div style={cardStyle}>
++      <div style={bodyStyle}>
++        <div style={headRowStyle}>
++          <span style={{ ...dotStyle, background: dotColor }} aria-hidden="true" />
++          <span style={deviceNameStyle}>{deviceName}</span>
++          <span style={timeStyle}>{time}</span>
++        </div>
++        <span style={chipStyle}>{entrySubtitle(entry)}</span>
++        {entry.kind === "text" ? (
++          <p style={textPreviewStyle}>
++            {entry.text ?? ""}
++            {entry.text_truncated ? "…" : ""}
++          </p>
++        ) : (
++          <FileCardBody entry={entry} />
++        )}
++      </div>
++      <div style={peekStyle}>{peek}</div>
++    </div>
++  );
++}
++
++/// 文件卡身:≤4 缩略图(有图取图/缺图占位)++N 块 + 文件名行 + 总大小行。
++function FileCardBody({ entry }: { entry: WireEntry }) {
++  const tiles: ReactNode[] = [];
++  /// 可见格数 = 收录文件数帽 4(thumbs_n 恒 ≤ files.length——缩略图从
++  /// 收录文件生成;防御双卫:越界格按占位处理,不取不炸)。
++  const shown = Math.min(THUMB_MAX, entry.files.length);
++  for (let i = 0; i < shown; i += 1) {
++    const name = entry.files[i]?.name ?? "";
++    tiles.push(
++      i < entry.thumbs_n ? (
++        <ThumbTile key={i} id={entry.id} index={i} name={name} />
++      ) : (
++        <TintedTile key={i} name={name} />
++      ),
++    );
++  }
++  /// +N 块:总数(truncated_total 权威,缺省 thumbs_n)超出可见 4 格的
++  /// 余数——截断条目 thumbs_n 可能 ≤4 但总数上百,同样要露(spec §2 验收
++  /// 线 2b「复制 >64 个文件→卡片显截断『64/N』」的卡面落点)。
++  const total = entry.truncated_total ?? entry.thumbs_n;
++  const more = Math.max(0, total - THUMB_MAX);
++  if (more > 0) tiles.push(<span key="more" style={moreTileStyle}>{`+${more}`}</span>);
++  const names = entry.files.slice(0, NAME_PREVIEW).map((f) => f.name).join("、");
++  const namesLine =
++    names + (entry.files.length > NAME_PREVIEW || entry.truncated_total != null ? "…" : "");
++  return (
++    <>
++      <div style={thumbRowStyle}>{tiles}</div>
++      <div style={namesLineStyle}>{namesLine}</div>
++      <div style={sizeLineStyle}>{`共 ${humanSize(entry.total_size)}`}</div>
++    </>
++  );
++}
+diff --git a/ui/src/i18n/zh.json b/ui/src/i18n/zh.json
+index 8bc316a..5b8d13a 100644
+--- a/ui/src/i18n/zh.json
++++ b/ui/src/i18n/zh.json
+@@ -73,20 +73,29 @@
+     "resize": "拖动调整侧栏宽度"
+   },
+   "clipboardwin": {
+     "title": "超级剪切板",
+     "settingsHint": "设置(即将上线)",
+     "close": "关闭",
+     "tabCurrent": "当前",
+     "tabHistory": "历史",
+     "placeholder": "内容随下一任务点亮"
+   },
++  "clipcur": {
++    "cardHint": "{{count}} 张卡 · 滚轮翻面",
++    "confirm": "确 定",
++    "confirmed": "已置顶",
++    "empty": "在任意应用按 Ctrl+C,或点右上「导入系统剪切板」;开启自动捕获请点 ⚙",
++    "loading": "加载中…",
++    "loadFailed": "加载失败",
++    "confirmFailed": "确定失败"
++  },
+   "devices": {
+     "column": {
+       "name": "名称",
+       "platform": "平台",
+       "online": "在线"
+     },
+     "self": "本机",
+     "online": "在线",
+     "offline": "离线",
+     "empty": "暂无设备",
+diff --git a/ui/src/lib/clipboardui.test.ts b/ui/src/lib/clipboardui.test.ts
+new file mode 100644
+index 0000000..a8dba70
+--- /dev/null
++++ b/ui/src/lib/clipboardui.test.ts
+@@ -0,0 +1,179 @@
++/// 剪切板 UI 纯逻辑钉板(V4-2 Task 12):currentCards(每 last_device 最
++/// 新一张+整体降序+双 tie-break)/ relTime(五档边界)/ entrySubtitle
++/// (文字字数/文件个数+人读大小,截断附已收录比)/ kindText。
++/// zh 文案单源于 clipboardui.ts 本文件(filetype.ts 同款裁定);UI 只渲染。
++/// 设备徽章点色/名不在此钉:色=64 色板 deviceColorMap(favorites.test.ts
++/// 已逐字节钉),名=devices 快照投影。手法沿 clipkeys.test.ts(纯逻辑
++/// 直驱)与 clipboardwire.test.ts(钉面纪律)。
++import { describe, expect, it } from "vitest";
++
++import type { WireEntry } from "./clipboardwire";
++import {
++  currentCards,
++  entrySubtitle,
++  humanSize,
++  kindText,
++  relTime,
++} from "./clipboardui";
++
++/// 测试夹具:WireEntry 恒在字段给占位缺省,测试只关心被钉的键。
++function ent(partial: Partial<WireEntry> & Pick<WireEntry, "id" | "kind">): WireEntry {
++  return {
++    chars: 5,
++    files: [],
++    total_size: 0,
++    origin_device: "dev-a",
++    last_device: "dev-a",
++    last_copied_ms: 0,
++    thumbs_n: 0,
++    ...partial,
++  };
++}
++
++/// 本地时区构造器(测试双端都走本地分量,断言与时区无关)。
++function localMs(y: number, mo: number, d: number, h = 0, mi = 0, s = 0): number {
++  return new Date(y, mo - 1, d, h, mi, s).getTime();
++}
++
++describe("currentCards(每 last_device 最新一张,整体降序)", () => {
++  it("3 设备各 2 条 → 3 张卡,各取本设备最新且按时间降序", () => {
++    const t0 = 1_000;
++    const entries = [
++      ent({ id: "a1", kind: "text", last_device: "pc-a", last_copied_ms: t0 }),
++      ent({ id: "a2", kind: "text", last_device: "pc-a", last_copied_ms: t0 + 300 }),
++      ent({ id: "b1", kind: "text", last_device: "pc-b", last_copied_ms: t0 + 100 }),
++      ent({ id: "b2", kind: "text", last_device: "pc-b", last_copied_ms: t0 + 400 }),
++      ent({ id: "c1", kind: "text", last_device: "pc-c", last_copied_ms: t0 + 200 }),
++      ent({ id: "c2", kind: "text", last_device: "pc-c", last_copied_ms: t0 + 500 }),
++    ];
++    const cards = currentCards(entries);
++    expect(cards.map((e) => e.id)).toEqual(["c2", "b2", "a2"]);
++    expect(cards.map((e) => e.last_device)).toEqual(["pc-c", "pc-b", "pc-a"]);
++  });
++
++  it("无条目的设备不出现(只投影 entries 里在场的 last_device)", () => {
++    const entries = [
++      ent({ id: "a1", kind: "text", last_device: "pc-a", last_copied_ms: 10 }),
++      ent({ id: "b1", kind: "text", last_device: "pc-b", last_copied_ms: 20 }),
++    ];
++    const cards = currentCards(entries);
++    expect(cards).toHaveLength(2);
++    expect(new Set(cards.map((e) => e.last_device))).toEqual(new Set(["pc-a", "pc-b"]));
++  });
++
++  it("同设备同毫秒:id 升序者胜(确定性,不随入参顺序漂)", () => {
++    const entries = [
++      ent({ id: "b", kind: "text", last_device: "pc-a", last_copied_ms: 500 }),
++      ent({ id: "a", kind: "text", last_device: "pc-a", last_copied_ms: 500 }),
++    ];
++    expect(currentCards(entries).map((e) => e.id)).toEqual(["a"]);
++    // 反序入参同结果
++    expect(currentCards([...entries].reverse()).map((e) => e.id)).toEqual(["a"]);
++  });
++
++  it("跨设备整体并列:id 升序稳定次序", () => {
++    const entries = [
++      ent({ id: "z", kind: "text", last_device: "pc-z", last_copied_ms: 100 }),
++      ent({ id: "y", kind: "text", last_device: "pc-y", last_copied_ms: 100 }),
++    ];
++    expect(currentCards(entries).map((e) => e.last_device)).toEqual(["pc-y", "pc-z"]);
++  });
++
++  it("空输入 → 空卡组;纯函数不改入参", () => {
++    expect(currentCards([])).toEqual([]);
++    const entries = [ent({ id: "a1", kind: "text", last_device: "pc-a", last_copied_ms: 1 })];
++    currentCards(entries);
++    expect(entries).toHaveLength(1);
++  });
++});
++
++describe("relTime(五档:刚刚/N 分钟前/N 小时前/昨天 HH:mm/YYYY-MM-DD)", () => {
++  // now = 本地 2026-12-05 12:00:00(所有边界相对它钉)
++  const now = localMs(2026, 12, 5, 12, 0, 0);
++
++  it("刚刚:<60s(含时钟轻漂的负差)", () => {
++    expect(relTime(now - 0, now)).toBe("刚刚");
++    expect(relTime(now - 59_000, now)).toBe("刚刚");
++    expect(relTime(now + 5_000, now)).toBe("刚刚"); // 未来戳(对端时钟快)→ 刚刚
++  });
++
++  it("N 分钟前:[60s,60m),向下取整", () => {
++    expect(relTime(now - 60_000, now)).toBe("1 分钟前");
++    expect(relTime(now - 90_000, now)).toBe("1 分钟前");
++    expect(relTime(now - 120_000, now)).toBe("2 分钟前");
++    expect(relTime(now - 59 * 60_000, now)).toBe("59 分钟前");
++  });
++
++  it("N 小时前:[60m,24h),向下取整;跨午夜仍走小时档(<24h 优先)", () => {
++    expect(relTime(now - 3_600_000, now)).toBe("1 小时前");
++    expect(relTime(now - 90 * 60_000, now)).toBe("1 小时前");
++    expect(relTime(now - 23 * 3_600_000, now)).toBe("23 小时前");
++    // 23:30 复制,次日 09:00 看(9.5h):跨日但 <24h → 小时档,不跳「昨天」
++    const now2 = localMs(2026, 12, 5, 9, 0, 0);
++    const copied = localMs(2026, 12, 4, 23, 30, 0);
++    expect(relTime(copied, now2)).toBe("9 小时前");
++  });
++
++  it("昨天 HH:mm:本地日历昨天(≥24h 之外才落到本档),分钟补零", () => {
++    expect(relTime(now - 24 * 3_600_000, now)).toBe("昨天 12:00");
++    const now2 = localMs(2026, 12, 5, 10, 0, 0);
++    expect(relTime(localMs(2026, 12, 4, 9, 30, 0), now2)).toBe("昨天 09:30");
++    expect(relTime(localMs(2026, 12, 4, 9, 5, 0), now2)).toBe("昨天 09:05");
++  });
++
++  it("YYYY-MM-DD:前天及更早(补零日期)", () => {
++    expect(relTime(localMs(2026, 12, 3, 12, 0, 0), now)).toBe("2026-12-03");
++    expect(relTime(localMs(2025, 1, 5, 8, 0, 0), now)).toBe("2025-01-05");
++  });
++});
++
++describe("humanSize(B/KB/MB/GB,1024 进制,KB 起 1 位小数)", () => {
++  it("B 档整数不进位", () => {
++    expect(humanSize(0)).toBe("0 B");
++    expect(humanSize(1)).toBe("1 B");
++    expect(humanSize(1023)).toBe("1023 B");
++  });
++
++  it("KB/MB/GB 边界与 1 位小数", () => {
++    expect(humanSize(1024)).toBe("1.0 KB");
++    expect(humanSize(1536)).toBe("1.5 KB");
++    expect(humanSize(1024 * 1024)).toBe("1.0 MB");
++    expect(humanSize(1024 * 1024 * 5 + 1024 * 200)).toBe("5.2 MB");
++    expect(humanSize(1024 * 1024 * 1024)).toBe("1.0 GB");
++  });
++
++  it("GB 封顶(无 TB 档)", () => {
++    expect(humanSize(1024 ** 4)).toBe("1024.0 GB");
++  });
++});
++
++describe("entrySubtitle(卡面 kind/size 徽章文案,zh 单源)", () => {
++  it("文字条目:文字 · N 字", () => {
++    expect(entrySubtitle(ent({ id: "t", kind: "text", chars: 123 }))).toBe("文字 · 123 字");
++    expect(entrySubtitle(ent({ id: "t", kind: "text", chars: 0 }))).toBe("文字 · 0 字");
++  });
++
++  it("文件条目:N 个文件 · 人读大小", () => {
++    const files = [
++      { name: "a.png", size: 1024 },
++      { name: "b.png", size: 512 },
++    ];
++    expect(entrySubtitle(ent({ id: "f", kind: "files", files, total_size: 1536 }))).toBe(
++      "2 个文件 · 1.5 KB",
++    );
++  });
++
++  it("截断文件条目:追加(已收录 X/共 Y)(X=files.length,Y=truncated_total)", () => {
++    const files = Array.from({ length: 64 }, (_, i) => ({ name: `f${i}.txt`, size: 1 }));
++    expect(
++      entrySubtitle(ent({ id: "f", kind: "files", files, total_size: 1048576, truncated_total: 100 })),
++    ).toBe("64 个文件 · 1.0 MB(已收录 64/共 100)");
++  });
++});
++
++describe("kindText(叠缝小字 kind 词,zh 单源)", () => {
++  it("text→文字 / files→文件", () => {
++    expect(kindText("text")).toBe("文字");
++    expect(kindText("files")).toBe("文件");
++  });
++});
+diff --git a/ui/src/lib/clipboardui.ts b/ui/src/lib/clipboardui.ts
+new file mode 100644
+index 0000000..ed52796
+--- /dev/null
++++ b/ui/src/lib/clipboardui.ts
+@@ -0,0 +1,101 @@
++/// 剪切板 UI 纯逻辑(V4-2 Task 12):当前页叠卡的全部派生面收口在此,
++/// UI(CurrentPage/EntryCard)只渲染不派生。zh 文案单源于本文件
++/// (filetype.ts 同款裁定:纯函数直接出 zh,单测钉死),组件级按钮/提示
++/// 文案仍走 i18n。设备徽章点色/名不走本文件:点色=产品钦定 64 色板
++/// (lib/favorites.ts deviceColorMap,spec §13.4),名=devices 快照,
++/// 由 CurrentPage 装配后下发。
++import type { WireEntry } from "./clipboardwire";
++
++// ---------- 当前页叠卡投影 ----------
++
++/// 当前页卡片(spec §5):每 `last_device` 取 `last_copied_ms` 最新一条
++/// =一张卡;整体按该时间降序(最新设备卡在最上)。并列裁决双 tie-break:
++/// - 同设备并列: id 升序者胜(确定性,不随入参顺序漂);
++/// - 跨设备整体并列: id 升序稳定次序。
++/// 零条目设备不出现(投影只看 entries 在场的 last_device)。
++export function currentCards(entries: WireEntry[]): WireEntry[] {
++  const best = new Map<string, WireEntry>();
++  for (const e of entries) {
++    const cur = best.get(e.last_device);
++    if (
++      cur == null ||
++      e.last_copied_ms > cur.last_copied_ms ||
++      (e.last_copied_ms === cur.last_copied_ms && e.id < cur.id)
++    ) {
++      best.set(e.last_device, e);
++    }
++  }
++  return [...best.values()].sort(
++    (a, b) => b.last_copied_ms - a.last_copied_ms || (a.id < b.id ? -1 : 1),
++  );
++}
++
++// ---------- 相对时间(五档) ----------
++
++const MIN_MS = 60_000;
++const HOUR_MS = 3_600_000;
++const DAY_MS = 86_400_000;
++
++/// 两位补零(HH:mm / YYYY-MM-DD 拼装共用)。
++function pad2(n: number): string {
++  return n < 10 ? `0${n}` : String(n);
++}
++
++/// 相对时间五档(spec §5 底缝小字):
++/// - <60s → 「刚刚」(负差=对端时钟轻漂,同档不炸);
++/// - [60s,60m) → 「N 分钟前」(向下取整);
++/// - [60m,24h) → 「N 小时前」(跨午夜不跳档——小时差优先于日历);
++/// - 本地日历昨天 → 「昨天 HH:mm」;
++/// - 更早 → 「YYYY-MM-DD」(本地时区,补零)。
++export function relTime(ms: number, now: number): string {
++  const diff = now - ms;
++  if (diff < MIN_MS) return "刚刚";
++  if (diff < HOUR_MS) return `${Math.floor(diff / MIN_MS)} 分钟前`;
++  if (diff < DAY_MS) return `${Math.floor(diff / HOUR_MS)} 小时前`;
++  const d = new Date(ms);
++  const yesterday = new Date(now - DAY_MS);
++  if (
++    d.getFullYear() === yesterday.getFullYear() &&
++    d.getMonth() === yesterday.getMonth() &&
++    d.getDate() === yesterday.getDate()
++  ) {
++    return `昨天 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
++  }
++  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
++}
++
++// ---------- 人读大小 ----------
++
++/// B/KB/MB/GB(1024 进制,KB 起保留 1 位小数;无 TB 档,GB 封顶——
++/// 剪切板条目粒度用不到,封顶值照读)。单测钉 1024 边界。
++export function humanSize(bytes: number): string {
++  if (bytes < 1024) return `${bytes} B`;
++  const units = ["KB", "MB", "GB"] as const;
++  let v = bytes;
++  let i = 0;
++  do {
++    v /= 1024;
++    i += 1;
++  } while (v >= 1024 && i < units.length);
++  return `${v.toFixed(1)} ${units[i - 1]}`;
++}
++
++// ---------- 卡面徽章与叠缝小字 ----------
++
++/// kind 词(叠缝小字「设备 · 时间 · kind」用):text→文字 / files→文件。
++export function kindText(kind: WireEntry["kind"]): string {
++  return kind === "text" ? "文字" : "文件";
++}
++
++/// 卡面 kind/size 徽章(zh 单源,单测钉死):
++/// - 文字: 「文字 · N 字」(chars 为 daemon 权威计数);
++/// - 文件: 「N 个文件 · 人读大小」;截断条目(truncated_total 在场)
++///   追加「(已收录 X/共 Y)」——X=收录面 files.length,Y=真实总数。
++export function entrySubtitle(e: WireEntry): string {
++  if (e.kind === "text") return `文字 · ${e.chars} 字`;
++  const base = `${e.files.length} 个文件 · ${humanSize(e.total_size)}`;
++  if (e.truncated_total != null) {
++    return `${base}(已收录 ${e.files.length}/共 ${e.truncated_total})`;
++  }
++  return base;
++}

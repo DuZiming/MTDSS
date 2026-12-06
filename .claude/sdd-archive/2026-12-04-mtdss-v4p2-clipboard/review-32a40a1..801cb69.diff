@@ -1,0 +1,1429 @@
+# Review package: 32a40a1..801cb69
+
+## Commits
+801cb69 feat(v4p2): 文件延迟渲染拉取链(origin_device 指向/看门狗/失败 toast)+note_copy 挂壳
+
+## Files changed
+ crates/daemon/src/api.rs                    |  71 ++++-
+ crates/daemon/src/clipboard/capture.rs      |  17 +-
+ crates/daemon/src/clipboard/mod.rs          |  25 +-
+ crates/daemon/src/clipboard/render.rs       | 414 ++++++++++++++++++++++++++++
+ crates/daemon/src/clipwin.rs                | 154 +++++++++--
+ crates/daemon/src/lib.rs                    |  24 ++
+ crates/daemon/tests/clipboard_render_e2e.rs | 392 ++++++++++++++++++++++++++
+ 7 files changed, 1060 insertions(+), 37 deletions(-)
+
+## Diff
+diff --git a/crates/daemon/src/api.rs b/crates/daemon/src/api.rs
+index 7952644..f46cd9a 100644
+--- a/crates/daemon/src/api.rs
++++ b/crates/daemon/src/api.rs
+@@ -30,37 +30,38 @@
+ //! 为预览回环面(V4-1 T4):文件标识换短时回环句柄 + 127.0.0.1 口凭据
+ //! (仅本机 UI 消费;handle 引用计数/60s 空闲兜底回收,见 preview::handles);
+ //! `clipboard.*` 为超级剪切板面(V4-2 T7 起七臂,T8 评审裁定加 **get**
+ //! 臂):list(双页投影/过滤/分页;**text 预览帽**——4 KiB 字节面字符边
+ //! 界切,截断附 `text_truncated:true`)/get(条目全文 JSON——text 完整
+ //! 无帽,文件条目 files 全列 ≤64;UI 展开行经本臂取全文)/thumb(b64)
+ //! /confirm(确定=粘贴+置顶:翻 last_* max-wins + 对端
+ //! 增量推 + event.clipboard_changed;粘贴动作沿 clipwin 命令缝
+ //! clipboard::cmd,Task 9 消费)/delete(墓碑+广播)/import(pending 形态,
+ //! 真读取 Task 9 接线)/capture_get|set(自动捕获开关,settings 默认关,
+-//! 开关沿命令缝通知 clipwin);
++//! 开关沿命令缝通知 clipwin)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式
++//! 记条 + 挂延迟渲染壳,origin_device=坐标设备);
+ //! 未知方法回
+ //! -32601。错误码约定:-32602 参数缺失/
+ //! 非法;1 业务失败(验证码错误、服务器拒绝、传输失败报告、远端浏览/操作
+ //! 失败、跨设备拒绝、transfer.* 语义校验[策略超限/dir 非法/任务不存在或
+ //! 已终态]等),message 携带上下文;2 发送互斥占用(仅遗留 send);3 对端
+ //! 离线(list/stat/delete/move/copy,目录快照 online=false 或信令未就绪;
+ //! transfer.clear 的对端残留清理同此码位)。
+ //! 事件:send 的进度逐行广播 `event.send_log`;作业的状态翻转(即发)与
+ //! 节流进度(≥400ms)广播 `event.transfer`;登录/登出翻转成功后由 state
+ //! 层广播 `event.login {"logged_in":bool}`(登出幂等成功亦发,UI 据此全量
+ //! 刷新/回引导态)。
+ 
+ use mtdss_ipc::{Dispatcher, EventFrame, RpcError};
+ use serde_json::{json, Value};
+ use std::future::Future;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::pin::Pin;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use crate::ctrl::{CtrlErr, CtrlPool};
+ use crate::hub::RESUME_PROBE_STALE;
+ use crate::jobs::check_policy_limits;
+ use crate::session::Session;
+ use crate::settings::Settings;
+ use crate::state::{DaemonState, DEVICES_MEMO_TTL, PendingLogin};
+@@ -175,20 +176,21 @@ impl Dispatcher for ApiDispatcher {
+                 "preview_open" => preview_open(&state, params).await,
+                 "preview_close" => preview_close(&state, params).await,
+                 "clipboard.list" => clipboard_list(&state, params).await,
+                 "clipboard.get" => clipboard_get(&state, params).await,
+                 "clipboard.thumb" => clipboard_thumb(&state, params).await,
+                 "clipboard.confirm" => clipboard_confirm(&state, params).await,
+                 "clipboard.delete" => clipboard_delete(&state, params).await,
+                 "clipboard.import" => clipboard_import(&state).await,
+                 "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
+                 "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
++                "clipboard.note_copy" => clipboard_note_copy(&state, params).await,
+                 other => Err(RpcError {
+                     code: ERR_METHOD_NOT_FOUND,
+                     message: format!("method not found: {other}"),
+                     data: None,
+                 }),
+             }
+         })
+     }
+ }
+ 
+@@ -2424,20 +2426,85 @@ async fn clipboard_import(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
+     state.clip_cmd_send(ClipCmd::CaptureNow);
+     Ok(json!({ "entry_id": Value::Null, "pending": true }))
+ }
+ 
+ /// `clipboard.capture_get {}` → `{enabled}`(settings 权威;spec §1#12
+ /// 默认关)。
+ fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
+     json!({ "enabled": state.clipboard_capture() })
+ }
+ 
++/// `clipboard.note_copy {device, paths}` → `{ok:true}`(V4-2 T10,in-Synshu
++/// Ctrl+C 的显式记条面;spec §3 的「同时记一条文件条目(显式插入,不走
++/// 捕获)且写延迟渲染壳」——与超级剪切板共用同一条延迟渲染+下载链)。
++/// 本臂也是 e2e 造远端 origin 条目的注入面(不经 Explorer)。
++///
++/// - **origin_device = device(路径坐标系设备,spec §1#10 不可变)**:
++///   paths 是 device 盘上的绝对路径,条目的拉取链永远指回该坐标系;
++/// - 本机源(device == 自己):`build_files_entry`——存在性过滤(缺席/
++///   目录剔除)+ 本机缩略图;剔空(全缺席)→ ERR_BUSINESS;
++/// - 远端源:`remote_thumbs` 尽力拉对端缩略图(离线/源端提不出 = 空表,
++///   合法降级不拦记条)+ 合成文件 meta(size/mtime 恒 0 =「不可得」
++///   proto 口径;拉取坐标以 path 为准,字节面在下载时核对)→ 纯核心
++///   `build_files_entry_with_thumbs`,时刻面由本臂补(核心拆分裁定,
++///   capture.rs 注);
++/// - 入库 + 变更三连(note_dirty→broadcast→emit,confirm 臂同形)+
++///   `SetDeferredFiles` 挂壳(壳即时可粘:in-Synshu 复制 → Explorer
++///   粘贴转正面,spec §1#4;无 clipwin 在场时命令缓冲/满弃,无害)。
++async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
++    let device = need_str(&params, "device")?;
++    let paths = need_str_array(&params, "paths")?;
++    let store = state.clipboard();
++    let now = clipboard_now_ms();
++    let self_device = state.self_device_id().unwrap_or_default();
++    let pathbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
++    let entry = if device == self_device {
++        crate::clipboard::capture::build_files_entry(&store, &device, &pathbufs, now)
++    } else {
++        let thumbs = crate::clipboard::capture::remote_thumbs(state, &device, &pathbufs).await;
++        let files_meta: Vec<crate::clipboard::ClipFile> = paths
++            .iter()
++            .map(|p| crate::clipboard::ClipFile {
++                path: p.clone(),
++                name: Path::new(p)
++                    .file_name()
++                    .map(|n| n.to_string_lossy().into_owned())
++                    .unwrap_or_default(),
++                // 远端无 stat 面:恒 0 =「不可得」proto 口径(capture.rs
++                // remote_thumbs 注同源);total_size 随之为 0。
++                size: 0,
++                mtime: 0,
++            })
++            .collect();
++        let mut e =
++            crate::clipboard::capture::build_files_entry_with_thumbs(&store, &device, files_meta, thumbs);
++        // 时刻面归调用方(核心拆分裁定,capture.rs 注);last_device = 本机
++        // (复制动作发生地,confirm 臂同口径——origin 保持坐标系设备不动,
++        // spec §1#10;id 不含 last_*,同集合跨端折叠仍单条,max-wins 记
++        // 「谁最近复制」)。
++        e.last_copied_ms = now;
++        e.origin_ms = now;
++        e.last_device = self_device;
++        Some(e)
++    };
++    let entry = entry.ok_or_else(|| RpcError {
++        code: ERR_BUSINESS,
++        message: "无可收录文件(路径全部缺席或为目录,或为空表)".to_string(),
++        data: None,
++    })?;
++    let id = entry.id.clone();
++    store.upsert(&entry);
++    clip_notify_changed(state, &id);
++    state.clip_cmd_send(ClipCmd::SetDeferredFiles { entry_id: id });
++    Ok(json!({ "ok": true }))
++}
++
+ /// `clipboard.capture_set {enabled}` → `{ok:true}`(落 settings 持久化,
+ /// 开关沿命令缝通知 clipwin 挂/摘 WM_CLIPBOARDUPDATE 监听——持久化失败
+ /// 即不发,开关与监听不劈叉)。
+ async fn clipboard_capture_set(
+     state: &Arc<DaemonState>,
+     params: Value,
+ ) -> Result<Value, RpcError> {
+     let enabled = need_bool(&params, "enabled")?;
+     state
+         .set_clipboard_capture(enabled)
+diff --git a/crates/daemon/src/clipboard/capture.rs b/crates/daemon/src/clipboard/capture.rs
+index cb05176..c17c5bb 100644
+--- a/crates/daemon/src/clipboard/capture.rs
++++ b/crates/daemon/src/clipboard/capture.rs
+@@ -3,25 +3,25 @@
+ //! 三个入口(语义 brief 钉死):
+ //! - [`build_text_entry`]:文字条目。超 [`TEXT_CAPTURE_CAP`] 拒收(恰 1 MiB
+ //!   收;字节面比较);chars = UTF-16 码元数(Windows 剪切板语义,非
+ //!   `chars().count()`);total_size = UTF-8 字节长。
+ //! - [`build_files_entry`]:文件条目本机源(CF_HDROP 路径表)。存在性过滤
+ //!   (metadata ok 且 is_file;**目录剔除**——CF_HDROP 可携文件夹,本波只
+ //!   收文件,文件夹复制留待后续任务),剔空 None;先按 path 排序规范化
+ //!   再截 [`FILES_PER_ENTRY_CAP`] 帽(id 稳定面,store 边界同口径);截断
+ //!   时 `truncated_total = Some(post-filter 真实总数)`;前 ≤
+ //!   [`THUMBS_PER_ENTRY`] 张图片类文件(扩展名表)生缩略图。
+-//! - [`remote_thumbs`]:in-Synshu 远端复制(Task 10 接线)的对端缩略图拉
+-//!   取——镜像 preview 的 ThumbRequest 发起缝
++//! - [`remote_thumbs`]:in-Synshu 远端复制(Task 10 note_copy 接线)的对
++//!   端缩略图拉取——镜像 preview 的 ThumbRequest 发起缝
+ //!   ([`CtrlPool::preview_thumb`](crate::ctrl::CtrlPool::preview_thumb)),
+-//!   至多 4 路径,错误/空字节跳过该张(少于 4 张合法);纯传输面,零
+-//!   store 写。
++//!   图片类扩展名过滤后至多 4 路径,错误/空字节跳过该张(少于 4 张合法);
++//!   纯传输面,零 store 写。
+ //!
+ //! ## 缩略图预算(by construction,不靠运气)
+ //!
+ //! 单张恒 ≤[`THUMB_MAX_BYTES`],收口在 [`budget_thumb`]/[`encode_budgeted`]:
+ //! - 帽内字节**原样过**(零重编,字节保真——对端/Shell 产物不劣化);
+ //! - 超帽:解码 → 预缩到 [`THUMB_WIDTH`] 宽内 → 质量步降重编码(q=85 起,
+ //!   每轮 −10,地板 40;q=40 仍超 → 0.75× 降采样后从 85 重启;尺寸地板
+ //!   16px,再不可压 = 弃该张 None)。每轮产出一检查一,循环必有界(尺寸
+ //!   严格递减),输出超帽的字节**不可能**离开本函数。
+ //!
+@@ -163,29 +163,32 @@ pub(crate) fn build_files_entry_with_thumbs(
+         total_size,
+         origin_device: origin_device.to_string(),
+         last_device: origin_device.to_string(),
+         // 时刻面与截断面由调用方补(包装);直驱方(Task 10)同规。
+         last_copied_ms: 0,
+         origin_ms: 0,
+         truncated_total: None,
+     }
+ }
+ 
+-/// 远端缩略图拉取(Task 10 接线;见模块注):前 [`THUMBS_PER_ENTRY`] 路
+-/// 径逐张走 ThumbRequest;错误/空字节跳过。预算不在此(核心收口)。
++/// 远端缩略图拉取(Task 10 note_copy 臂接线;见模块注):**图片类扩展
++/// 名过滤后**取输入序前 [`THUMBS_PER_ENTRY`] 路(本机臂 [`pick_thumb_paths`]
++/// 同一来源同语义——T8 评审携带修复,T10 落地:此前无过滤直取前 4,文本
++/// 等非图路径会占满请求名额)逐张走 ThumbRequest;错误/空字节跳过。预算
++/// 不在此(核心收口)。
+ pub(crate) async fn remote_thumbs(
+     state: &Arc<DaemonState>,
+     device: &str,
+     paths: &[PathBuf],
+ ) -> Vec<Vec<u8>> {
+     let mut out = Vec::new();
+-    for p in paths.iter().take(THUMBS_PER_ENTRY) {
++    for p in pick_thumb_paths(paths) {
+         // mtime/size 恒 0 =「不可得」proto 口径(路径表入参无元数据;源端
+         // thumb 应答不做声明 size 核对,键面一致性归 0 值稳定键)。
+         let req = mtdss_proto::ctrl::ThumbRequest {
+             path: p.to_string_lossy().into_owned(),
+             mtime: 0,
+             size: 0,
+             width: THUMB_WIDTH,
+         };
+         match state.ctrl().preview_thumb(state, device, req).await {
+             Ok(r) if !r.jpeg.is_empty() => out.push(r.jpeg),
+diff --git a/crates/daemon/src/clipboard/mod.rs b/crates/daemon/src/clipboard/mod.rs
+index 39785ff..c87816a 100644
+--- a/crates/daemon/src/clipboard/mod.rs
++++ b/crates/daemon/src/clipboard/mod.rs
+@@ -1,60 +1,69 @@
+ //! 剪切板(V4-2 超级剪切板):条目模型、合并规则与本地存储。
+ //!
+-//! 本模块汇出六面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
++//! 本模块汇出八面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
+ //! 转换、常量)、[`merge`](T4:合并规则/轮换/digest 折叠哈希)、[`store`]
+ //! (T3:内存权威 + 250ms 去抖原子写 + 轮换/保险丝 + blob)、[`serve`]
+ //! (T5:ctrl 响应端三臂 digest/push 单帧、fetch 流式,serve 双缝链头)、
+ //! [`sync`](T6:发起端同步 actor——连接即对账/在线增量广播/旧端跳过)、
+ //! [`cmd`](T7:clipwin 命令缝与变更事件)、[`capture`](T8:捕获构建纯
+-//! 核心——上限/缩略图预算/远端缩略图拉取)。
++//! 核心——上限/缩略图预算/远端缩略图拉取)、[`render`](T10:延迟渲染
++//! 决策与拉取执行——render_plan/build_hdrop_bytes/execute_pull)。
+ //!
+ //! **豁免注**:T2/T3 的模块级 `#[allow(dead_code)]`(model/store)已随
+ //! T8 捕获面接线摘除——model 的捕获上限、id 哈希与 store 的 put_thumb
+-//! 自 T8 起有 crate 消费点;`capture` 自身仍带豁免(接线面挂线于 T9
+-//! clipwin 与 T10 远端复制,到任务即摘)。
++//! 自 T8 起有 crate 消费点;`capture` 的豁免亦随 T10 note_copy 臂接线
++//! 摘除(remote_thumbs/核心自此有真实消费面)。
+ 
+ pub(crate) mod merge;
+ // model 消费面已齐(T5 proto 转换 + T7 api/id 缝 + T8 捕获上限与 id 哈希
+ // )——T3 挂的模块级豁免摘除。
+ pub(crate) mod model;
+ // store 消费面已齐(T5/T6/T7 + T8 capture 的 put_thumb)——豁免摘除。
+ pub(crate) mod store;
+ /// ctrl 响应端三臂(V4-2 T5):serve 双缝统一链头,语义见 [`serve`]。
+ pub(crate) mod serve;
+ /// 发起端同步 actor(V4-2 T6):连接即对账/在线增量/旧端跳过,语义见
+ /// [`sync`]。
+ pub(crate) mod sync;
+ /// 命令通道缝与变更事件(V4-2 T7):ClipCmd 类型、通道常量与
+ /// event.clipboard_changed 唯一发射点,语义见 [`cmd`]。
+ pub(crate) mod cmd;
+ /// 捕获构建纯核心(V4-2 T8):文字/文件条目构建、缩略图预算与远端缩略
+-/// 图拉取,语义见 [`capture`]。接线面挂线于 T9(clipwin 读现行剪切板 →
+-/// build_*)与 T10(in-Synshu 远端复制 → remote_thumbs/core)——接线前
+-/// 暂宽 dead_code,消费即摘。
+-#[allow(dead_code)]
++/// 图拉取,语义见 [`capture`]。消费面已齐(T9 clipwin 的 build_*;T10
++/// note_copy 臂的 remote_thumbs/build_files_entry_with_thumbs)——豁免摘除。
+ pub(crate) mod capture;
++/// 延迟渲染决策与拉取执行核心(V4-2 T10):决策纯函数 render_plan、
++/// CF_HDROP 字节装配 build_hdrop_bytes、计划执行 execute_pull(缓存快
++/// 路径 + 下载看门狗),语义见 [`render`]。消费面 = clipwin 泵臂
++/// (WM_RENDERFORMAT)与 lib.rs doc(hidden) 直驱缝(e2e)。
++pub(crate) mod render;
+ 
+ // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
+ // 与存储常量。
+ pub(crate) use model::{
+     ClipEntry, ClipFile, ClipTomb, ThumbRef, HISTORY_KEEP, HISTORY_TTL_MS, STORE_FUSE_BYTES,
+     TOMB_TTL_MS, WRITE_DEBOUNCE_MS,
+ };
+ pub(crate) use store::ClipboardStore;
+ 
+ // 已接线(T6 ctrl.rs 连接钩点消费面):sync actor 的对账入口。
+ pub(crate) use sync::on_peer_ready;
+ 
+ // 已接线(T5 serve 的线上形态转换):serve.rs 为 crate 内唯一消费面。
+ pub(crate) use model::{from_proto, to_proto};
+ 
+ // 已接线(T7 api 七臂 + state 通道缝):命令类型与事件发射点(事件名
+ // 常量 cmd 内自消费,不外借)。
+ pub(crate) use cmd::{emit_changed, ClipCmd, CLIP_CMD_CAP};
+ 
++// 已接线(T10 clipwin 泵臂 + lib.rs doc(hidden) 直驱缝):延迟渲染决策/
++// 装配/缓存根名三面(execute_pull 经 render 模块路径直调——签名含
++// Arc<DaemonState>,经模块路径消歧)。
++pub(crate) use render::{build_hdrop_bytes, render_plan, CLIP_CACHE_DIRNAME};
++
+ // 已接线(T8 capture 消费的上限与 id 哈希;text_entry_id 另有 T5 lib.rs
+ // 注入缝)。
+ pub(crate) use model::{
+     files_entry_id, text_entry_id, FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES,
+     THUMB_WIDTH, THUMBS_PER_ENTRY,
+ };
+diff --git a/crates/daemon/src/clipboard/render.rs b/crates/daemon/src/clipboard/render.rs
+new file mode 100644
+index 0000000..d7a738c
+--- /dev/null
++++ b/crates/daemon/src/clipboard/render.rs
+@@ -0,0 +1,414 @@
++//! 延迟渲染决策与拉取执行核心(V4-2 T10)。
++//!
++//! 模块三面,**全部与消息窗无关**(控制器钉死的可测形态:决策 + 执行不
++//! 依赖 clipwin——泵臂与 e2e 同体驱动):
++//! - [`render_plan`]:决策纯函数(条目 → 渲染计划;Review Focus 1 的决策
++//!   面),origin_device 指向不可变(spec §1#10:拉取目标 = 路径坐标系
++//!   设备,无 peer-cache 回退);
++//! - [`build_hdrop_bytes`]:CF_HDROP 字节装配纯函数(DROPFILES 头 + 双 NUL
++//!   终结宽路径表;与 clipwin 的 [`parse_hdrop_wide`] 纯缝互为往返,
++//!   roundtrip 测试钉死字节面);
++//! - [`execute_pull`]:计划执行(async):Local 臂存在性过滤 / Pull 臂缓存
++//!   快路径 + start_download + 看门狗 wait;失败臂原样上抛 reason 文案。
++//!
++//! ## 线程桥接(clipwin 泵臂的绑定形态,控制器 pinned)
++//!
++//! WM_RENDERFORMAT 在**泵线程**同步处理(剪贴板线程亲和:SetClipboardData
++//! 必须在属主窗线程应答)。泵线程是纯 std 线程,异步拉取经 PumpCtx 持有的
++//! daemon 运行时句柄 `block_on` 驱动 [`execute_pull`](多线程运行时句柄可
++//! 从任意外部线程 block_on,T9 通知桥同句柄);看门狗 [`RENDER_WATCHDOG`]
++//! 在 [`execute_pull`] 的 Pull 臂内收口(`timeout` 包住 jobs wait),泵臂
++//! 最坏 10 分钟解锁——失败/超时臂渲染空 HDROP + `notify_one` toast,永不
++//! 让粘贴端悬挂。
++//!
++//! ## 幂等重贴(缓存快路径)
++//!
++//! WM_RENDERFORMAT 可对同一次壳声明多次到达(Explorer 每格式查询一次),
++//! 重渲染不得重复下载:Pull 臂先查 [`cache_hit`](dest_dir 下**全部**条目
++//! 文件名在场才命中——全量判定防半拉误判:上次下载半途而废只落了部分文
++//! 件,逐个判定会假命中,漏一即不命中照走重拉)。命中即以缓存路径直接
++//! 装配 HDROP,零网络。
++//!
++//! ## 字面量同步纪律
++//!
++//! [`CLIP_CACHE_DIRNAME`] 与 clipboard::store 的私有 `CLIP_CACHE_DIR` 是
++//! 同一目录的两处拼写(本任务文件清单钉死不改 store.rs):改一处必须同步
++//! 另一处,两处注释互指。
++
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::Duration;
++
++use mtdss_core::transport::intake::TransferPolicy;
++
++use crate::clipboard::ClipEntry;
++use crate::state::DaemonState;
++
++/// clip-cache 根目录名(条目子目录 = `{home}/clip-cache/<entry_id>/`;
++/// 与 clipboard::store 私有 `CLIP_CACHE_DIR` 同一目录,字面量同步纪律见
++/// 模块注)。
++pub(crate) const CLIP_CACHE_DIRNAME: &str = "clip-cache";
++
++/// 渲染看门狗(brief 钉死 10 分钟):Pull 臂 jobs wait 的超时上界——超时
++/// 即尽力取消作业(不留僵尸下载)并携文案失败,泵臂渲染空表 + toast。
++pub(crate) const RENDER_WATCHDOG: Duration = Duration::from_secs(10 * 60);
++
++/// 渲染计划(决策纯函数产物;执行面按臂分派)。
++#[derive(Debug)]
++pub(crate) enum RenderPlan {
++    /// 本机源(origin_device == 本机):条目文件路径原表。存在性**不在决策
++    /// 面复核**(决策纯函数不碰盘);执行臂过滤后装配,全缺即失败(brief
++    /// 两案取「filter + Fail」,裁定注见 [`execute_pull`] Local 臂)。
++    Local {
++        paths: Vec<PathBuf>,
++    },
++    /// 远端源:向 origin_device 经既有下载引擎拉到本机缓存目录
++    /// (任务卡可见进度,spec §4「拉取=download 作业」)。
++    Pull {
++        device: String,
++        paths: Vec<PathBuf>,
++        dest_dir: PathBuf,
++    },
++    /// 渲染失败(文字条目/文件表空);reason 随执行臂上抛(空表 + toast
++    /// 的文案来源)。
++    Fail {
++        reason: String,
++    },
++}
++
++/// 渲染决策(纯函数,不碰盘不碰网):
++/// - 文字条目 / 文件表空 → Fail(无可渲染物);
++/// - origin_device == self_device → Local(全部文件路径;执行臂做存在性
++///   过滤,plan 面不复制过滤职责);
++/// - 其余(远端)→ Pull:device = origin_device(路径坐标系,不可变),
++///   dest = cache_root/<entry.id>(cache_root = `{home}/clip-cache`,由
++///   调用方拼根,本函数只落条目子目录)。
++pub(crate) fn render_plan(entry: &ClipEntry, self_device: &str, cache_root: &Path) -> RenderPlan {
++    // 决策面不碰盘:文字条目/空文件表在数据面即可判 Fail(理由文案随
++    // 执行臂上抛,泵臂转 toast)。
++    if !entry.is_files || entry.files.is_empty() {
++        return RenderPlan::Fail {
++            reason: "条目无可渲染文件".into(),
++        };
++    }
++    let paths: Vec<PathBuf> = entry.files.iter().map(|f| PathBuf::from(&f.path)).collect();
++    if entry.origin_device == self_device {
++        return RenderPlan::Local { paths };
++    }
++    RenderPlan::Pull {
++        device: entry.origin_device.clone(),
++        paths,
++        dest_dir: cache_root.join(&entry.id),
++    }
++}
++
++/// 缓存快路径判定(幂等重贴,模块注):`dest_dir` 下**全部**名字都在场
++/// 且为普通文件才命中,返回按入参序拼好的落盘路径表;任一缺席/是目录/
++/// stat 失败即 None(照走重拉)。空名表恒 None(无可判定物)。
++pub(crate) fn cache_hit(dest_dir: &Path, names: &[String]) -> Option<Vec<PathBuf>> {
++    if names.is_empty() {
++        return None;
++    }
++    let mut out = Vec::with_capacity(names.len());
++    for name in names {
++        let p = dest_dir.join(name);
++        match std::fs::metadata(&p) {
++            Ok(m) if m.is_file() => out.push(p),
++            _ => return None, // 缺席/目录/stat 失败:任一即不命中(全量判定)
++        }
++    }
++    Some(out)
++}
++
++/// CF_HDROP 字节装配(DROPFILES 头 + DOUBLE_NULL_TERMINATED 宽路径表;与
++/// clipwin 的 `parse_hdrop_wide` 互为往返)。DROPFILES 布局手工铺**便携
++/// 面**(windows-sys 仅 Windows 依赖图内,本模块全平台编译):
++/// `{pFiles: u32, pt: {x,y}: i32×2, fNC: u32, fWide: u32}` 恒 20 字节,
++/// 宽表自 20 起(u16 偶对齐成立)。路径按 UTF-16 逐段 NUL 分隔,表尾双
++/// NUL 终结(末段自带的 NUL + 补一粒空段)。**空表输入 = 仅头 + 终结**
++/// (合法空 HDROP——失败臂「渲染空表」的载体:对端粘贴得零文件而非坏
++/// 句柄)。
++pub(crate) fn build_hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
++    // DROPFILES 头布局(DWORD×5 = 20 字节;windows-sys 的 DROPFILES 仅
++    // Windows 依赖图内,手工铺保全平台编译——windows 门内测试另与真实
++    // size_of 对拍,漂移即显形):
++    // pFiles=20 | pt.x=0 | pt.y=0 | fNC=0 | fWide=1,随后宽表。
++    const HEADER_BYTES: usize = 20;
++    let mut wide: Vec<u16> = Vec::new();
++    for p in paths {
++        wide.extend(p.as_os_str().to_string_lossy().encode_utf16());
++        wide.push(0); // 段 NUL
++    }
++    if paths.is_empty() {
++        wide.push(0); // 空表补足规范形:空串段 + 终结 = 双 NUL(非空表末段
++                      // 自带 NUL,下方终结一粒即成双)
++    }
++    wide.push(0); // 表终结(双 NUL 的末粒:空段即终结,与 parse_hdrop_wide 同口径)
++    let mut out = Vec::with_capacity(HEADER_BYTES + wide.len() * 2);
++    out.extend_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
++    out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
++    out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
++    out.extend_from_slice(&0u32.to_le_bytes()); // fNC
++    out.extend_from_slice(&1u32.to_le_bytes()); // fWide = 宽字符表
++    for unit in &wide {
++        out.extend_from_slice(&unit.to_le_bytes());
++    }
++    out
++}
++
++/// 计划执行(决策 → 落盘路径表的整链;clipwin 泵臂经 block_on 驱动、
++/// e2e 经 lib.rs doc(hidden) 直驱面驱动,同体):
++/// - Fail:reason 原样上抛;
++/// - Local:存在性过滤(brief 两案裁定:filter + 全缺 Fail——交出的
++///   HDROP 全部指向在场文件,不产「Explorer 点开报缺失」的表项;部分缺
++///   照交在场子集,残缺可见性归 store 的文件表本身);
++/// - Pull:缓存快路径(cache_hit)→ 未命中 `start_download`(默认策略
++///   空表 = 引擎按收件记录去重/续传,cut=false = 粘贴语义是复制,spec
++///   §4)→ 看门狗 [`RENDER_WATCHDOG`] 包 `jobs().wait` → done 落定后以
++///   dest_dir 下条目文件名装配路径表(全量在场复核,缺一即失败——下载
++///   引擎报 done 但文件缺席属异常,不产半表);非终态 done(failed/
++///   cancelled/interrupted)携 job error 上抛;超时尽力 cancel 作业后
++///   携「拉取超时」文案上抛。
++pub(crate) async fn execute_pull(
++    state: &Arc<DaemonState>,
++    plan: &RenderPlan,
++) -> Result<Vec<PathBuf>, String> {
++    match plan {
++        RenderPlan::Fail { reason } => Err(reason.clone()),
++        RenderPlan::Local { paths } => {
++            // 存在性过滤(brief 两案裁定 filter+Fail,模块注):交出的表全
++            // 指向在场文件;部分缺照交在场子集,全缺即失败文案转 toast。
++            let present: Vec<PathBuf> =
++                paths.iter().filter(|p| p.is_file()).cloned().collect();
++            if present.is_empty() {
++                Err("本机文件已不在".into())
++            } else {
++                Ok(present)
++            }
++        }
++        RenderPlan::Pull {
++            device,
++            paths,
++            dest_dir,
++        } => {
++            // 幂等快路径(模块注):全部条目文件名在场即免重拉(重复粘贴
++            // 同壳再渲染零网络)。
++            let names: Vec<String> = paths
++                .iter()
++                .map(|p| {
++                    p.file_name()
++                        .map(|n| n.to_string_lossy().into_owned())
++                        .unwrap_or_default()
++                })
++                .collect();
++            if let Some(hit) = cache_hit(dest_dir, &names) {
++                tracing::debug!(dest = %dest_dir.display(), "延迟渲染:缓存快路径命中,免重拉");
++                return Ok(hit);
++            }
++            // 下载编排(既有引擎,任务卡可见进度):默认策略空表 = 引擎按
++            // 收件记录去重/续传(半拉重试不重传已完成段);cut=false =
++            // 粘贴语义是复制(spec §4)。
++            let policy = TransferPolicy {
++                skip: Vec::new(),
++                overwrite: Vec::new(),
++            };
++            let dir = dest_dir.to_string_lossy().into_owned();
++            let remote_paths: Vec<String> = paths
++                .iter()
++                .map(|p| p.to_string_lossy().into_owned())
++                .collect();
++            let job = state
++                .jobs()
++                .start_download(state, device, remote_paths, &dir, policy, false, &[])?;
++            tracing::info!(device, job = %job, dest = %dir, "延迟渲染拉取开始(下载作业已建)");
++            // 看门狗(模块注):wait 超时即尽力取消作业(不留僵尸下载与
++            // 后续快路径竞写)并携文案失败;终态非 done(failed/cancelled/
++            // interrupted)携 job error 上抛。
++            let waited = tokio::time::timeout(RENDER_WATCHDOG, state.jobs().wait(&job)).await;
++            match waited {
++                Err(_) => {
++                    let cancelled = state.jobs().cancel(&job);
++                    tracing::warn!(job = %job, cancelled, "延迟渲染拉取超看门狗,作业已尽力取消");
++                    Err("粘贴拉取超时(10 分钟)".into())
++                }
++                Ok(Err(missing)) => Err(missing),
++                Ok(Ok(snap)) if snap.state == "done" => {
++                    cache_hit(dest_dir, &names).ok_or_else(|| {
++                        format!("下载作业报完成但缓存文件缺席: {}", dest_dir.display())
++                    })
++                }
++                Ok(Ok(snap)) => Err(snap.error.unwrap_or_else(|| format!("拉取失败({})", snap.state))),
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::clipboard::ClipFile;
++
++    /// 造文件条目(纯内存;path 直填,决策面无存在性语义)。
++    fn file_entry(origin: &str, paths: &[&str]) -> ClipEntry {
++        let files: Vec<ClipFile> = paths
++            .iter()
++            .map(|p| ClipFile {
++                path: p.to_string(),
++                name: Path::new(p)
++                    .file_name()
++                    .map(|n| n.to_string_lossy().into_owned())
++                    .unwrap_or_default(),
++                size: 3,
++                mtime: 1,
++            })
++            .collect();
++        ClipEntry {
++            id: crate::clipboard::files_entry_id(origin, &files),
++            is_files: true,
++            files,
++            origin_device: origin.into(),
++            last_device: origin.into(),
++            ..Default::default()
++        }
++    }
++
++    /// ①本机条目(brief Step 1:origin==self → Local 全路径;路径顺序
++    /// 保持条目序,存在性不在决策面)。
++    #[test]
++    fn plan_local_for_self_origin() {
++        let e = file_entry("dev-a", &["C:\\a\\x.txt", "C:\\a\\y.png"]);
++        let plan = render_plan(&e, "dev-a", Path::new("/h/clip-cache"));
++        match plan {
++            RenderPlan::Local { paths } => {
++                assert_eq!(
++                    paths,
++                    vec![PathBuf::from("C:\\a\\x.txt"), PathBuf::from("C:\\a\\y.png")]
++                );
++            }
++            other => panic!("本机条目必须 Local,得 {other:?}"),
++        }
++    }
++
++    /// ②远端条目(brief Step 1:→ Pull 且 dest = clip-cache/<entry.id>;
++    /// device = origin_device 坐标系不可变)。
++    #[test]
++    fn plan_pull_for_remote_origin() {
++        let e = file_entry("dev-b", &["/src/报告.txt"]);
++        let root = Path::new("/h/clip-cache");
++        let plan = render_plan(&e, "dev-a", root);
++        match plan {
++            RenderPlan::Pull {
++                device,
++                paths,
++                dest_dir,
++            } => {
++                assert_eq!(device, "dev-b", "device = origin_device");
++                assert_eq!(paths, vec![PathBuf::from("/src/报告.txt")]);
++                assert_eq!(dest_dir, root.join(&e.id), "dest = cache/<id>");
++            }
++            other => panic!("远端条目必须 Pull,得 {other:?}"),
++        }
++    }
++
++    /// ③文字条目 / 空文件表 → Fail 携文案(brief Step 1 决策面第三臂)。
++    #[test]
++    fn plan_fail_for_text_or_empty_files() {
++        let mut text = file_entry("dev-a", &[]);
++        text.is_files = false;
++        match render_plan(&text, "dev-a", Path::new("/h")) {
++            RenderPlan::Fail { reason } => assert!(!reason.is_empty(), "文案在场: {reason}"),
++            other => panic!("文字条目必须 Fail,得 {other:?}"),
++        }
++        let empty = file_entry("dev-a", &[]);
++        match render_plan(&empty, "dev-a", Path::new("/h")) {
++            RenderPlan::Fail { .. } => {}
++            other => panic!("空文件表必须 Fail,得 {other:?}"),
++        }
++    }
++
++    /// ④缓存快路径全量判定:全在场 Some(按入参序);缺一/目录条目/
++    /// 空名表恒 None(半拉不假命中,模块注)。
++    #[test]
++    fn cache_hit_all_or_nothing() {
++        let dir = tempfile::tempdir().unwrap();
++        let a = dir.path().join("a.txt");
++        let b = dir.path().join("b.txt");
++        std::fs::write(&a, b"aa").unwrap();
++        std::fs::write(&b, b"bb").unwrap();
++        // 全在场 → Some 按入参序
++        let hit = cache_hit(
++            dir.path(),
++            &["a.txt".into(), "b.txt".into()],
++        )
++        .expect("全在场必命中");
++        assert_eq!(hit, vec![a.clone(), b.clone()]);
++        // 缺一 → None(半拉不假命中)
++        assert!(cache_hit(dir.path(), &["a.txt".into(), "缺.txt".into()]).is_none());
++        // 目录条目(同名目录)不算文件
++        std::fs::create_dir(dir.path().join("c")).unwrap();
++        assert!(cache_hit(dir.path(), &["c".into()]).is_none(), "目录不算在场");
++        // 空名表恒 None
++        assert!(cache_hit(dir.path(), &[]).is_none());
++    }
++
++    /// ⑤HDROP 布局钉面:头恒 20 字节、pFiles=20、fWide=1、表尾双 NUL
++    /// 终结;空表 = 仅头 + 终结(合法空 HDROP)。
++    #[test]
++    fn hdrop_layout() {
++        let bytes = build_hdrop_bytes(&[PathBuf::from("C:\\a.txt")]);
++        assert_eq!(&bytes[..4], &20u32.to_le_bytes(), "pFiles = 头大小");
++        assert_eq!(bytes[4..12], [0u8; 8], "pt/fNC 零");
++        assert_eq!(&bytes[16..20], &1u32.to_le_bytes(), "fWide = 1");
++        // 宽表:C:\a.txt 的 UTF-16 + 段 NUL + 表终结空段
++        let mut want: Vec<u8> = "C:\\a.txt"
++            .encode_utf16()
++            .flat_map(|u| u.to_le_bytes())
++            .collect();
++        want.extend_from_slice(&0u16.to_le_bytes()); // 段 NUL
++        want.extend_from_slice(&0u16.to_le_bytes()); // 表终结(双 NUL 末粒)
++        assert_eq!(&bytes[20..], &want[..], "宽表逐字节");
++        // 空表 = 仅头 + 双 NUL 终结(规范空表形:空串段 + 终结)
++        let empty = build_hdrop_bytes(&[]);
++        assert_eq!(empty.len(), 20 + 4, "空表 = 头 + 双 NUL 终结");
++        assert_eq!(&empty[..4], &20u32.to_le_bytes());
++        assert_eq!(&empty[20..], &0u16.to_le_bytes().repeat(2)[..], "双 NUL 终结");
++    }
++
++    /// ⑥字节往返(brief 钉死:build_hdrop_bytes ↔ clipwin 纯缝
++    /// parse_hdrop_wide 互为逆)。clipwin 模块整体 cfg(windows)(T9 钉死
++    /// 形态),本测试同门——Windows 主机跑,Linux CI 不编译。另注:该纯缝
++    /// 是 pub(crate) 不出 lib,集成测试侧无消费面,往返断言只能住在本文件
++    /// (crate 内缝),e2e 文件不重复此面。
++    #[cfg(windows)]
++    #[test]
++    fn hdrop_roundtrip_against_clipwin_parser() {
++        // 手铺头与真实 DROPFILES 布局对拍(便携面漂移即显形;build_
++        // hdrop_bytes 的 20 字节假定的权威核对面)。
++        assert_eq!(
++            std::mem::size_of::<windows_sys::Win32::UI::Shell::DROPFILES>(),
++            20,
++            "DROPFILES 头恒 20 字节"
++        );
++        // 多路径(空格 + CJK)+ 单路径 + 空表三形态
++        let multi = vec![
++            PathBuf::from("C:\\a dir\\报告 最终.txt"),
++            PathBuf::from("D:\\图.png"),
++        ];
++        let parsed =
++            crate::clipwin::parse_hdrop_wide(bytes_as_units(&build_hdrop_bytes(&multi)));
++        assert_eq!(parsed, multi, "多路径往返");
++        let one = vec![PathBuf::from("/single/x.bin")];
++        let parsed = crate::clipwin::parse_hdrop_wide(bytes_as_units(&build_hdrop_bytes(&one)));
++        assert_eq!(parsed, one, "单路径往返");
++        let parsed = crate::clipwin::parse_hdrop_wide(bytes_as_units(&build_hdrop_bytes(&[])));
++        assert!(parsed.is_empty(), "空表往返 = 空表(不产路径)");
++    }
++
++    /// HDROP 字节 → 宽单元切片(绕过头 20 字节;测试缝)。
++    #[cfg(windows)]
++    fn bytes_as_units(bytes: &[u8]) -> &[u16] {
++        let body = &bytes[20..];
++        assert!(body.len().is_multiple_of(2), "宽表必偶对齐");
++        unsafe { std::slice::from_raw_parts(body.as_ptr().cast::<u16>(), body.len() / 2) }
++    }
++}
+diff --git a/crates/daemon/src/clipwin.rs b/crates/daemon/src/clipwin.rs
+index 7443137..ecb664c 100644
+--- a/crates/daemon/src/clipwin.rs
++++ b/crates/daemon/src/clipwin.rs
+@@ -1,12 +1,13 @@
+-//! Windows 剪切板消息窗(V4-2 T9):WM_CLIPBOARDUPDATE 自动捕获 + seq 防
+-//! 回声 + Alt+Shift+V 热键 + CF_HDROP 延迟渲染壳挂载点。
++//! Windows 剪切板消息窗(V4-2 T9 消息窗本体 + T10 延迟渲染真体):
++//! WM_CLIPBOARDUPDATE 自动捕获 + seq 防回声 + Alt+Shift+V 热键 +
++//! CF_HDROP 延迟渲染(WM_RENDERFORMAT 决策/拉取/HDROP 装配)。
+ //!
+ //! ## 线程模型(tray.rs 同款形态)
+ //!
+ //! 专属 std::thread 上注册窗口类、建 **message-only 窗**(HWND_MESSAGE
+ //! 父,不进屏幕布局)、挂监听与热键,再进 `MsgWaitForMultipleObjectsEx`
+ //! 泵循环——有消息立即泵干,无消息 ~150ms 超时让出;空档轮询命令缝
+ //! (T7 [`ClipCmd`] 接收端,`state.clip_cmd_take` 恰一次领走)。**全部
+ //! 阻塞 FFI 只在本线程**(OpenClipboard 的短重试、GetClipboardData 对
+ //! 他进程延迟渲染的等待),daemon 异步面零阻塞;与运行时的桥接只有
+ //! [`notify_changed`](变更通知三连经 `Handle::spawn` 投回 daemon 运行时
+@@ -58,33 +59,39 @@
+ //!   窗**,NULL 属主下 WM_RENDERFORMAT 无处可达,声明式壳结构性死
+ //!   (fix round 1,关键修订)。
+ //! - **读路径(WM_CLIPBOARDUPDATE / CaptureNow)= NULL 打开**:读不改
+ //!   变属主、无所有权语义,只需进入剪贴板拿数据;以本窗打开反而会在
+ //!   关闭时短暂持有属主面,无收益。
+ //!
+ //! **真机验证点(冒烟前置,冒烟清单消费)**:①SetText 后他 App 可粘
+ //! (记事本 Ctrl+V 见文字);②SetDeferredFiles 后 Explorer Ctrl+V 触发
+ //! 本窗 WM_RENDERFORMAT(断点/日志证投递面——本不变量成立的直接证据)。
+ //!
+-//! ## 延迟渲染壳(Task 10 的挂载点)
++//! ## 延迟渲染壳(Task 10 已挂真渲染体)
+ //!
+ //! SetDeferredFiles:OpenClipboard(本窗 owner,见所有权不变量节)→
+ //! EmptyClipboard → `SetClipboardData(CF_HDROP, null)` = **延迟渲染声明**
+ //! (本窗成剪贴板属主,不携任何字节),entry_id 收进 `pending_deferred`
+ //! 单槽(重复声明整槽置换,陈旧 id 不滞留)。他进程 GetClipboardData(
+-//! CF_HDROP)时系统对本窗发 WM_RENDERFORMAT——Task 9 恒回 0(渲染失败,
+-//! 对端得空表),真实渲染体(按 entry_id 拉下载/读本机路径 → DROPFILES
+-//! 宽表 GlobalAlloc)归 Task 10,挂载点见 wndproc 内 TODO。SET 后的 seq
+-//! 同样入自写表(声明式写也触发回声事件)。写入前若是文件壳在场又被
+-//! SetText 清场(EmptyClipboard),pending 槽同步清空——壳没了 id 不滞留
+-//! (WM_RENDERFORMAT 对幽灵 id 渲染空表的口径本就是 Task 9 允许面,但
+-//! 槽记账保持诚实)。
++//! CF_HDROP)时系统对本窗发 WM_RENDERFORMAT → [`render_deferred_files`]:
++//! 按 entry_id 读 store 条目走 clipboard::render 决策核心——本机条目直读
++//! 路径装配,远端条目向 origin_device 经下载引擎拉到 `{home}/clip-cache/`
++//! (看门狗 10 分钟内收口,泵线程 block_on 桥接 daemon 运行时),成功装
++//! DROPFILES 宽表 GlobalAlloc 投递;失败/超时渲染空 HDROP + `notify_one`
++//! toast(条目缺席/拉取失败/超时,用户可感知)。**槽不消费**:同壳多次
++//! 渲染请求经缓存快路径幂等(重复粘贴零重拉),槽生命周期归写臂。两消
++//! 息开合纪律不同:WM_RENDERFORMAT 剪贴板已隐式打开直 Set;
++//! WM_RENDERALLFORMATS(窗销毁前补渲染)须自行 Open/Close,纪律面归
++//! [`set_hdrop_on_clipboard`]。SET 后的 seq 同样入自写表(声明式写也触发
++//! 回声事件)。写入前若是文件壳在场又被 SetText 清场(EmptyClipboard),
++//! pending 槽同步清空——壳没了 id 不滞留(渲染臂对缺席条目的空表 + toast
++//! 口径兜住幽灵 id)。
+ //!
+ //! ## 启动门(与托盘同门)
+ //!
+ //! `clipwin::start` 在 `Daemon::start_inner` 的 `if opts.tray` 块内调用
+ //! (托盘同款条件,**非**无条件):e2e 测试 daemon(opts 恒 tray:false)
+ //! 不得长消息窗/抢热键/**真写系统剪贴板**(SetText/CaptureNow 会碰测试
+ //! 机的真实剪贴板——仓库纪律是测试零机器副作用,lib.rs 的
+ //! `#[cfg(not(test))]` 注册表清扫同款顾虑);生产 `--no-tray` 即 headless
+ //! 形态,交互面(托盘/热键/捕获窗)一并缺席——捕获默认关(settings
+ //! §1#12),api 七臂的命令在通道缓冲/满弃,无害空转(T7 cmd 注)。
+@@ -127,21 +134,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
+     CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyWindow, HWND_MESSAGE,
+     MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+     PeekMessageW, PM_REMOVE, QS_ALLINPUT, RegisterClassW, TranslateMessage,
+     WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_RENDERALLFORMATS, WM_RENDERFORMAT,
+     WNDCLASSW,
+ };
+ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+ 
+ use crate::clipboard::capture::{build_files_entry, build_text_entry};
+ use crate::clipboard::cmd::{emit_changed, ClipCmd};
+-use crate::clipboard::ClipEntry;
++use crate::clipboard::render;
++use crate::clipboard::{build_hdrop_bytes, render_plan, ClipEntry, CLIP_CACHE_DIRNAME};
+ use crate::state::DaemonState;
+ 
+ /// 自写 seq 记录容量:最近 16 次写(人手速确认事件,16 深度远超任何
+ /// 回声窗口;有界防长跑膨胀)。
+ const SELF_WRITES_CAP: usize = 16;
+ 
+ /// 热键 id(RegisterHotKey/WM_HOTKEY 的 wparam 配对面)。
+ const HOTKEY_ID: i32 = 1;
+ 
+ /// OpenClipboard 带重试次数与间隔(ipc_bridge clipboard_imp 同款节奏:
+@@ -880,33 +888,139 @@ fn handle_message(ctx: &mut PumpCtx, msg: u32, wparam: WPARAM) -> Option<LRESULT
+     }
+     if msg == WM_HOTKEY && wparam == HOTKEY_ID as usize {
+         // Alt+Shift+V → 剪切板页(fire-and-forget:后台 spawn ui,失败
+         // 仅 warn;Task 11 落 ui 侧参数接收端,现行构建惰性——模块注)
+         crate::uilaunch::open_clipboard_page();
+         return Some(0);
+     }
+     if msg == WM_RENDERALLFORMATS
+         || (msg == WM_RENDERFORMAT && wparam == u32::from(CF_HDROP) as usize)
+     {
+-        // 延迟渲染壳挂载点(Task 9 范围):恒回 0 = 渲染失败,对端应用
+-        // 得空 CF_HDROP(粘贴无内容,不炸不挂)——壳在场但体未实现是本
+-        // 任务钉死的过渡态。
+-        // TODO(V4-2 Task 10):按 ctx.pending_deferred 的 entry_id 读
+-        // store 条目 → 远端条目走下载(或本地直读)装配 DROPFILES + 宽
+-        // 路径表 GlobalAlloc(GMEM_MOVEABLE)→ 返回句柄(所有权移交
+-        // 系统);条目缺席/下载失败回 0。WM_RENDERALLFORMATS 臂同体
+-        // (窗销毁前的全格式补渲染)。
+-        return Some(0);
++        // 延迟渲染真体(Task 10):按 pending_deferred 的 entry_id 走
++        // render.rs 决策/执行核心(本机直读 / 远端下载 + 看门狗),成功
++        // 装 HDROP 投递;失败渲染空表 + toast,恒回 0(win32 约定:处理
++        // 即回 0,成败以 SetClipboardData 是否发生为准)。两消息的剪贴板
++        // 开合纪律不同(WM_RENDERFORMAT 剪贴板已隐式打开,**不得**再
++        // OpenClipboard;WM_RENDERALLFORMATS 须自行 Open/Close),纪律面
++        // 归 [`set_hdrop_on_clipboard`] 的 open_first 参。
++        return Some(render_deferred_files(ctx, msg == WM_RENDERALLFORMATS));
+     }
+     None
+ }
+ 
++/// 延迟渲染体(Task 10):壳条目定位 → render.rs 决策 → 看门狗内执行 →
++/// HDROP 投递。**剪贴板线程亲和**:本函数只在泵线程被 wndproc 回调到达
++/// (渲染应答必须在属主窗线程 SetClipboardData,T9 所有权不变量的投递
++/// 面);异步拉取经 PumpCtx 的 daemon 运行时句柄 block_on 桥接(render
++/// 模块注,多线程运行时句柄可自外部线程 block_on)。
++///
++/// 失败口径(全部渲染**空 HDROP**——对端粘贴得零文件而非悬挂/坏句柄,
++/// 恒回 0):
++/// - 槽空(无可渲染壳):静默空表(T9 过渡态口径延续,无用户动作在途
++///   不 toast);
++/// - 条目已不在(store 缺失):空表 + toast「条目已不在」;
++/// - 决策 Fail / 执行失败 / 超看门狗:空表 + toast「粘贴拉取失败:<原因>」。
++///
++/// **槽不消费**:渲染成功后保留 pending_deferred——同一次壳声明可多次
++/// 触发 WM_RENDERFORMAT(Explorer 逐格式查询),重渲染经缓存快路径
++/// (render::cache_hit)幂等;槽的生命周期归写臂(SetText/SetDeferred
++/// 清场置换,Task 9 记账语义)。
++fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
++    let Some(entry_id) = ctx.pending_deferred.clone() else {
++        return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
++    };
++    let Some(entry) = ctx.state.clipboard().get(&entry_id) else {
++        tracing::warn!(id = %entry_id, "延迟渲染:条目已不在,渲染空表");
++        crate::notify::notify_one("超级剪切板", "粘贴拉取失败:条目已不在");
++        return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
++    };
++    let self_device = ctx.state.self_device_id().unwrap_or_default();
++    let cache_root = ctx.state.home().join(CLIP_CACHE_DIRNAME);
++    let plan = render_plan(&entry, &self_device, &cache_root);
++    // 执行(异步桥接,看门狗在 execute_pull 的 Pull 臂内收口,泵线程最坏
++    // 10 分钟解锁)。catch_unwind 吞执行面 panic(运行时收尾瞬窗 timer
++    // panic 等,notify_changed 同款纪律):泵线程不带 panic 溅 stderr,
++    // 失败照走空表 + toast。
++    let state = Arc::clone(&ctx.state);
++    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        ctx.rt.block_on(render::execute_pull(&state, &plan))
++    }));
++    let paths = match outcome {
++        Ok(Ok(paths)) => paths,
++        Ok(Err(reason)) => {
++            tracing::warn!(id = %entry_id, reason = %reason, "延迟渲染失败,渲染空表");
++            crate::notify::notify_one("超级剪切板", &format!("粘贴拉取失败:{reason}"));
++            Vec::new()
++        }
++        Err(_) => {
++            tracing::warn!(id = %entry_id, "延迟渲染执行 panic(运行时收尾瞬窗?),渲染空表");
++            crate::notify::notify_one("超级剪切板", "粘贴拉取失败:渲染异常");
++            Vec::new()
++        }
++    };
++    if !paths.is_empty() {
++        tracing::info!(
++            id = %entry_id,
++            n = paths.len(),
++            "延迟渲染完成,HDROP 已投递(粘贴端从本机路径取件)"
++        );
++    }
++    unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&paths)) }
++}
++
++/// 把 CF_HDROP 字节块挂上剪贴板(渲染应答的收口 FFI;返回值恒 0——
++/// win32 约定 WM_RENDERFORMAT 处理即回 0,成败以 SetClipboardData 是否
++/// 发生为准,系统据此删除/保留格式)。分配/锁定/Set 失败路径 GlobalFree
++/// 回收;Set 成功句柄移交系统(write_clipboard_text 同款所有权纪律)。
++///
++/// 开合纪律(win32 延迟渲染语义,两消息不同):
++/// - `open_first = false`(WM_RENDERFORMAT):剪贴板已随渲染请求**隐式
++///   打开**,不得 OpenClipboard/EmptyClipboard(MSDN WM_RENDERFORMAT
++///   remarks),SetClipboardData 直调;
++/// - `open_first = true`(WM_RENDERALLFORMATS,窗销毁前全格式补渲染):
++///   须以属主窗 OpenClipboard → Set → CloseClipboard 配对。
++///
++/// # Safety
++/// win32 剪贴板 FFI;仅泵线程调用(`hwnd` = 泵窗句柄)。
++unsafe fn set_hdrop_on_clipboard(hwnd: HWND, open_first: bool, bytes: &[u8]) -> LRESULT {
++    let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
++    if h.is_null() {
++        return 0;
++    }
++    let p = GlobalLock(h);
++    if p.is_null() {
++        GlobalFree(h);
++        return 0;
++    }
++    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
++    GlobalUnlock(h);
++    let mut opened = false;
++    if open_first {
++        if OpenClipboard(hwnd) == 0 {
++            GlobalFree(h);
++            return 0;
++        }
++        opened = true;
++    }
++    if SetClipboardData(CF_HDROP as u32, h).is_null() {
++        GlobalFree(h);
++        if opened {
++            CloseClipboard();
++        }
++        return 0;
++    }
++    if opened {
++        CloseClipboard();
++    }
++    0
++}
++
+ #[cfg(all(test, windows))]
+ mod tests {
+     use super::{parse_hdrop_wide, should_capture, SelfWrites, SELF_WRITES_CAP};
+     use std::collections::HashSet;
+     use std::path::PathBuf;
+ 
+     /// should_capture 四臂矩阵(brief Step 1:同 seq 丢 / 自写丢 /
+     /// 开关关丢 / 新 seq 收)。
+     #[test]
+     fn should_capture_matrix() {
+diff --git a/crates/daemon/src/lib.rs b/crates/daemon/src/lib.rs
+index 268b1b3..473f8a7 100644
+--- a/crates/daemon/src/lib.rs
++++ b/crates/daemon/src/lib.rs
+@@ -1069,20 +1069,44 @@ impl Daemon {
+     #[doc(hidden)]
+     pub fn clipboard_tombstone_ids(&self) -> Vec<String> {
+         self.state
+             .clipboard()
+             .tombstones()
+             .into_iter()
+             .map(|t| t.id)
+             .collect()
+     }
+ 
++    /// 延迟渲染拉取直驱(测试直驱面,V4-2 T10 e2e):条目定位 → 渲染决策
++    /// (render_plan,origin_device 指向)→ 执行(execute_pull:Local
++    /// 过滤 / Pull 缓存快路径+下载看门狗)整链转发——**与 clipwin 泵臂同
++    /// 体**(泵线程经运行时句柄 block_on 驱动同一 async 面;本缝不经消息
++    /// 窗/Explorer,决策与拉取核心窗口无关的钉死形态由此证明)。返回落盘
++    /// 路径表(Pull = clip-cache/<id>/ 下文件名路径,Local = 原路径),失败
++    /// 携原因文案(条目已不在/源离线/超时等,e2e 断言文案用)。不进 RPC
++    /// 契约。
++    #[doc(hidden)]
++    pub async fn clipboard_render_execute(&self, entry_id: &str) -> Result<Vec<PathBuf>, String> {
++        let entry = self
++            .state
++            .clipboard()
++            .get(entry_id)
++            .ok_or_else(|| "条目已不在".to_string())?;
++        let self_device = self.state.self_device_id().unwrap_or_default();
++        let plan = crate::clipboard::render_plan(
++            &entry,
++            &self_device,
++            &self.state.home().join(crate::clipboard::CLIP_CACHE_DIRNAME),
++        );
++        crate::clipboard::render::execute_pull(&self.state, &plan).await
++    }
++
+     /// 打洞失败记忆:armed 在册直读(测试直驱面,V3-6 T9 回切编舞的同步
+     /// 点——armed 清即回切已发)。不进 RPC 契约。
+     #[doc(hidden)]
+     pub fn punch_armed(&self, peer: &str) -> bool {
+         self.state.punch_memory().is_armed(peer)
+     }
+ 
+     /// 活跃中继轮登记在场直读(测试直驱面,V3-6 T9:轮落地即注册的观测
+     /// 面)。不进 RPC 契约。
+     #[doc(hidden)]
+diff --git a/crates/daemon/tests/clipboard_render_e2e.rs b/crates/daemon/tests/clipboard_render_e2e.rs
+new file mode 100644
+index 0000000..0b840a4
+--- /dev/null
++++ b/crates/daemon/tests/clipboard_render_e2e.rs
+@@ -0,0 +1,392 @@
++//! 延迟渲染拉取链端到端(V4-2 T10):进程内双 daemon(spawn_test_server
++//! 同 clipboard_sync_e2e 模板),A 持真件,B 经 `clipboard.note_copy` 显式
++//! 记条挂壳后**直驱渲染执行核心**(`Daemon::clipboard_render_execute`
++//! doc(hidden) 缝——与 clipwin 泵臂同体:block_on 驱动同一 render::
++//! execute_pull;不经消息窗/Explorer,「决策与拉取核心窗口无关」的钉死
++//! 形态由本文件成立)。钉面:
++//! - ①note_copy 建条:远端源条目 origin_device = A(路径坐标系设备,
++//!   spec §1#10 不可变);非图片路径零缩略图请求(remote_thumbs 的 T8
++//!   评审携带过滤由此钉面);
++//! - ②拉取落盘:clip-cache/<id>/ 下文件名字节相等(下载引擎 rel=文件名
++//!   落盘形态);
++//! - ③源离线:幽灵设备条目 → 执行 Err 携「设备离线」文案(ctrl 离线
++//!   预检快错,不打洞不悬挂);
++//! - ④幂等重贴:二次执行走缓存快路径——文件仍字节相等,且**零新下载
++//!   作业**(transfer.list 的 clip-cache 下载卡计数不变,render::
++//!   cache_hit 全量判定的行为面);
++//! - ⑤本机源 note_copy:device == 自己 → build_files_entry 本机臂(存在
++//!   性过滤+本机缩略图),渲染 Local 臂返回原路径(零下载);
++//! - ⑥HDROP 字节装配/解析往返:归 render.rs 内联测试(crate 内缝,
++//!   clipwin::parse_hdrop_wide 为 pub(crate) 不出 lib,集成测试侧无消
++//!   费面;本文件不重复该面,见该测试注)。
++//!
++//! 计时纪律:整测 240s 有界包装,不紧贴睡眠。
++
++use mtdss_core::identity::DeviceIdentity;
++use mtdss_daemon::{Daemon, DaemonOpts};
++use mtdss_ipc::IpcClient;
++use serde_json::{json, Value};
++use signaling::AppState;
++use std::net::SocketAddr;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++/// 常规调用超时(登录装配面)。
++const CALL_TIMEOUT: Duration = Duration::from_secs(60);
++
++/// 同文件用例并发闸(clipboard_sync_e2e 同款:削峰防打洞预算被并行饿穿)。
++static CASE_GATE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
++    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
++
++/// 持有至用例体结束的并发许可。
++async fn case_gate() -> tokio::sync::OwnedSemaphorePermit {
++    CASE_GATE
++        .clone()
++        .acquire_owned()
++        .await
++        .expect("semaphore never closed")
++}
++
++/// 临时 home + 显式 recv_dir 的启动选项(不碰真实 mtdss_home;tray 恒
++/// false——e2e 不长消息窗,渲染体经直驱缝覆盖)。
++fn opts(home: &Path) -> DaemonOpts {
++    DaemonOpts {
++        recv_dir: home.join("inbox"),
++        tray: false,
++        authorized_roots: None,
++        inbox_staging: None,
++        inbox_publish: false,
++        photo_serve: false,
++        ctrl_tuning: None,
++    }
++}
++
++/// 限时 IPC 调用。
++async fn call(client: &IpcClient, method: &str, params: Value) -> Value {
++    match tokio::time::timeout(CALL_TIMEOUT, client.call(method, params)).await {
++        Ok(Ok(v)) => v,
++        Ok(Err(e)) => panic!("call {method} 失败: {e:?}"),
++        Err(_) => panic!("call {method} 超时({CALL_TIMEOUT:?})"),
++    }
++}
++
++/// IPC 完整登录(ctrl_e2e 同款)。
++async fn ipc_login(client: &IpcClient, server: &str, email: &str, name: &str) -> Value {
++    let code = call(client, "login.request_code", json!({ "server": server, "email": email })).await;
++    let code = code["code"].as_str().expect("result 必含 code 字符串");
++    call(
++        client,
++        "login.verify",
++        json!({ "email": email, "code": code, "name": name }),
++    )
++    .await
++}
++
++/// 轮询 status.online 直到等于 want。
++async fn wait_online(client: &IpcClient, want: bool, secs: u64) {
++    let deadline = Instant::now() + Duration::from_secs(secs);
++    loop {
++        let s = call(client, "status", json!({})).await;
++        if s["online"].as_bool() == Some(want) {
++            return;
++        }
++        assert!(
++            Instant::now() < deadline,
++            "status.online 未在 {secs}s 内到 {want}: {s}"
++        );
++        tokio::time::sleep(Duration::from_millis(100)).await;
++    }
++}
++
++/// 轮询 devices 快照直到 peer 的 online 等于 want。
++async fn wait_peer_online(client: &IpcClient, dev: &str, want: bool, secs: u64) {
++    let deadline = Instant::now() + Duration::from_secs(secs);
++    loop {
++        let devs = call(client, "devices", json!({})).await;
++        let hit = devs["devices"]
++            .as_array()
++            .map(|l| {
++                l.iter()
++                    .any(|d| d["device_id"].as_str() == Some(dev) && d["online"].as_bool() == Some(want))
++            })
++            .unwrap_or(false);
++        if hit {
++            return;
++        }
++        assert!(
++            Instant::now() < deadline,
++            "devices 快照未在 {secs}s 内看到 {dev} online={want}: {devs}"
++        );
++        tokio::time::sleep(Duration::from_millis(200)).await;
++    }
++}
++
++/// V3-1 审批状态机:任何上线发生前 REST 预置一台设备行。
++async fn preregister_identity(addr: SocketAddr, home: &Path, email: &str, name: &str) {
++    let id = DeviceIdentity::generate();
++    id.save_seed(&home.join("identity.seed")).unwrap();
++    let http = reqwest::Client::new();
++    let c: Value = http
++        .post(format!("http://{addr}/auth/request-code"))
++        .json(&json!({ "email": email }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    let v: Value = http
++        .post(format!("http://{addr}/auth/verify"))
++        .json(&json!({
++            "email": email,
++            "code": c["code"].as_str().unwrap(),
++            "pubkey": hex::encode(id.public_key().as_bytes()),
++            "name": name,
++            "platform": "test"
++        }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(v["status"], "ok", "预置注册必须直入 ok: {v}");
++}
++
++/// 进程内双 daemon 测试台(clipboard_sync_e2e::Pair 同构;B 侧另持一条
++/// IPC 连接供用例调用面)。
++struct Pair {
++    _home_a: tempfile::TempDir,
++    _home_b: tempfile::TempDir,
++    _state: Arc<AppState>,
++    daemon_a: Daemon,
++    daemon_b: Daemon,
++    ipc_b: IpcClient,
++    dev_a: String,
++    dev_b: String,
++}
++
++impl Pair {
++    async fn new(email: &str) -> Self {
++        static LOG_INIT: std::sync::Once = std::sync::Once::new();
++        LOG_INIT.call_once(|| {
++            let _ = tracing_subscriber::fmt()
++                .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
++                .with_test_writer()
++                .try_init();
++        });
++        let (addr, state) = signaling::spawn_test_server().await;
++        signaling::admin::user_add(&state.db.lock().unwrap(), email).unwrap();
++        let server = format!("http://{addr}");
++        let home_a = tempfile::tempdir().unwrap();
++        let home_b = tempfile::tempdir().unwrap();
++        preregister_identity(addr, home_a.path(), email, "A").await;
++        preregister_identity(addr, home_b.path(), email, "B").await;
++        let daemon_a = Daemon::start(home_a.path(), opts(home_a.path())).await.unwrap();
++        let daemon_b = Daemon::start(home_b.path(), opts(home_b.path())).await.unwrap();
++        let ca = IpcClient::connect(home_a.path()).await.unwrap();
++        let cb = IpcClient::connect(home_b.path()).await.unwrap();
++        let ra = ipc_login(&ca, &server, email, "A").await;
++        let rb = ipc_login(&cb, &server, email, "B").await;
++        wait_online(&ca, true, 30).await;
++        wait_online(&cb, true, 30).await;
++        let dev_a = ra["device_id"].as_str().unwrap().to_string();
++        let dev_b = rb["device_id"].as_str().unwrap().to_string();
++        assert_ne!(dev_a, dev_b, "双侧必须是不同设备");
++        wait_peer_online(&ca, &dev_b, true, 30).await;
++        wait_peer_online(&cb, &dev_a, true, 30).await;
++        Self {
++            _home_a: home_a,
++            _home_b: home_b,
++            _state: state,
++            daemon_a,
++            daemon_b,
++            ipc_b: cb,
++            dev_a,
++            dev_b,
++        }
++    }
++
++    /// B 的 home(clip-cache 断言面)。
++    fn home_b(&self) -> PathBuf {
++        self._home_b.path().to_path_buf()
++    }
++
++    /// B 侧 store 里找 originDevice 匹配的文件条目(测试缝快照投影;
++    /// camelCase 键面,见 lib.rs clipboard_entries_snapshot 注)。
++    fn find_entry(&self, origin: &str) -> Value {
++        self.daemon_b
++            .clipboard_entries_snapshot()
++            .into_iter()
++            .find(|e| e["isFiles"] == json!(true) && e["originDevice"] == json!(origin))
++            .unwrap_or_else(|| panic!("B store 无 origin={origin} 的文件条目"))
++    }
++
++    /// B 侧 transfer.list 上「dst 落 clip-cache 的 download 卡」计数(④
++    /// 的零新作业断言面)。
++    async fn clip_cache_download_jobs(&self) -> usize {
++        let list = call(&self.ipc_b, "transfer.list", json!({})).await;
++        list["jobs"]
++            .as_array()
++            .map(|l| {
++                l.iter()
++                    .filter(|j| {
++                        j["kind"] == json!("download")
++                            && j["dst"]
++                                .as_str()
++                                .map(|d| d.contains("clip-cache"))
++                                .unwrap_or(false)
++                    })
++                    .count()
++            })
++            .unwrap_or_else(|| panic!("transfer.list 缺 jobs: {list}"))
++    }
++
++    async fn shutdown(self) {
++        let _ = self.daemon_b.shutdown().await;
++        let _ = self.daemon_a.shutdown().await;
++    }
++}
++
++/// ①~⑤(同一对端顺序演进;⑥见 render.rs 内联测试)。
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn render_pull_chain_note_copy_execute_offline_idempotent() {
++    let _gate = case_gate().await;
++    tokio::time::timeout(Duration::from_secs(240), async {
++        let p = Pair::new("v4p2-render@example.com").await;
++
++        // A 放真件(源坐标 = A 的临时盘;非图片扩展名——remote_thumbs 的
++        // 扩展名过滤使缩略图请求零发,①的 thumbs 断言由此钉面)。
++        let src = tempfile::tempdir().unwrap();
++        let f1 = src.path().join("报告 最终.txt");
++        let f2 = src.path().join("数据.bin");
++        std::fs::write(&f1, b"alpha-content-v4p2").unwrap();
++        std::fs::write(&f2, [0x5Au8, 0x6B, 0x7C, 0x11, 0x22, 0x33]).unwrap();
++
++        // ①note_copy 建条:B 记一条 origin=A 的远端条目(SetDeferred 壳
++        // 命令在通道缓冲——e2e 无 clipwin,无害空转)。
++        let r = call(
++            &p.ipc_b,
++            "clipboard.note_copy",
++            json!({
++                "device": p.dev_a,
++                "paths": [f1.to_string_lossy(), f2.to_string_lossy()],
++            }),
++        )
++        .await;
++        assert_eq!(r["ok"], json!(true), "note_copy 应 ok: {r}");
++        let e = p.find_entry(&p.dev_a);
++        let id = e["id"].as_str().unwrap().to_string();
++        assert_eq!(e["originDevice"], json!(p.dev_a), "origin=坐标设备");
++        let names: Vec<&str> = e["files"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(|f| f["name"].as_str().unwrap())
++            .collect();
++        assert_eq!(names, vec!["报告 最终.txt", "数据.bin"], "排序规范化(path 码点序)");
++        assert!(
++            e["thumbs"].as_array().unwrap().is_empty(),
++            "非图片零缩略图(T8 携带过滤): {e}"
++        );
++
++        // ②拉取落盘:直驱执行核心 → clip-cache/<id>/ 文件名字节相等。
++        let dest = p.home_b().join("clip-cache").join(&id);
++        let got = p
++            .daemon_b
++            .clipboard_render_execute(&id)
++            .await
++            .expect("首次拉取应成功");
++        let want = [
++            ("数据.bin", vec![0x5Au8, 0x6B, 0x7C, 0x11, 0x22, 0x33]),
++            ("报告 最终.txt", b"alpha-content-v4p2".to_vec()),
++        ];
++        for (name, content) in &want {
++            let landed = dest.join(name);
++            assert!(got.contains(&landed), "返回路径表含 {name}: {got:?}");
++            assert_eq!(
++                std::fs::read(&landed).unwrap_or_else(|err| panic!("读 {landed:?}: {err}")),
++                *content,
++                "{name} 字节相等"
++            );
++        }
++        let jobs_after_pull = p.clip_cache_download_jobs().await;
++        assert!(
++            jobs_after_pull >= 1,
++            "拉取走 download 作业(任务卡可见): {jobs_after_pull}"
++        );
++
++        // ③源离线:幽灵设备(目录快照无此条)→ 快错 Err 携「设备离线」。
++        let ghost = format!("{0}-ghost", p.dev_a);
++        call(
++            &p.ipc_b,
++            "clipboard.note_copy",
++            json!({ "device": ghost, "paths": ["/远端/不存在.txt"] }),
++        )
++        .await;
++        let ghost_id = p.find_entry(&ghost)["id"].as_str().unwrap().to_string();
++        let err = p
++            .daemon_b
++            .clipboard_render_execute(&ghost_id)
++            .await
++            .expect_err("幽灵源必须失败");
++        assert!(err.contains("设备离线"), "离线快错文案: {err}");
++        // ③的幽灵拉取也建过一张 clip-cache 落点的失败卡——④的零新作业
++        // 断言以「此刻」为基线(失败卡同在计数面,比较前后不变即证)。
++        let jobs_before_repull = p.clip_cache_download_jobs().await;
++
++        // ④幂等重贴:二次执行走缓存快路径——文件仍字节相等,零新下载卡。
++        let got2 = p
++            .daemon_b
++            .clipboard_render_execute(&id)
++            .await
++            .expect("重贴应成功(缓存快路径)");
++        assert_eq!(got2, got, "快路径返回同一路径表");
++        for (name, content) in &want {
++            assert_eq!(
++                std::fs::read(dest.join(name)).unwrap(),
++                *content,
++                "重贴后 {name} 字节仍相等"
++            );
++        }
++        let jobs_after_repull = p.clip_cache_download_jobs().await;
++        assert_eq!(
++            jobs_after_repull, jobs_before_repull,
++            "重贴零新下载作业(缓存快路径)"
++        );
++
++        // ⑤本机源 note_copy:B 记自己盘上的真件 → Local 臂渲染(零下载,
++        // 返回原路径);缺席路径被存在性过滤剔除。
++        let local_dir = tempfile::tempdir().unwrap();
++        let local1 = local_dir.path().join("本机文件.txt");
++        std::fs::write(&local1, b"local-bytes").unwrap();
++        let ghost_path = local_dir.path().join("缺席.txt");
++        call(
++            &p.ipc_b,
++            "clipboard.note_copy",
++            json!({
++                "device": p.dev_b,
++                "paths": [local1.to_string_lossy(), ghost_path.to_string_lossy()],
++            }),
++        )
++        .await;
++        let local_entry = p.find_entry(&p.dev_b);
++        let local_id = local_entry["id"].as_str().unwrap().to_string();
++        assert_eq!(
++            local_entry["files"].as_array().unwrap().len(),
++            1,
++            "缺席路径被本机臂剔除: {local_entry}"
++        );
++        let got_local = p
++            .daemon_b
++            .clipboard_render_execute(&local_id)
++            .await
++            .expect("本机源渲染应成功");
++        assert_eq!(got_local, vec![local1.clone()], "Local 臂返回原路径(零下载)");
++
++        p.shutdown().await;
++    })
++    .await
++    .expect("render e2e exceeded 240s");
++}

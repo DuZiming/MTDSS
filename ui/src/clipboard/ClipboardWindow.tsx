@@ -44,7 +44,6 @@ import {
   type ClipTab,
 } from "../lib/clipboardwire";
 import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
-import { IcX } from "../components/icons";
 import CurrentPage from "./CurrentPage";
 import HistoryPage from "./HistoryPage";
 
@@ -73,22 +72,6 @@ const titleStyle: CSSProperties = {
   overflow: "hidden",
   textOverflow: "ellipsis",
   whiteSpace: "nowrap",
-};
-
-/// 标题栏圆钮(关闭):28px 方位,悬停 --hover 面随主题。
-const titleBtnStyle: CSSProperties = {
-  display: "inline-flex",
-  alignItems: "center",
-  justifyContent: "center",
-  width: 28,
-  height: 28,
-  flexShrink: 0,
-  border: "none",
-  borderRadius: 6,
-  padding: 0,
-  background: "transparent",
-  color: "var(--muted)",
-  cursor: "pointer",
 };
 
 /// 页签行:当前/历史两签(互斥渲染——换签卸旧挂新,页面重挂自整拉)。
@@ -228,15 +211,7 @@ export default function ClipboardWindow() {
     >
       <div style={titleBarStyle}>
         <span style={titleStyle}>{t("clipboardwin.title")}</span>
-        <button
-          type="button"
-          style={titleBtnStyle}
-          title={t("clipboardwin.close")}
-          aria-label={t("clipboardwin.close")}
-          onClick={() => void closeClipboardWindow().catch(() => {})}
-        >
-          <IcX size={15} />
-        </button>
+
       </div>
       <div style={tabBarStyle} role="tablist">
         <button

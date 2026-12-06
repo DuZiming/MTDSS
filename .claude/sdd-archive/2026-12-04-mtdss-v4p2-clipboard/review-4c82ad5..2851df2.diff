@@ -1,0 +1,1046 @@
+# Review package: 4c82ad5..2851df2
+
+## Commits
+2851df2 feat(v4p2): 剪切板窗口实时刷新/捕获开关/导入钮/热键唤起
+
+## Files changed
+ ui/src/clipboard/ClipboardWindow.tsx | 365 +++++++++++++++++++++++++++++++++--
+ ui/src/clipboard/CurrentPage.tsx     |  44 ++++-
+ ui/src/clipboard/HistoryPage.tsx     |  50 ++++-
+ ui/src/i18n/zh.json                  |  12 +-
+ ui/src/lib/clipboardui.test.ts       |  74 ++++++-
+ ui/src/lib/clipboardui.ts            |  34 ++++
+ 6 files changed, 550 insertions(+), 29 deletions(-)
+
+## Diff
+diff --git a/ui/src/clipboard/ClipboardWindow.tsx b/ui/src/clipboard/ClipboardWindow.tsx
+index e39d195..56ee41d 100644
+--- a/ui/src/clipboard/ClipboardWindow.tsx
++++ b/ui/src/clipboard/ClipboardWindow.tsx
+@@ -1,34 +1,65 @@
+-/// 超级剪切板独立窗(V4-2):标题栏(「超级剪切板」+ ⚙ 占位 + 关闭)+
+-/// 当前/历史两页签。Task 11 落窗壳;Task 12 点亮当前页(CurrentPage 叠
+-/// 卡)+ 热键唤起自听(主窗已关时 `daemon://open-clipboard` 只达本窗,自
+-/// 听补位开/置前——ACL 面 capabilities default.json windows 已补
+-/// "clipboard");Task 13 点亮历史页(HistoryPage:过滤/搜索/按天分组/
+-/// 行展开/删除/续载)。窗体由 ipc_bridge `open_clipboard_window` 运行时
++/// 超级剪切板独立窗(V4-2):标题栏(「超级剪切板」+「导入系统剪切板」
++/// + ⚙ 自动捕获开关弹层 + 关闭)+ 当前/历史两页签。Task 11 落窗壳;
++/// Task 12 点亮当前页(CurrentPage 叠卡)+ 热键唤起自听(主窗已关时
++/// `daemon://open-clipboard` 只达本窗,自听补位开/置前——ACL 面
++/// capabilities default.json windows 已补 "clipboard");Task 13 点亮
++/// 历史页(HistoryPage:过滤/搜索/按天分组/行展开/删除/续载);Task 14
++/// 接实时层:onClipboardChanged 经 ClipChangedCoalescer 去抖合并(连发
++/// =一轮拉取)翻 mergeTick,活动页各自拉首页增量 mergeIncoming 并入
++/// (不整拉——滚动/展开/翻面视态不动)。「导入系统剪切板」=
++/// importClipboard(daemon CaptureNow 读现行剪切板,条目经事件回流;
++/// 反馈启发式:2s 反馈窗内见事件=「已导入」,未见=「剪切板无新内容」
++/// ——同内容 hash 去重不发事件,恰好落「无新内容」面,见 onImport 注);
++/// ⚙ 弹层 capture_get/set,开层读 daemon 权威值(默认不预设),翻转变
++/// 乐观更新败回滚(CaptureNow 手动导入不问开关=daemon 钉死)。
++///
++/// 去抖窗长:沿用 wire 侧 CLIP_CHANGED_QUIET_MS(120ms,带单测的专用
++/// 合并器)——「连发收敛为一轮」意图一致且上界延迟更低(实时性优先),
++/// 非任务文本的 ~500ms 档;要调窗长只动该常量。
++/// 窗体由 ipc_bridge `open_clipboard_window` 运行时
+ /// 创建(label="clipboard" 单例置前),Esc/✕ 经 `close_clipboard_window`
+ /// 收口(Rust destroy,自定义命令面免 capabilities)。
+ ///
+ /// 样式纪律:全部走 React 内联样式 + themes.css 令牌(零字面色)——
+ /// field r14 #2 教训:运行时 <style> 注入会被服务面 CSP 拒,内联样式
+ /// 属性走 CSSOM 不受限;themes.css 由入口 main.tsx 构建期引入(<link>
+ /// 同源放行)。主题:入口 main.tsx 挂载前落 data-theme(无闪烁);挂载
+ /// 后监听 storage 事件尽力跟随主窗切换(同源 localStorage 共享,跨窗
+ /// 事件为尽力面,窗重开必然正确)。
+-import { useEffect, useState, type CSSProperties } from "react";
++import { useEffect, useRef, useState, type CSSProperties } from "react";
+ import { useTranslation } from "react-i18next";
+ 
+-import { closeClipboardWindow, clipboardPageRequested, openClipboardWindow, type ClipTab } from "../lib/clipboardwire";
++import {
++  CLIP_CHANGED_QUIET_MS,
++  ClipChangedCoalescer,
++  captureGet,
++  captureSet,
++  closeClipboardWindow,
++  clipboardPageRequested,
++  importClipboard,
++  onClipboardChanged,
++  openClipboardWindow,
++  type ClipTab,
++} from "../lib/clipboardwire";
+ import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
+ import { IcGear, IcX } from "../components/icons";
+ import CurrentPage from "./CurrentPage";
+ import HistoryPage from "./HistoryPage";
+ 
++/// 导入反馈窗长(启发式,文档面):importClipboard 即返 pending,真读取
++/// 异步落 store 才发事件——发钮后 2s 内见到 clipboard_changed 即认「已
++/// 导入」;未见(无可捕获内容/同内容 hash 去重不发事件)认「无新内容」。
++const IMPORT_FEEDBACK_MS = 2000;
++/// 反馈小字短驻时长(反馈兑出后 2.5s 自清,单槽后到换前)。
++const HINT_TTL_MS = 2500;
++
+ /// 标题栏:chrome 面 + 发丝底缘,左题右钮(单行 40px,420px 窗宽不折行)。
+ const titleBarStyle: CSSProperties = {
+   display: "flex",
+   alignItems: "center",
+   gap: 6,
+   height: 40,
+   flexShrink: 0,
+   padding: "0 8px 0 12px",
+   background: "var(--chrome)",
+   borderBottom: "1px solid var(--hair)",
+@@ -38,37 +69,65 @@ const titleStyle: CSSProperties = {
+   fontSize: 13,
+   fontWeight: 600,
+   color: "var(--text)",
+   flex: "1 1 auto",
+   minWidth: 0,
+   overflow: "hidden",
+   textOverflow: "ellipsis",
+   whiteSpace: "nowrap",
+ };
+ 
+-/// 标题栏圆钮(齿轮占位/关闭):28px 方位,悬停 --hover 面随主题。
++/// 标题栏圆钮(⚙/关闭):28px 方位,悬停 --hover 面随主题。
+ const titleBtnStyle: CSSProperties = {
+   display: "inline-flex",
+   alignItems: "center",
+   justifyContent: "center",
+   width: 28,
+   height: 28,
+   flexShrink: 0,
+   border: "none",
+   borderRadius: 6,
+   padding: 0,
+   background: "transparent",
+   color: "var(--muted)",
+   cursor: "pointer",
+ };
+ 
+-/// 页签行:当前/历史两签(本任务纯视觉,无内容面)。
++/// ⚙ 激活态(弹层开着):sel 面 + accent 色,随主题。
++const titleBtnActiveStyle: CSSProperties = {
++  ...titleBtnStyle,
++  background: "var(--sel)",
++  color: "var(--accent)",
++};
++
++/// 「导入系统剪切板」文字钮(标题栏右侧 ⚙ 左,常驻——spec §5:OFF 手动
++/// 入条的落点,ON 时也可用):发丝边胶囊,surface 面。
++const importBtnStyle: CSSProperties = {
++  flexShrink: 0,
++  border: "1px solid var(--hair)",
++  borderRadius: "var(--rctl)",
++  padding: "4px 10px",
++  fontSize: 12,
++  background: "var(--surface)",
++  color: "var(--text)",
++  cursor: "pointer",
++  whiteSpace: "nowrap",
++};
++
++/// 导入反馈小字(标题栏内短驻):ok=绿 / muted=灰 / err=红,色随主题。
++const titleHintBaseStyle: CSSProperties = {
++  flexShrink: 0,
++  fontSize: 11.5,
++  whiteSpace: "nowrap",
++};
++
++/// 页签行:当前/历史两签(互斥渲染——换签卸旧挂新,页面重挂自整拉)。
+ const tabBarStyle: CSSProperties = {
+   display: "flex",
+   gap: 4,
+   flexShrink: 0,
+   padding: "8px 12px",
+   borderBottom: "1px solid var(--hair)",
+   background: "var(--surface)",
+ };
+ 
+ const tabBtnStyle: CSSProperties = {
+@@ -92,35 +151,166 @@ const tabActiveStyle: CSSProperties = {
+ /// 翻面/确认);历史页 = HistoryPage(Task 13,自管过滤/搜索/续载)。
+ const contentStyle: CSSProperties = {
+   flex: "1 1 auto",
+   minHeight: 0,
+   display: "flex",
+   flexDirection: "column",
+   overflow: "hidden",
+   background: "var(--surface)",
+ };
+ 
++/// ⚙ 弹层(捕获开关):标题栏正下右挂小卡(menu 面:发丝边+菜单影)。
++const popoverStyle: CSSProperties = {
++  position: "absolute",
++  top: 44,
++  right: 8,
++  zIndex: 300,
++  width: 236,
++  display: "flex",
++  flexDirection: "column",
++  gap: 8,
++  padding: "10px 12px",
++  background: "var(--surface)",
++  border: "1px solid var(--hair)",
++  borderRadius: "var(--rctl)",
++  boxShadow: "var(--shadow-menu)",
++};
++
++const popRowStyle: CSSProperties = {
++  display: "flex",
++  alignItems: "center",
++  justifyContent: "space-between",
++  gap: 8,
++};
++
++const popLabelStyle: CSSProperties = {
++  fontSize: 12.5,
++  color: "var(--text)",
++};
++
++/// 开关(内联复刻主窗 .settings-switch 胶囊滑钮——本窗不引 App.css,壳
++/// 纪律=内联样式+themes.css 令牌;几何一致 34×20/钮 14,accent 点亮)。
++const switchBaseStyle: CSSProperties = {
++  flexShrink: 0,
++  position: "relative",
++  width: 34,
++  height: 20,
++  borderRadius: 10,
++  border: "1px solid var(--hair)",
++  background: "var(--surface)",
++  cursor: "pointer",
++  padding: 0,
++};
++
++const switchOnStyle: CSSProperties = {
++  ...switchBaseStyle,
++  background: "color-mix(in srgb, var(--accent) 22%, var(--surface))",
++  borderColor: "var(--accent)",
++};
++
++const knobBaseStyle: CSSProperties = {
++  position: "absolute",
++  top: 2,
++  left: 2,
++  width: 14,
++  height: 14,
++  borderRadius: "50%",
++  background: "var(--muted)",
++  transition: "left 0.15s ease, background 0.15s ease",
++};
++
++const knobOnStyle: CSSProperties = {
++  ...knobBaseStyle,
++  left: 16,
++  background: "var(--accent)",
++};
++
++const popCaptionStyle: CSSProperties = {
++  fontSize: 11,
++  lineHeight: 1.6,
++  color: "var(--muted)",
++};
++
++const popErrStyle: CSSProperties = {
++  ...popCaptionStyle,
++  color: "var(--err)",
++};
++
+ export default function ClipboardWindow() {
+   const { t } = useTranslation();
+   const [tab, setTab] = useState<ClipTab>("current");
++  /// 实时刷新节拍(Task 14):clipboard_changed 去抖合并后 +1,活动页
++  /// 各自拉首页增量并入(mergeIncoming),不整拉。
++  const [mergeTick, setMergeTick] = useState(0);
++  /// 导入反馈小字(单槽;kind 定色)。
++  const [importHint, setImportHint] = useState<{
++    kind: "ok" | "muted" | "err";
++    text: string;
++  } | null>(null);
++  /// ⚙ 弹层与捕获开关:开层读 daemon 权威值(null=读取中,不预设默认),
++  /// 翻转乐观更新败回滚;busy 在途禁点防连点竞写。
++  const [gearOpen, setGearOpen] = useState(false);
++  const [capEnabled, setCapEnabled] = useState<boolean | null>(null);
++  const [capBusy, setCapBusy] = useState(false);
++  const [capErr, setCapErr] = useState<string | null>(null);
++
++  const gearBtnRef = useRef<HTMLButtonElement | null>(null);
++  const popRef = useRef<HTMLDivElement | null>(null);
++  /// 导入反馈窗(发钮后 2s 内见事件=已导入;句柄供事件先到时取消)。
++  const importWaitRef = useRef(false);
++  const importTimerRef = useRef<number | null>(null);
++
++  const clearImportTimer = (): void => {
++    if (importTimerRef.current != null) {
++      window.clearTimeout(importTimerRef.current);
++      importTimerRef.current = null;
++    }
++  };
++  /// 卸载收口:挂起的导入反馈窗取消(不再兑「无新内容」)。
++  useEffect(() => () => clearImportTimer(), []);
+ 
+-  /// Esc = 关窗(收口面经 close_clipboard_window → Rust destroy;失败
+-  /// 静默——窗亡即达,无重试面)。
++  /// Esc = 收口两段式:弹层开着先收弹层,再按才关窗(收口面经
++  /// close_clipboard_window → Rust destroy;失败静默——窗亡即达,无重试面)。
+   useEffect(() => {
+     const onKey = (e: KeyboardEvent): void => {
+       if (e.key === "Escape") {
++        if (gearOpen) {
++          setGearOpen(false);
++          return;
++        }
+         void closeClipboardWindow().catch(() => {});
+       }
+     };
+     document.addEventListener("keydown", onKey);
+     return () => document.removeEventListener("keydown", onKey);
+-  }, []);
++  }, [gearOpen]);
++
++  /// 实时刷新(Task 14):daemon://clipboard_changed 连发(批量记条/对端
++  /// push/捕获)经 ClipChangedCoalescer 尾沿去抖收敛为一轮(窗内新事件
++  /// 重置计时),满窗翻 mergeTick——只活动页在挂(两页签互斥渲染,换签
++  /// 重挂自整拉),各自拉首页增量并入。同一回调顺带兑导入反馈窗(「已
++  /// 导入」启发式的见事件半边)。
++  useEffect(() => {
++    const coalescer = new ClipChangedCoalescer(() => {
++      if (importWaitRef.current) {
++        importWaitRef.current = false;
++        clearImportTimer();
++        setImportHint({ kind: "ok", text: t("clipboardwin.importOk") });
++      }
++      setMergeTick((n) => n + 1);
++    }, CLIP_CHANGED_QUIET_MS);
++    const un = onClipboardChanged((ids) => coalescer.push(ids));
++    return () => {
++      coalescer.dispose();
++      void un.then((u) => u());
++    };
++  }, [t]);
+ 
+   /// 热键唤起自听(V4-2 Task 12 carried fix):daemon Alt+Shift+V 拉起
+   /// ui.exe --clipboard-page → 单实例回调转发 `daemon://open-clipboard`。
+   /// 主窗在场时主窗监听器开窗(既有);**主窗已关**(托盘模式)时转发
+   /// 只达本窗——自听补位,同样走 openClipboardWindow(窗在场=单例置前,
+   /// 缺席不可能——本监听器就活在该窗里)。ACL 面:capabilities
+   /// default.json windows 数组已补 "clipboard",event.listen 方可达。
+   useEffect(() => {
+     const un = clipboardPageRequested(() => void openClipboardWindow().catch(() => {}));
+     return () => {
+@@ -134,62 +324,197 @@ export default function ClipboardWindow() {
+   useEffect(() => {
+     const onStorage = (e: StorageEvent): void => {
+       if (e.key === THEME_STORAGE_KEY || e.key === null) {
+         document.documentElement.dataset.theme = loadTheme();
+       }
+     };
+     window.addEventListener("storage", onStorage);
+     return () => window.removeEventListener("storage", onStorage);
+   }, []);
+ 
++  /// 反馈小字自清(短驻,单槽后到换前)。
++  useEffect(() => {
++    if (importHint == null) return;
++    const h = window.setTimeout(() => setImportHint(null), HINT_TTL_MS);
++    return () => window.clearTimeout(h);
++  }, [importHint]);
++
++  /// 「导入系统剪切板」(常驻;CaptureNow 不问捕获开关=daemon 钉死「手
++  /// 动导入无视开关」,无双重捕获面):发 clipboard.import 即返 pending,
++  /// daemon 泵线程读现行剪切板→入 store→变更才广播(同内容 hash 去重
++  /// 不发),条目经事件→合并器→mergeTick 回流上屏。反馈启发式(文档
++  /// 面,见 IMPORT_FEEDBACK_MS 注):2s 反馈窗内见事件=「已导入」;窗满
++  /// 未见=「剪切板无新内容」;RPC 失败=直落「导入失败」。窗内禁点防重
++  /// 入(重复导入同内容恒无新条,禁点免误导性「无新内容」回执)。
++  const onImport = (): void => {
++    if (importWaitRef.current) return;
++    setImportHint(null);
++    importWaitRef.current = true;
++    importTimerRef.current = window.setTimeout(() => {
++      importWaitRef.current = false;
++      importTimerRef.current = null;
++      setImportHint({ kind: "muted", text: t("clipboardwin.importNone") });
++    }, IMPORT_FEEDBACK_MS);
++    void importClipboard().catch(() => {
++      if (!importWaitRef.current) return; // 事件已先兑「已导入」,失败回执作废
++      importWaitRef.current = false;
++      clearImportTimer();
++      setImportHint({ kind: "err", text: t("clipboardwin.importFailed") });
++    });
++  };
++
++  /// ⚙ 开层:读 daemon settings 权威值(captureGet;默认关由 daemon 定,
++  /// UI 不预设),读取中开关灰显。
++  const openGear = (): void => {
++    setGearOpen(true);
++    setCapErr(null);
++    setCapEnabled(null);
++    void captureGet()
++      .then((r) => setCapEnabled(r.enabled))
++      .catch(() => setCapErr(t("clipboardwin.captureLoadFailed")));
++  };
++
++  /// 翻转自动捕获(乐观+回滚):先落期望值再 captureSet;失败回滚并落
++  /// 错误行(弹层内小字,不关层)。在途禁点防连点竞写。
++  const onToggleCapture = (): void => {
++    if (capBusy || capEnabled == null) return;
++    const next = !capEnabled;
++    setCapEnabled(next);
++    setCapErr(null);
++    setCapBusy(true);
++    void captureSet(next)
++      .catch(() => {
++        setCapEnabled(!next);
++        setCapErr(t("clipboardwin.captureSetFailed"));
++      })
++      .finally(() => setCapBusy(false));
++  };
++
++  /// 弹层外点收层(mousedown):⚙ 钮自身豁免——再点 ⚙ 走 onClick 翻转,
++  /// 不被「外点先收后开」吞掉;Esc 收层在键盘 effect(弹层先行不关窗)。
++  useEffect(() => {
++    if (!gearOpen) return;
++    const onDown = (e: MouseEvent): void => {
++      const target = e.target as Node | null;
++      if (target == null) return;
++      if (popRef.current?.contains(target)) return;
++      if (gearBtnRef.current?.contains(target)) return;
++      setGearOpen(false);
++    };
++    document.addEventListener("mousedown", onDown);
++    return () => document.removeEventListener("mousedown", onDown);
++  }, [gearOpen]);
++
+   return (
+-    <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
++    <div
++      style={{
++        display: "flex",
++        flexDirection: "column",
++        height: "100%",
++        position: "relative", // ⚙ 弹层 absolute 挂点
++      }}
++    >
+       <div style={titleBarStyle}>
+         <span style={titleStyle}>{t("clipboardwin.title")}</span>
+-        {/* ⚙ 占位(捕获开关等设置面随后续任务点亮):禁用态灰显占位,
+-            位置与语义先占定 */}
++        {importHint != null && (
++          <span
++            role="status"
++            style={{
++              ...titleHintBaseStyle,
++              color:
++                importHint.kind === "ok"
++                  ? "var(--ok)"
++                  : importHint.kind === "err"
++                    ? "var(--err)"
++                    : "var(--muted)",
++            }}
++          >
++            {importHint.text}
++          </span>
++        )}
++        <button type="button" style={importBtnStyle} onClick={onImport}>
++          {t("clipboardwin.importBtn")}
++        </button>
+         <button
+           type="button"
+-          style={{ ...titleBtnStyle, cursor: "default", opacity: 0.5 }}
+-          disabled
++          ref={gearBtnRef}
++          style={gearOpen ? titleBtnActiveStyle : titleBtnStyle}
+           title={t("clipboardwin.settingsHint")}
+           aria-label={t("clipboardwin.settingsHint")}
++          aria-expanded={gearOpen}
++          onClick={() => (gearOpen ? setGearOpen(false) : openGear())}
+         >
+           <IcGear size={15} />
+         </button>
+         <button
+           type="button"
+           style={titleBtnStyle}
+           title={t("clipboardwin.close")}
+           aria-label={t("clipboardwin.close")}
+           onClick={() => void closeClipboardWindow().catch(() => {})}
+         >
+           <IcX size={15} />
+         </button>
+       </div>
++      {/* ⚙ 弹层(捕获开关):开层才挂;外点/Esc/再点 ⚙ 收 */}
++      {gearOpen && (
++        <div style={popoverStyle} ref={popRef}>
++          <div style={popRowStyle}>
++            <span style={popLabelStyle}>{t("clipboardwin.captureLabel")}</span>
++            <button
++              type="button"
++              role="switch"
++              aria-checked={capEnabled === true}
++              aria-label={t("clipboardwin.captureLabel")}
++              disabled={capEnabled == null || capBusy}
++              style={
++                capEnabled == null || capBusy
++                  ? {
++                      ...(capEnabled ? switchOnStyle : switchBaseStyle),
++                      opacity: 0.55,
++                      cursor: "default",
++                    }
++                  : capEnabled
++                    ? switchOnStyle
++                    : switchBaseStyle
++              }
++              onClick={onToggleCapture}
++            >
++              <span aria-hidden="true" style={capEnabled ? knobOnStyle : knobBaseStyle} />
++            </button>
++          </div>
++          <div style={popCaptionStyle}>{t("clipboardwin.captureCaption")}</div>
++          {capErr != null && (
++            <div style={popErrStyle} role="alert">
++              {capErr}
++            </div>
++          )}
++        </div>
++      )}
+       <div style={tabBarStyle} role="tablist">
+         <button
+           type="button"
+           role="tab"
+           aria-selected={tab === "current"}
+           style={tab === "current" ? tabActiveStyle : tabBtnStyle}
+           onClick={() => setTab("current")}
+         >
+           {t("clipboardwin.tabCurrent")}
+         </button>
+         <button
+           type="button"
+           role="tab"
+           aria-selected={tab === "history"}
+           style={tab === "history" ? tabActiveStyle : tabBtnStyle}
+           onClick={() => setTab("history")}
+         >
+           {t("clipboardwin.tabHistory")}
+         </button>
+       </div>
+-      {/* 当前页=叠卡(Task 12);历史页=过滤/搜索/分组列表(Task 13) */}
++      {/* 当前页=叠卡(Task 12);历史页=过滤/搜索/分组列表(Task 13);
++          mergeTick=Task 14 实时节拍(两页签互斥渲染,只活动页在挂收拍) */}
+       <div style={contentStyle} role="tabpanel">
+-        {tab === "current" ? <CurrentPage /> : <HistoryPage />}
++        {tab === "current" ? <CurrentPage mergeTick={mergeTick} /> : <HistoryPage mergeTick={mergeTick} />}
+       </div>
+     </div>
+   );
+ }
+diff --git a/ui/src/clipboard/CurrentPage.tsx b/ui/src/clipboard/CurrentPage.tsx
+index 59eefdf..1ffeb32 100644
+--- a/ui/src/clipboard/CurrentPage.tsx
++++ b/ui/src/clipboard/CurrentPage.tsx
+@@ -1,35 +1,38 @@
+ /// 当前页(V4-2 Task 12,spec §5):叠卡(每 last_device 最新一张,最新在
+ /// 最上)+ 滚轮翻面(仅浏览,不动系统剪切板)+ 右下「确 定」主钮(置顶:
+ /// 文字写系统剪切板/文件挂延迟渲染壳,同一 confirmEntry RPC,kind 分叉在
+ /// daemon 侧)。
+ ///
+ /// 数据面:listClipboard("current")(daemon 已投影)进 **原始 entries**,
+ /// 卡组经 currentCards(纯函数)客户端再投影——Task 14 mergeIncoming 增量
+ /// 合并后同一管道复原投影,合并语义与刷新语义共用一条路。设备名/点色取
+ /// devices 快照(daemonDevices;失败降级:id 直显/中性点色,不挡卡组)。
+-/// refreshKey prop:父级(Task 14 live updates)翻转即整单重拉,本页自管
+-/// 翻面索引与确认在途态。
++/// refreshKey prop:父级翻转即整单重拉,本页自管翻面索引与确认在途态。
++/// mergeTick prop(Task 14):clipboard_changed 去抖节拍,本页拉 current
++/// 首页经 mergeIncoming 并入——不整拉,翻面索引/视态不动;新卡前置=最新
++/// 在顶(叠卡语义天然显新),devices 快照顺带刷新(失败不覆盖既有)。
++/// mergeTick 以挂载时刻值为初值(不追旧拍——换签重挂自整拉,冷拍无义)。
+ ///
+ /// 翻面:原生非 passive wheel 监听(React onWheel 根节点 passive 化,
+ /// preventDefault 会失效)叠增量累计(触控板动量一条流翻一档,不逐事件
+ /// 翻穿),只翻本地索引;卡面永不出 confirm 侧效应。
+ /// 「确 定」:在途禁用;成→toast「已置顶」+重拉(置顶后卡序变化);
+ /// 败→底栏内联错误行(4s 自清),不动卡序。
+ ///
+ /// 样式:React 内联样式 + themes.css 令牌,零字面色(壳同款;叠缝条/卡面
+ /// 细则见 EntryCard)。
+ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+ import { useTranslation } from "react-i18next";
+ 
+ import EntryCard from "./EntryCard";
+-import { currentCards } from "../lib/clipboardui";
++import { currentCards, mergeIncoming } from "../lib/clipboardui";
+ import { confirmEntry, listClipboard, type WireEntry } from "../lib/clipboardwire";
+ import { daemonDevices } from "../lib/daemon";
+ import type { DeviceInfo } from "../lib/derived";
+ import { deviceColorMap } from "../lib/favorites";
+ 
+ /// 叠卡几何:后卡露 12px 底边(spec §5),最多可视 4 层(更深的盖在层下,
+ /// 淡出防重复边),叠位区底部留 4 层储备。
+ const PEEK_STEP = 12;
+ const MAX_PEEK = 4;
+ const PEEK_RESERVE = PEEK_STEP * MAX_PEEK;
+@@ -153,36 +156,44 @@ const toastStyle: CSSProperties = {
+   color: "var(--toast-fg)",
+   borderRadius: 999,
+   padding: "6px 16px",
+   fontSize: 12,
+   whiteSpace: "nowrap",
+   boxShadow: "var(--shadow-toast)",
+ };
+ 
+ // ---------- 主件 ----------
+ 
+-export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number }) {
++export default function CurrentPage({
++  refreshKey = 0,
++  mergeTick = 0,
++}: {
++  refreshKey?: number;
++  mergeTick?: number;
++}) {
+   const { t } = useTranslation();
+   /// 原始 entries(daemon current 投影;null=首拉中)→ 卡组客户端再投影
+   /// (currentCards 幂等,Task 14 merge 后同管道复原投影)。
+   const [entries, setEntries] = useState<WireEntry[] | null>(null);
+   const [loadFailed, setLoadFailed] = useState(false);
+   const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
+   /// 相对时间基准(装载/刷新时刻;不逐帧 Date.now,免时间戳抖动)。
+   const [now, setNow] = useState(() => Date.now());
+   const [flip, setFlip] = useState(0);
+   const [confirmBusy, setConfirmBusy] = useState(false);
+   const [toast, setToast] = useState<string | null>(null);
+   const [errLine, setErrLine] = useState<string | null>(null);
+ 
+   /// 首拉判位 ref:失败时无旧数据才落错误面;有旧数据静默保旧。
+   const loadedRef = useRef(false);
++  /// 实时合并判位(初值=挂载时刻节拍:不追旧拍,换签重挂自整拉)。
++  const lastMergeRef = useRef(mergeTick);
+   /// wheel 处理器读卡组长度用(ref 免重绑监听器)。
+   const countRef = useRef(0);
+   const stackRef = useRef<HTMLDivElement | null>(null);
+   /// 滚轮手势态(累计增量/单翻闩/末事件时刻,performance.now 单调)。
+   const accRef = useRef(0);
+   const latchRef = useRef(false);
+   const lastWheelRef = useRef(0);
+ 
+   const cards = useMemo(() => (entries != null ? currentCards(entries) : null), [entries]);
+   /// 翻面索引渲染期钳制(卡组缩水/重拉后不悬空)。
+@@ -225,20 +236,45 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
+       loadedRef.current = true;
+     } catch {
+       if (!loadedRef.current) setLoadFailed(true);
+     }
+   }, []);
+ 
+   useEffect(() => {
+     void reload();
+   }, [reload, refreshKey]);
+ 
++  /// 实时合并(Task 14,Review Focus 5):父级收 clipboard_changed 去抖
++  /// 翻 mergeTick,本页拉 current 首页 mergeIncoming 并入——**不整拉**,
++  /// entries 原位更新,卡组经 currentCards 同一管道复原投影(useMemo 随
++  /// entries 重算);翻面索引不动(新卡前置=最新在顶,叠卡语义天然显新;
++  /// 深翻位随前置右移一格,可接受的稳定序代价,不主动追平)。合并拉取
++  /// 失败静默保旧(与 reload 失败同口径);devices 快照顺带刷新(失败不
++  /// 覆盖既有命名)。无互斥闸:与确 定后的 reload 并发时,谁后到谁覆盖,
++  /// 两者都取自服务端新态,收敛一致。
++  useEffect(() => {
++    if (mergeTick === lastMergeRef.current) return;
++    lastMergeRef.current = mergeTick;
++    void listClipboard("current")
++      .then((page) => {
++        setEntries((prev) => (prev == null ? page.entries : mergeIncoming(prev, page.entries)));
++        setNow(Date.now());
++        return daemonDevices().catch(() => null);
++      })
++      .then((devs) => {
++        if (devs != null) setDevices(devs.devices);
++      })
++      .catch(() => {
++        // 增量拉取失败静默:已有卡面保旧,下一事件/整拉自愈
++      });
++  }, [mergeTick]);
++
+   /// 卡组长度镜像(effect 同步,不在渲染期写 ref);wheel 处理器事件期读。
+   useEffect(() => {
+     countRef.current = cards?.length ?? 0;
+   }, [cards]);
+ 
+   /// 滚轮翻面(原生非 passive;React 根面 wheel 监听 passive 化,
+   /// preventDefault 会失效——翻面绝不滚动壳页)。单手势单档(见
+   /// QUIET_WHEEL_MS 注):静默间隔开新手势,同手势累计过阈只翻一档并闩,
+   /// 动量长尾不连翻;首尾钳制;≤1 张卡不响应。仅动本地索引,零剪贴板
+   /// 侧效应。依赖 stackMounted:装载/错误/空态分支 stack 不上屏,空→
+diff --git a/ui/src/clipboard/HistoryPage.tsx b/ui/src/clipboard/HistoryPage.tsx
+index 89b3248..4fa7ffb 100644
+--- a/ui/src/clipboard/HistoryPage.tsx
++++ b/ui/src/clipboard/HistoryPage.tsx
+@@ -18,20 +18,29 @@
+ /// 位)。确 定=confirmEntry(同当前页置顶语义:成功 toast「已置顶」+整单
+ /// 重拉+收起展开+回顶——条目 last_copied_ms 已翻新,置顶后可见)。
+ ///
+ /// 悬停面:本窗不引 App.css(壳纪律=内联样式+themes.css 令牌),行悬停
+ /// ✕ 显隐走 JS hover 态(onMouseEnter/Leave;✕ 槽位常驻免跳动,隐态
+ /// opacity 0 + tabIndex=-1 出 Tab 序)。
+ /// 滚动位置:续载=尾部追加浏览器不跳;整单重拉仅在 q 变化/确 定后回顶,
+ /// refreshKey 触发的后台刷新不回顶(不扰阅读)。全文 getEntry 仅对
+ /// text_truncated 条目发(非截断 list 页 text 即全文),模块级 FIFO 缓存
+ /// 帽 50(EntryCard thumbCache 同炉:成功才长驻,展开往返不重取)。
++/// 实时合并(Task 14,Review Focus 5):clipboard_changed 去抖节拍
++/// mergeTick → 以**当前 q** 拉首页增量 mergeIncoming 并入——不整拉、不
++/// 回顶、不收展开(expandedId 按 id,原位更新不破)。头插楔子的解:新
++/// 条前置立即可见;位置游标按原始页长推进的语义天然容忍头插(窗内重影
++/// 由展示层去重吞、窗后新条照收,T13 注)。参与同一 busy/seq 闸:整拉/
++/// 续载在途时**不消耗节拍**(在途操作落地后 effect 重跑再并,事件不丢),
++/// 合并自身在途挡续载(两路 setEntries 互斥)。远端删除不做活体摘除
++/// (首页增量覆盖不到深处分页,缺席≠已删——mergeIncoming 注;墓碑可见
++/// 化走既有整拉路:换签/换 q/确 定)。
+ import {
+   useCallback,
+   useEffect,
+   useMemo,
+   useRef,
+   useState,
+   type CSSProperties,
+   type KeyboardEvent as ReactKeyboardEvent,
+   type ReactNode,
+ } from "react";
+@@ -40,21 +49,21 @@ import { useTranslation } from "react-i18next";
+ import { ThumbTile, TintedTile } from "./EntryCard";
+ import {
+   CLIP_LIST_DEFAULT_LIMIT,
+   confirmEntry,
+   deleteEntry,
+   getEntry,
+   listClipboard,
+   type ClipFilter,
+   type WireEntry,
+ } from "../lib/clipboardwire";
+-import { entrySubtitle, filterEntries, groupByDay, humanSize, relTime } from "../lib/clipboardui";
++import { entrySubtitle, filterEntries, groupByDay, humanSize, mergeIncoming, relTime } from "../lib/clipboardui";
+ import { daemonDevices } from "../lib/daemon";
+ import type { DeviceInfo } from "../lib/derived";
+ import { deviceColorMap } from "../lib/favorites";
+ import { IcFileTyped, IcX, type IconTintKey } from "../components/icons";
+ import { fileTypeTintKey } from "../lib/filetype";
+ 
+ /// 搜索去抖(尾沿):输入停 300ms 才落 effective q → 重拉。
+ const SEARCH_DEBOUNCE_MS = 300;
+ /// 滚动续载触发余量(距底 ≤48px 即拉)。
+ const LOAD_MORE_MARGIN = 48;
+@@ -629,21 +638,27 @@ function HistoryRow({
+             </button>
+           </div>
+         </div>
+       )}
+     </div>
+   );
+ }
+ 
+ // ---------- 主件 ----------
+ 
+-export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number }) {
++export default function HistoryPage({
++  refreshKey = 0,
++  mergeTick = 0,
++}: {
++  refreshKey?: number;
++  mergeTick?: number;
++}) {
+   const { t } = useTranslation();
+   /// 原始 entries(daemon history 投影,降序;null=首拉中)→ kind 片客户端
+   /// 过滤 → 按天分组。total=daemon 过滤后计数(q 面,kind 片不作用)。
+   const [entries, setEntries] = useState<WireEntry[] | null>(null);
+   const [total, setTotal] = useState(0);
+   const [loadFailed, setLoadFailed] = useState(false);
+   const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
+   const [now, setNow] = useState(() => Date.now());
+   const [chip, setChip] = useState<ClipFilter>("all");
+   const [qInput, setQInput] = useState("");
+@@ -668,20 +683,22 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
+   /// → 误 exhausted → 深分页楔死(评审 R1-3)。整拉(reload)归零重立;
+   /// 删除(删除=daemon 侧列表移位)按窗内行数扣减(见 onDelete)。
+   const cursorRef = useRef(0);
+   /// entries 镜像(事件期读:删除定位被删行在已消费窗内的位置;effect
+   /// 同步不在渲染期写 ref——CurrentPage countRef 同款)。
+   const entriesRef = useRef<WireEntry[] | null>(null);
+   /// 首拉判位:失败时无旧数据才落错误面,复拉失败保旧(CurrentPage 同款)。
+   const loadedRef = useRef(false);
+   /// 回顶判据:上次装载的 q(refreshKey/确 定重拉同 q 不回顶)。
+   const lastQRef = useRef<string | null>(null);
++  /// 实时合并判位(初值=挂载时刻节拍:不追旧拍,换签重挂自整拉)。
++  const lastMergeRef = useRef(mergeTick);
+   const listRef = useRef<HTMLDivElement | null>(null);
+ 
+   /// kind 片客户端过滤(q 恒传 "",理由见模块注钉面)。
+   const visible = useMemo(
+     () => (entries != null ? filterEntries(entries, chip, "") : null),
+     [entries, chip],
+   );
+   const groups = useMemo(
+     () => (visible != null ? groupByDay(visible, now) : null),
+     [visible, now],
+@@ -773,20 +790,49 @@ export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number })
+         busyRef.current = false;
+         setFetching(false);
+       }
+     }
+   }, [entries, total, q]);
+ 
+   useEffect(() => {
+     void reload();
+   }, [reload, refreshKey]);
+ 
++  /// 实时合并(Task 14,Review Focus 5):节拍到来时以**当前 q** 拉首页
++  /// 增量并入(mergeIncoming:新条前置/既有原位更新/缺席保序)——不整
++  /// 拉、不回顶、不收展开,total 重读自拉取页(footer 计数随真)。与整
++  /// 拉/续载共闸防并发互踩:busyRef 在途(整拉/续载/前拍合并)时**不消
++  /// 耗节拍**也不发请求——在途操作落地(entries/total 变更)后本 effect
++  /// 重跑,未消耗节拍照并,事件不丢;合并发请求自身持 busyRef+seq(过期
++  /// 回应丢弃,与 reload/loadMore 同纪律),续载被闸则下轮滚动重试。
++  /// setEntries 函数式( prev 未决也能安全并入);失败静默保旧。
++  useEffect(() => {
++    if (mergeTick === lastMergeRef.current) return; // 节拍已消费
++    if (busyRef.current || entries == null) return; // 在途/未首拉:节拍留待重跑
++    lastMergeRef.current = mergeTick;
++    const my = ++seqRef.current;
++    busyRef.current = true;
++    void listClipboard("history", "all", q, 0, CLIP_LIST_DEFAULT_LIMIT)
++      .then((page) => {
++        if (my !== seqRef.current) return; // 过期回应丢弃
++        setEntries((prev) => (prev == null ? page.entries : mergeIncoming(prev, page.entries)));
++        setTotal(page.total);
++        setNow(Date.now());
++      })
++      .catch(() => {
++        // 增量拉取失败静默:已载面不动,下一事件/整拉自愈
++      })
++      .finally(() => {
++        if (my === seqRef.current) busyRef.current = false;
++      });
++  }, [mergeTick, q, entries]);
++
+   /// 搜索去抖(尾沿 300ms):停键才落 effective q → reload 依 q 身份重拉。
+   useEffect(() => {
+     const h = window.setTimeout(() => setQ(qInput), SEARCH_DEBOUNCE_MS);
+     return () => window.clearTimeout(h);
+   }, [qInput]);
+ 
+   /// 自动续载(钉面补丁):过滤后无可见行而 loaded<total 时接续拉页,直到
+   /// 见命中或耗尽——否则 kind 片把首屏滤空后滚动面无从触发,死局。
+   useEffect(() => {
+     if (entries == null || fetching || exhausted) return;
+diff --git a/ui/src/i18n/zh.json b/ui/src/i18n/zh.json
+index 981f297..bba33dc 100644
+--- a/ui/src/i18n/zh.json
++++ b/ui/src/i18n/zh.json
+@@ -67,24 +67,32 @@
+     "manage": "管理",
+     "devices": "Synshu 设备",
+     "clipboard": "超级剪切板",
+     "loading": "加载中…",
+     "loadFailed": "加载失败",
+     "emptyDir": "空文件夹",
+     "resize": "拖动调整侧栏宽度"
+   },
+   "clipboardwin": {
+     "title": "超级剪切板",
+-    "settingsHint": "设置(即将上线)",
++    "settingsHint": "自动捕获设置",
+     "close": "关闭",
+     "tabCurrent": "当前",
+-    "tabHistory": "历史"
++    "tabHistory": "历史",
++    "importBtn": "导入系统剪切板",
++    "importOk": "已导入",
++    "importNone": "剪切板无新内容",
++    "importFailed": "导入失败",
++    "captureLabel": "自动捕获",
++    "captureCaption": "关闭时仅停本机自动捕获,接收不受影响",
++    "captureLoadFailed": "读取设置失败",
++    "captureSetFailed": "设置失败"
+   },
+   "clipcur": {
+     "cardHint": "{{count}} 张卡 · 滚轮翻面",
+     "confirm": "确 定",
+     "confirmed": "已置顶",
+     "empty": "在任意应用按 Ctrl+C,或点右上「导入系统剪切板」;开启自动捕获请点 ⚙",
+     "loading": "加载中…",
+     "loadFailed": "加载失败",
+     "confirmFailed": "确定失败"
+   },
+diff --git a/ui/src/lib/clipboardui.test.ts b/ui/src/lib/clipboardui.test.ts
+index 79a335a..5cd5987 100644
+--- a/ui/src/lib/clipboardui.test.ts
++++ b/ui/src/lib/clipboardui.test.ts
+@@ -1,27 +1,30 @@
+ /// 剪切板 UI 纯逻辑钉板(V4-2 Task 12):currentCards(每 last_device 最
+ /// 新一张+整体降序+双 tie-break)/ relTime(五档边界)/ entrySubtitle
+-/// (文字字数/文件个数+人读大小,截断附已收录比)/ kindText。
++/// (文字字数/文件个数+人读大小,截断附已收录比)/ kindText。Task 14 增
++/// mergeIncoming(clipboard_changed 增量合并:新条前置/既有原位更新/
++/// 缺席保序/纯函数)。
+ /// zh 文案单源于 clipboardui.ts 本文件(filetype.ts 同款裁定);UI 只渲染。
+ /// 设备徽章点色/名不在此钉:色=64 色板 deviceColorMap(favorites.test.ts
+ /// 已逐字节钉),名=devices 快照投影。手法沿 clipkeys.test.ts(纯逻辑
+ /// 直驱)与 clipboardwire.test.ts(钉面纪律)。
+ import { describe, expect, it } from "vitest";
+ 
+ import type { WireEntry } from "./clipboardwire";
+ import {
+   currentCards,
+   entrySubtitle,
+   filterEntries,
+   groupByDay,
+   humanSize,
+   kindText,
++  mergeIncoming,
+   relTime,
+ } from "./clipboardui";
+ 
+ /// 测试夹具:WireEntry 恒在字段给占位缺省,测试只关心被钉的键。
+ function ent(partial: Partial<WireEntry> & Pick<WireEntry, "id" | "kind">): WireEntry {
+   return {
+     chars: 5,
+     files: [],
+     total_size: 0,
+     origin_device: "dev-a",
+@@ -276,10 +279,79 @@ describe("groupByDay(本地日历日分组:今天/昨天/YYYY-MM-DD)", () => {
+   it("同日多条全落同组,组内序保持(不重排)", () => {
+     const a = ent({ id: "z", kind: "text", last_copied_ms: localMs(2026, 12, 4, 8, 0, 0) });
+     const b = ent({ id: "a", kind: "text", last_copied_ms: localMs(2026, 12, 4, 20, 0, 0) });
+     const c = ent({ id: "m", kind: "text", last_copied_ms: localMs(2026, 12, 4, 12, 0, 0) });
+     const g = groupByDay([a, b, c], now); // 故意乱序入参
+     expect(g).toHaveLength(1);
+     expect(g[0].label).toBe("昨天");
+     expect(g[0].entries.map((e) => e.id)).toEqual(["z", "a", "m"]);
+   });
+ });
++
++describe("mergeIncoming(增量合并:新条前置/既有原位更新/缺席保序;Task 14)", () => {
++  const old1 = ent({ id: "o1", kind: "text", last_copied_ms: 100, chars: 3 });
++  const old2 = ent({ id: "o2", kind: "text", last_copied_ms: 200, chars: 4 });
++  const old3 = ent({ id: "o3", kind: "text", last_copied_ms: 300, chars: 5 });
++
++  it("新条前置:不在旧表的 id 按入流序补在最前", () => {
++    const n1 = ent({ id: "n1", kind: "text", last_copied_ms: 400 });
++    const n2 = ent({ id: "n2", kind: "text", last_copied_ms: 500 });
++    const out = mergeIncoming([old1, old2, old3], [n1, n2]);
++    expect(out.map((e) => e.id)).toEqual(["n1", "n2", "o1", "o2", "o3"]);
++  });
++
++  it("既有条原位更新:位置不动,字段整体换成入流版", () => {
++    const upd2 = ent({ id: "o2", kind: "text", last_copied_ms: 999, chars: 42, last_device: "pc-b" });
++    const out = mergeIncoming([old1, old2, old3], [upd2]);
++    expect(out.map((e) => e.id)).toEqual(["o1", "o2", "o3"]); // 次序不动
++    expect(out[1].chars).toBe(42); // 字段已换
++    expect(out[1].last_copied_ms).toBe(999);
++    expect(out[1].last_device).toBe("pc-b");
++    expect(out[1]).toBe(upd2); // 整对象置换(引用即入流条)
++  });
++
++  it("入流缺席的旧条保序不动;混合批(新+更+缺席)一次到位", () => {
++    const n1 = ent({ id: "n1", kind: "text", last_copied_ms: 400 });
++    const upd3 = ent({ id: "o3", kind: "text", last_copied_ms: 888, chars: 9 });
++    const out = mergeIncoming([old1, old2, old3], [n1, upd3]);
++    expect(out.map((e) => e.id)).toEqual(["n1", "o1", "o2", "o3"]);
++    expect(out[3].chars).toBe(9);
++  });
++
++  it("纯函数:两入参数组与旧条对象都不被改写,返回新数组", () => {
++    const olds = [old1, old2];
++    const inc = [ent({ id: "n1", kind: "text" }), ent({ id: "o1", kind: "text", chars: 77 })];
++    const out = mergeIncoming(olds, inc);
++    expect(out).not.toBe(olds);
++    expect(olds.map((e) => e.id)).toEqual(["o1", "o2"]); // 旧表不动
++    expect(old1.chars).toBe(3); // 旧条对象不被覆写(原位更新=换引用)
++    expect(inc.map((e) => e.id)).toEqual(["n1", "o1"]); // 入流不动
++  });
++
++  it("空入流:旧表原样复制(次序与引用保持)", () => {
++    const olds = [old1, old2];
++    const out = mergeIncoming(olds, []);
++    expect(out.map((e) => e.id)).toEqual(["o1", "o2"]);
++    expect(out[0]).toBe(old1);
++    expect(out).not.toBe(olds);
++  });
++
++  it("空旧表:入流序直出(首拉为空表的冷启面)", () => {
++    const n1 = ent({ id: "n1", kind: "text" });
++    const n2 = ent({ id: "n2", kind: "text" });
++    const out = mergeIncoming([], [n1, n2]);
++    expect(out.map((e) => e.id)).toEqual(["n1", "n2"]);
++  });
++
++  it("双侧皆空 → 空数组", () => {
++    expect(mergeIncoming([], [])).toEqual([]);
++  });
++
++  it("入流内重复 id:去重只前置一次(位置取首见,字段末见胜)", () => {
++    const dupA = ent({ id: "n1", kind: "text", chars: 1 });
++    const dupB = ent({ id: "n1", kind: "text", chars: 2 });
++    const n2 = ent({ id: "n2", kind: "text", chars: 3 });
++    const out = mergeIncoming([], [dupA, n2, dupB]);
++    expect(out.map((e) => e.id)).toEqual(["n1", "n2"]); // 前置一次
++    expect(out[0].chars).toBe(2); // 末见胜
++  });
++});
+diff --git a/ui/src/lib/clipboardui.ts b/ui/src/lib/clipboardui.ts
+index 6ff28a3..98dc15a 100644
+--- a/ui/src/lib/clipboardui.ts
++++ b/ui/src/lib/clipboardui.ts
+@@ -1,19 +1,53 @@
+ /// 剪切板 UI 纯逻辑(V4-2 Task 12 起库;Task 13 增历史页派生面):
+ /// 当前页叠卡 + 历史页过滤/按天分组的全部派生面收口在此,UI(CurrentPage/
+ /// EntryCard/HistoryPage)只渲染不派生。zh 文案单源于本文件
+ /// (filetype.ts 同款裁定:纯函数直接出 zh,单测钉死),组件级按钮/提示
+ /// 文案仍走 i18n。设备徽章点色/名不走本文件:点色=产品钦定 64 色板
+ /// (lib/favorites.ts deviceColorMap,spec §13.4),名=devices 快照,
+ /// 由页面装配后下发。
+ import type { ClipFilter, WireEntry } from "./clipboardwire";
+ 
++// ---------- 增量合并(V4-2 Task 14,Review Focus 5) ----------
++
++/// clipboard_changed 增量合并(纯函数,单测钉死):push 到达后页面只拉
++/// 首页增量并经本函数并入已载列表,**不整表重拉**——滚动位置/展开行/叠卡
++/// 翻面等本地视态因此不被重置(spec「窗口开着时 push 到达:列表前置新条
++/// 目,不重置滚动/选中」)。
++/// - 新 id(旧表没有):**前置**在最前,次序=入流序(最新事件排最前,
++///   与 daemon 降序列表同向);
++/// - 既有 id:**原位更新**——位置取旧表位置,字段整体置换为入流条
++///   (daemon 投影权威;旧条对象不被覆写,是换引用非改写);
++/// - 入流缺席的旧条:保序不动(合并只增更不删——首页增量拉取覆盖不到
++///   深处分页,缺席≠已删,远端墓碑的可见化走既有整拉路:换签/换 q/
++///   确 定后 reload);
++/// - 入流内重复 id(防御,daemon hash 去重后不该出现):去重只前置一次,
++///   位置取首见、字段末见胜;
++/// - 返回新数组,两入参(与其元素)都不被改写。
++export function mergeIncoming(
++  oldList: WireEntry[],
++  incoming: WireEntry[],
++): WireEntry[] {
++  const byId = new Map<string, WireEntry>();
++  const firstSeen: string[] = [];
++  for (const e of incoming) {
++    if (!byId.has(e.id)) firstSeen.push(e.id);
++    byId.set(e.id, e); // 重复 id:末见覆盖(字段末见胜)
++  }
++  const oldIds = new Set(oldList.map((e) => e.id));
++  const fresh = firstSeen
++    .filter((id) => !oldIds.has(id))
++    .map((id) => byId.get(id) as WireEntry);
++  const carried = oldList.map((e) => byId.get(e.id) ?? e);
++  return [...fresh, ...carried];
++}
++
+ // ---------- 当前页叠卡投影 ----------
+ 
+ /// 当前页卡片(spec §5):每 `last_device` 取 `last_copied_ms` 最新一条
+ /// =一张卡;整体按该时间降序(最新设备卡在最上)。并列裁决双 tie-break:
+ /// - 同设备并列: id 升序者胜(确定性,不随入参顺序漂);
+ /// - 跨设备整体并列: id 升序稳定次序。
+ /// 零条目设备不出现(投影只看 entries 在场的 last_device)。
+ export function currentCards(entries: WireEntry[]): WireEntry[] {
+   const best = new Map<string, WireEntry>();
+   for (const e of entries) {

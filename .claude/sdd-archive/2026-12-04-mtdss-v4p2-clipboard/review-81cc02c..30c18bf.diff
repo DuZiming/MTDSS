@@ -1,0 +1,499 @@
+# Review package: 81cc02c..30c18bf
+
+## Commits
+30c18bf fix(v4p2): fetch 流契约改长度前缀帧序(重组面切批)+ 压制片孤儿清
+7ebd125 docs(v4p2): fetch 流契约裁定入册——长度前缀帧序(拆帧不破批),plan/spec 同步
+
+## Files changed
+ crates/daemon/src/clipboard/serve.rs               | 81 ++++++++++++---------
+ crates/daemon/src/clipboard/store.rs               | 10 +++
+ crates/daemon/tests/clipboard_serve_e2e.rs         | 83 +++++++++++++++++++---
+ .../plans/2026-12-04-mtdss-v4p2-clipboard.md       |  2 +-
+ .../2026-12-04-mtdss-v4p2-clipboard-design.md      |  2 +-
+ proto/proto/ctrl.proto                             | 10 ++-
+ 6 files changed, 139 insertions(+), 49 deletions(-)
+
+## Diff
+diff --git a/crates/daemon/src/clipboard/serve.rs b/crates/daemon/src/clipboard/serve.rs
+index dbdecda..98d6784 100644
+--- a/crates/daemon/src/clipboard/serve.rs
++++ b/crates/daemon/src/clipboard/serve.rs
+@@ -14,43 +14,43 @@
+ //!   `clipboard::store::digest`);
+ //! - **push**(单帧):逐条应用——条目先把线上 thumbs(真实 JPEG 字节)
+ //!   落本地 blob([`put_thumb`])拿引用再 `from_proto` 转**本地形态**
+ //!   (upsert 前必物化,条目绝不引用不存在的 blob),`store.upsert`
+ //!   (max-wins 折叠 + 墓碑压制 + 轮换三闸全在 store 边界内收口);墓碑
+ //!   `store.delete`(产物同步清);applied = 变更条数(无变更不计数);
+ //!   有变更即广播 IPC 事件 `event.clipboard_changed`{ids:[applied ids]}
+ //!   (Task 7 的 UI 消费先接线;payload 粒度归 sync 波细化)。整段应用
+ //!   在阻塞池收口(blob 写/退役清都是盘面,预览面 spawn_blocking 同款
+ //!   纪律);
+-//! - **fetch**(流式):快照 entries+tombstones 装 ClipboardBatch,逐批一个
+-//!   DataChunk(DataBegin→DataChunk*→DataEnd 泵序归 core
+-//!   [`serve_stream`],同 preview::read_range_reply 形)。**分批帽取
+-//!   transport 拆帧帽**([`BATCH_CAP_BYTES`] 注:spec §2 预算 4 MiB,但
+-//!   泵把生产者超帽块按 `STREAM_CHUNK_CAP` 拆成多个 DataChunk——
+-//!   「DataChunk.data = 恰一个 ClipboardBatch」的线上契约只在批 ≤ 拆帧帽
+-//!   时成立;实际帽严格在预算内)。空快照零批收尾(begin+end 良构流:
+-//!   transport 空段零帧纪律——空批编码 0 字节,泵不产生帧,preview 缝
+-//!   同款口径)。thumbs 由 `store.thumb_bytes` 读出(悬空/退役引用 →
+-//!   空字节,条目照常,UI 无封面)。
++//! - **fetch**(流式):快照 entries+tombstones 装 ClipboardBatch,批打包
++//!   后以**长度前缀帧**入流(见 [`BATCH_TARGET_BYTES`] 与下注)。
++//!   **线上契约(评审 Ruling,替代 T1 的「每 DataChunk 恰一批」)**:
++//!   fetch 流的 DataChunk 拼接字节 = `[u32 LE len][ClipboardBatch]` 帧序
++//!   列,发起端重组至 DataEnd 后按长度前缀切批解码——transport 泵把生产
++//!   者超 `STREAM_CHUNK_CAP` 的缓冲拆成多个 DataChunk,拆帧不破批(拼接
++//!   无损还原帧序列)。批打包目标 2 MiB;单条自身越界仍自成一批(上游
++//!   捕获帽:文字 1 MiB + thumbs 4×64 KiB + meta ≈ 1.3 MiB,远低于
++//!   16 MiB CtrlResponse 帧帽)。空快照零帧收尾(begin+end,空段零帧纪
++//!   律,preview 缝同款口径)。thumbs 由 `store.thumb_bytes` 读出(悬空
++//!   /退役引用 → 空字节,条目照常,UI 无封面)。
+ //!
+ //! 错误面:三臂无错误帧路径(digest 纯内存读;push 的 applied 恒有定义,
+ //! 0 = 全部被压制/无变更;fetch 的流中装配不可失败——纯数据面),仅
+ //! spawn_blocking 收尾异常以 INTERNAL 单帧回执(理论不可达防线)。
+ 
+-/// 单批累计编码帽:spec §2 预算是 4 MiB,transport 泵把生产者投递的超帽
+-/// 块按 `STREAM_CHUNK_CAP`(256 KiB)拆帧——线上契约「DataChunk.data =
+-/// 恰一个 ClipboardBatch」(proto ctrl 注)只在批 ≤ 拆帧帽时成立,故取
+-/// min(4 MiB, 拆帧帽) = 拆帧帽(严格在预算内;大历史多几帧,背压粒度
+-/// 反而更细)。单条目越帽不可拆(一条消息不拆半),按原样成批——上游
+-/// 捕获帽(文字 1 MiB + thumbs 4×64 KiB)下单条远低于 16 MiB 帧帽,余量
+-/// 充足。
+-const BATCH_CAP_BYTES: usize = mtdss_core::transport::ctrl::STREAM_CHUNK_CAP;
++/// 批打包目标(累计编码;评审 Ruling 定值 2 MiB,spec §2 预算 4 MiB 内
++/// 收敛):逐条打包至越界即止,末项回落下一批;**单条自身越界仍自成一批**
++/// (评审否决了「拒收 >256KiB 条目」的 ingest 闸——那会把本地历史与同步
++/// 历史劈叉,违 spec §4.1 完整历史互通,而 §2 允许 1 MiB 文字条目)。
++/// 一帧 = `[u32 LE len][批编码]`,泵按 `STREAM_CHUNK_CAP` 拆帧不破批
++/// (发起端重组后按长度前缀切批解码,见模块注)。
++const BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
+ 
+ /// fetch 生产端通道窗口(批数):批 ≤256 KiB,4 批窗口 = 1 MiB 应用级
+ /// 窗口,消费慢即经泵的 write_all 与 QUIC 流控逐级回压(T2 泵链同款)。
+ const BATCH_WINDOW: usize = 4;
+ 
+ /// 变更广播事件方法名(state::EV_LOGIN 先例;UI 据此刷新剪切板列表)。
+ const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
+ 
+ use mtdss_core::transport::ctrl::{CtrlChunk, CtrlReply, CtrlStreamOut};
+ use mtdss_proto::ctrl::{ctrl_response, ClipboardBatch, CtrlRequest, CtrlResponse};
+@@ -131,28 +131,36 @@ pub(crate) async fn push_body(
+ /// 墓碑 delete。返回 applied 条目的 id 序(条目/墓碑按载荷序混排)。
+ fn apply_batch(
+     store: &ClipboardStore,
+     p: mtdss_proto::ctrl::ClipboardPush,
+ ) -> Vec<String> {
+     let mut applied_ids = Vec::new();
+     for entry in p.entries {
+         // 物化先行:线上 thumbs 是真实 JPEG 字节,先落本地 blob 拿引用,
+         // 再转本地形态——upsert 前必物化(条目绝不引用不存在的 blob)。
+         // 单张落败不拦条目(引用悬空 = 取图 None,UI 无封面,store 注)。
+-        // 已知角落(受接口面所限,记录不处理):条目被墓碑压制
+-        // (upsert false)时已落的 blob 成孤儿(≤4 张 × 64KB/次;仅
+-        // 「带缩略图的迟到复制撞新鲜删除」的窄窗,无害不清理——store
+-        // 接口面本任务只许 digest(),孤儿清归 sync 波的接口面机会)。
+         let refs: Vec<_> = entry.thumbs.iter().map(|jpeg| store.put_thumb(jpeg)).collect();
+-        let local: ClipEntry = from_proto(entry, refs);
++        let local: ClipEntry = from_proto(entry, refs.clone());
+         if store.upsert(&local) {
+             applied_ids.push(local.id);
++        } else {
++            // 压制/无变更(upsert false:墓碑胜或时刻不更新)→ 本调用
++            // 刚落的 blob 必无人引用,即撤(孤儿稳态泄漏半边收口,评审
++            // 修 4;put_thumb 恒换新名,撤的是本次新件,不伤已存条目的
++            // 引用)。**余下半边为 store 级缓债**:upsert true 但走
++            // fold_entry 更新臂时,既有条目保留自己的旧 refs、本次新落
++            // refs 被弃成孤儿——serve 侧无法区分「新插入」与「折叠弃
++            // ref」,须 store 接口面(如 upsert 返回 refs 去留)承载,
++            // 归 sync 波一并清。
++            for r in &refs {
++                store.remove_thumb(r);
++            }
+         }
+     }
+     for tomb in p.tombstones {
+         let t: super::ClipTomb = tomb.into();
+         if store.delete(&t) {
+             applied_ids.push(t.id);
+         }
+     }
+     applied_ids
+ }
+@@ -163,25 +171,25 @@ fn apply_batch(
+ async fn fetch_stream(state: &Arc<DaemonState>) -> CtrlReply {
+     let store = state.clipboard();
+     let entries = store.entries();
+     let tombs = store.tombstones();
+     let (tx, rx) = tokio::sync::mpsc::channel::<CtrlChunk>(BATCH_WINDOW);
+     tokio::spawn(produce_batches(store, entries, tombs, tx));
+     CtrlReply::Stream(CtrlStreamOut { chunks: rx })
+ }
+ 
+ /// fetch 生产任务:逐批装配(缩略图 blob 读是盘面 → spawn_blocking 收口
+-/// ——一批一次阻塞调用,内存同时只驻一批)→ 通道(泵拆帧纪律:批 ≤
+-/// [`BATCH_CAP_BYTES`] 时恰一 DataChunk 帧/批,线上契约见模块注)。空快
+-/// 照零批即收(通道关 = begin+end;transport 空段零帧纪律——空批编码为
+-/// 0 字节,泵的 chunks 拆帧不产生帧,发起端见良构流即知空仓,preview 缝
+-/// 同款口径);泵亡即 return(Sender 恒不出任务)。
++/// ——一批一次阻塞调用,内存同时只驻一批)→ 通道,每批一帧
++/// `[u32 LE len][批编码]`(批可越 STREAM_CHUNK_CAP,泵拆帧无损,线上契
++/// 约见模块注)。空快照零帧即收(通道关 = begin+end;transport 空段零
++/// 帧纪律,发起端见良构流即知空仓,preview 缝同款口径);泵亡即 return
++/// (Sender 恒不出任务)。
+ async fn produce_batches(
+     store: Arc<ClipboardStore>,
+     entries: Vec<ClipEntry>,
+     tombs: Vec<super::ClipTomb>,
+     tx: tokio::sync::mpsc::Sender<CtrlChunk>,
+ ) {
+     // 空快照:零批收尾(begin+end 良构流;装配任务不空转)
+     if entries.is_empty() && tombs.is_empty() {
+         return;
+     }
+@@ -208,65 +216,72 @@ async fn produce_batches(
+                 // 有 DataEnd(transport 泵的中途失败契约)。
+                 let _ = tx
+                     .send(Err(mtdss_core::transport::ctrl::CtrlStreamError {
+                         code: "INTERNAL".into(),
+                         message: format!("剪切板 fetch 装配任务收尾失败: {join}"),
+                     }))
+                     .await;
+                 return;
+             }
+         };
+-        if tx.send(Ok(batch.encode_to_vec())).await.is_err() {
++        // 长度前缀帧([u32 LE len][批编码]):泵拆帧无损,发起端重组后
++        // 按前缀切批解码(线上契约见模块注)
++        let body = batch.encode_to_vec();
++        let mut frame = Vec::with_capacity(4 + body.len());
++        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
++        frame.extend_from_slice(&body);
++        if tx.send(Ok(frame)).await.is_err() {
+             return; // 泵亡:流已收,任务自收
+         }
+         ei += used_e;
+         ti += used_t;
+         // 游标耗尽(含空快照首批)即收尾:通道关 = 泵发 DataEnd
+         if ei >= entries.len() && ti >= tombs.len() {
+             return;
+         }
+     }
+ }
+ 
+ /// 装配一批(阻塞池内跑):条目先行(快照降序)、墓碑随行(升序);批
+-/// 累计编码越帽即止帽前最后一项回退到下一批(整批 encoded_len 精确面,
+-/// 不做逐项累加的包络估算)。返回(批, 消费的条目数, 消费的墓碑数)。
++/// 累计编码越 [`BATCH_TARGET_BYTES`] 即止帽前最后一项回退到下一批(整批
++/// encoded_len 精确面,不做逐项累加的包络估算)——单条自身越界时「剩余
++/// 一项」守卫放行,自成一批。返回(批, 消费的条目数, 消费的墓碑数)。
+ /// 前提:至少一片剩余(produce_batches 对空快照提前收尾,不再进来)——
+ /// 有剩余即消费 ≥1,循环必终止。
+ fn build_batch(
+     store: &ClipboardStore,
+     entries: &[ClipEntry],
+     tombs: &[super::ClipTomb],
+ ) -> (ClipboardBatch, usize, usize) {
+     let mut batch = ClipboardBatch::default();
+     let (mut ei, mut ti) = (0usize, 0usize);
+     // 条目先行
+     while ei < entries.len() {
+         let e = &entries[ei];
+         let jpegs: Vec<Vec<u8>> = e
+             .thumbs
+             .iter()
+             .map(|r| store.thumb_bytes(r).unwrap_or_default())
+             .collect();
+         let wire = to_proto(e, &jpegs);
+         batch.entries.push(wire);
+         let total = batch.entries.len() + batch.tombstones.len();
+-        if batch.encoded_len() > BATCH_CAP_BYTES && total > 1 {
++        if batch.encoded_len() > BATCH_TARGET_BYTES && total > 1 {
+             // 越帽:本项弹回(下一批首项),既有批收口
+             batch.entries.pop();
+             return (batch, ei, ti);
+         }
+         ei += 1;
+     }
+     // 墓碑随行(纯标量小条目,帽逻辑同面)
+     while ti < tombs.len() {
+         let t: mtdss_proto::ctrl::ClipboardTombstone = (&tombs[ti]).into();
+         batch.tombstones.push(t);
+         let total = batch.entries.len() + batch.tombstones.len();
+-        if batch.encoded_len() > BATCH_CAP_BYTES && total > 1 {
++        if batch.encoded_len() > BATCH_TARGET_BYTES && total > 1 {
+             batch.tombstones.pop();
+             return (batch, ei, ti);
+         }
+         ti += 1;
+     }
+     (batch, ei, ti)
+ }
+diff --git a/crates/daemon/src/clipboard/store.rs b/crates/daemon/src/clipboard/store.rs
+index fe0b6ff..0bc97e6 100644
+--- a/crates/daemon/src/clipboard/store.rs
++++ b/crates/daemon/src/clipboard/store.rs
+@@ -229,20 +229,30 @@ impl ClipboardStore {
+     }
+ 
+     /// 取缩略图字节(退役/悬空/路径不安全引用 → None)。
+     pub(crate) fn thumb_bytes(&self, r: &ThumbRef) -> Option<Vec<u8>> {
+         if !safe_blob_name(&r.file) {
+             return None;
+         }
+         std::fs::read(self.home.join(THUMBS_DIR).join(&r.file)).ok()
+     }
+ 
++    /// 撤一张 blob(V4-2 T5 评审修:serve push 臂对被压制/无变更条目的
++    /// 本调用新落件即撤,孤儿稳态泄漏半边收口;put_thumb 恒换新名,撤
++    /// 的是调用方刚拿到的引用,不伤已存条目)。尽力而为(NotFound/竞态
++    /// 无害)。
++    pub(crate) fn remove_thumb(&self, r: &ThumbRef) {
++        if safe_blob_name(&r.file) {
++            let _ = std::fs::remove_file(self.home.join(THUMBS_DIR).join(&r.file));
++        }
++    }
++
+     /// 同步屏障:排干写线程——此前全部变更已落盘后返回(daemon shutdown
+     /// 调)。无线程/发送失败时不等待(不挂死);无待写体时即时应答;应答
+     /// 超过 [`FLUSH_ACK_BOUND`] 限时放行(warn)——flush 是尽力而为屏障,
+     /// 滞留/死亡的写线程不得挂死调用方(内存权威面不受影响)。
+     pub(crate) fn flush(&self) {
+         let (ack_tx, ack_rx) = mpsc::channel();
+         if self.tx.send(WriteMsg::Flush(ack_tx)).is_ok()
+             && !wait_flush_ack(&ack_rx, FLUSH_ACK_BOUND)
+         {
+             tracing::warn!(
+diff --git a/crates/daemon/tests/clipboard_serve_e2e.rs b/crates/daemon/tests/clipboard_serve_e2e.rs
+index 0962d05..ba5c244 100644
+--- a/crates/daemon/tests/clipboard_serve_e2e.rs
++++ b/crates/daemon/tests/clipboard_serve_e2e.rs
+@@ -1,19 +1,21 @@
+ //! 剪切板 serve 三臂端到端(V4-2 T5):进程内双 daemon(spawn_test_server
+ //! 同 ctrl_e2e 模板),A 侧经 doc(hidden) 测试缝直插 store(clipboard.
+ //! import RPC 归 Task 7),B 侧对真 ctrl 连接发 digest(单帧对账)/
+-//! fetch(流式:DataBegin → DataChunk* → DataEnd,每帧 DataChunk.data =
+-//! 恰一个 ClipboardBatch)/ push(单帧 applied),逐臂断言:
++//! fetch(流式:DataBegin → DataChunk* → DataEnd,拼接字节 = [u32 LE
++//! len][ClipboardBatch] 前缀帧序列,评审 Ruling 契约)/ push(单帧
++//! applied),逐臂断言:
+ //! - digest:线上 count/fold/max_last_copied_ms 与注入侧本地 digest 全等;
+-//! - fetch:空仓 = 良构流收尾零批(begin+end,空段零帧纪律——空批编码
+-//!   0 字节,泵不产生帧,预览缝同款口径);两条注入后 = 批内全条
+-//!   目(逐帧可解码,容忍多批);
++//! - fetch:空仓 = 良构流收尾零批(begin+end,空段零帧纪律);注入后
++//!   全条目按 `[u32 LE len][ClipboardBatch]` 前缀帧重组解码(容忍多批);
++//!   tripwire:~700KiB 大条目(远超 256KiB 泵拆帧帽)经重组原样到达,
++//!   3 条大条目两批打包 → 多批解码同证;
+ //! - push:1 条新条目 applied=1 且 A 的 store 可见;变更广播
+ //!   event.clipboard_changed(ids=applied 集);幂等重推 applied=0 无事件;
+ //!   墓碑臂 applied=1 且条目消失。
+ //!
+ //! 全部测试限定 worker_threads = 2(ctrl_e2e 同款:并行负载下过度订阅
+ //! 会饿穿 ctrl 请求预算)。
+ 
+ use mtdss_core::identity::DeviceIdentity;
+ use mtdss_core::transport::ctrl::{CtrlStreamOutcome, CtrlStreamResponse};
+ use mtdss_daemon::{Daemon, DaemonOpts};
+@@ -234,32 +236,43 @@ impl Pair {
+ }
+ 
+ /// ctrl 请求速构(version 恒本端,体由调用方给)。
+ fn creq(body: ctrl_request::Body) -> CtrlRequest {
+     CtrlRequest {
+         version: mtdss_proto::CTRL_VERSION,
+         body: Some(body),
+     }
+ }
+ 
+-/// 流式收批:逐帧读回,每个 DataChunk.data 必须恰解码为一个
+-/// ClipboardBatch(T1 线上契约;若泵拆帧/批越帽,此处解码失败即显形)。
++/// 流式重组收批(T5 评审 Ruling 契约):收齐全量 DataChunk 拼接字节至
++/// DataEnd,再按 `[u32 LE len][ClipboardBatch]` 长度前缀切帧逐批解码
++/// ——泵可按 STREAM_CHUNK_CAP 拆帧,拆帧不破批(拼接无损);帧残缺/
++/// 批不可解码即显形。
+ async fn collect_batches(s: &mut CtrlStreamResponse) -> Vec<ClipboardBatch> {
+-    let mut out = Vec::new();
++    let mut bytes = Vec::new();
+     while let Some(item) = s.next_chunk().await {
+         match item {
+-            Ok(bytes) => {
+-                out.push(ClipboardBatch::decode(bytes.as_slice()).expect("每帧恰一个 ClipboardBatch"))
+-            }
++            Ok(c) => bytes.extend_from_slice(&c),
+             Err(e) => panic!("流中失败(用例未预期): {e:?}"),
+         }
+     }
++    let mut out = Vec::new();
++    let mut rest: &[u8] = &bytes;
++    while !rest.is_empty() {
++        assert!(rest.len() >= 4, "帧长前缀残缺(剩 {}B)", rest.len());
++        let len =
++            u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
++        rest = &rest[4..];
++        assert!(rest.len() >= len, "帧体残缺: 需 {len}B 剩 {}B", rest.len());
++        out.push(ClipboardBatch::decode(&rest[..len]).expect("按前缀切出的批必可解码"));
++        rest = &rest[len..];
++    }
+     out
+ }
+ 
+ /// 单帧响应体投影(ok=true 的 ClipboardDigestResp / ClipboardPushResp;
+ /// 其余形态 panic 带现场)。
+ fn frame_body(resp: mtdss_proto::ctrl::CtrlResponse) -> ctrl_response::Body {
+     assert!(resp.ok, "单帧响应必须 ok=true: {resp:?}");
+     resp.body.expect("单帧响应必带 body")
+ }
+ 
+@@ -476,12 +489,60 @@ async fn clipboard_serve_digest_fetch_push_over_real_ctrl() {
+     )
+     .await
+     .expect("收口 digest 超时")
+     .expect("收口 digest 发起应成功");
+     let got = match frame_body(resp) {
+         ctrl_response::Body::ClipboardDigestResp(d) => d,
+         other => panic!("digest 必须回 digest 帧得: {other:?}"),
+     };
+     assert_eq!(got, p.daemon_a.clipboard_digest(), "删后对账仍全等");
+ 
++    // ⑩ 大条目 tripwire + 多批解码(T5 评审 Ruling 钉面):3 条 ~700KiB
++    // 文字——单条远超 256KiB 泵拆帧帽(泵必拆帧,重组面必须无损还原),
++    // 两条打包 ≤2MiB 目标、第三条落第二批(恰两批,多批解码同证);
++    // 重组后逐批解码,大条目字节原样。
++    let big = "a".repeat(700_000);
++    let big2 = format!("{big}b");
++    let big3 = format!("{big}c");
++    let b1 = p.daemon_a.clipboard_upsert_text(&big, base + 10, "dev-a");
++    let b2 = p.daemon_a.clipboard_upsert_text(&big2, base + 11, "dev-a");
++    let b3 = p.daemon_a.clipboard_upsert_text(&big3, base + 12, "dev-a");
++    let outcome = tokio::time::timeout(
++        CALL_TIMEOUT,
++        p.daemon_b.clipboard_ctrl_stream(&p.dev_a, creq(ctrl_request::Body::ClipboardFetch(
++            ClipboardFetch {},
++        ))),
++    )
++    .await
++    .expect("大条目 fetch 整体超时(悬挂面)")
++    .expect("大条目 fetch 发起应成功");
++    let mut s = match outcome {
++        CtrlStreamOutcome::Stream(s) => s,
++        CtrlStreamOutcome::Frame(r) => panic!("大条目 fetch 必须进流式面: {r:?}"),
++    };
++    let batches = collect_batches(&mut s).await;
++    assert!(
++        batches.len() >= 2,
++        "3×~700KiB 打包目标 2MiB 必 ≥2 批(多批解码面): {}",
++        batches.len()
++    );
++    // 重组后全仓可见:3 条大条目字节原样(拆帧不破批),小条目随行不缺
++    let mut got: std::collections::HashMap<String, String> = std::collections::HashMap::new();
++    for b in &batches {
++        for e in &b.entries {
++            assert!(got.insert(e.id.clone(), e.text.clone()).is_none(), "条目不重复");
++        }
++    }
++    assert_eq!(got.len(), 5, "全仓 5 条(2 小 + 3 大): {}", got.len());
++    for (id, want) in [(&b1, &big), (&b2, &big2), (&b3, &big3)] {
++        assert_eq!(
++            got.get(id).map(String::as_str),
++            Some(want.as_str()),
++            "大条目字节原样(拆帧不破批): {id}"
++        );
++    }
++    for id in [&id1, &id2] {
++        assert!(got.contains_key(id), "小条目随行不缺: {id}");
++    }
++
+     p.shutdown().await;
+ }
+diff --git a/docs/superpowers/plans/2026-12-04-mtdss-v4p2-clipboard.md b/docs/superpowers/plans/2026-12-04-mtdss-v4p2-clipboard.md
+index 5413e90..25b0fa5 100644
+--- a/docs/superpowers/plans/2026-12-04-mtdss-v4p2-clipboard.md
++++ b/docs/superpowers/plans/2026-12-04-mtdss-v4p2-clipboard.md
+@@ -30,21 +30,21 @@
+ 
+ ---
+ 
+ ### Task 1: proto 剪切板消息组(只增不改号)
+ 
+ **Files:**
+ - Modify: `proto/proto/ctrl.proto`(请求 oneof 加 19/20/21,响应 oneof 加 19/21)
+ - Test: `proto/tests/proto_roundtrip.rs`
+ 
+ **Interfaces:**
+-- Produces: `ClipboardDigest {}`、`ClipboardDigestResp {count, fold, max_last_copied_ms}`、`ClipboardFetch {}`、`ClipboardBatch {entries, tombstones}`、`ClipboardPush {entries, tombstones}`、`ClipboardPushResp {applied}`、`ClipboardEntry {id, is_files, text, chars, files, thumbs, total_size, origin_device, last_device, last_copied_ms, origin_ms}`、`ClipboardFile {path, name, size, mtime}`、`ClipboardTombstone {id, deleted_ms, deleted_by}`(字段号按此序 1 起;每 DataChunk.data = 恰一个编码后的 ClipboardBatch)
++- Produces: `ClipboardDigest {}`、`ClipboardDigestResp {count, fold, max_last_copied_ms}`、`ClipboardFetch {}`、`ClipboardBatch {entries, tombstones}`、`ClipboardPush {entries, tombstones}`、`ClipboardPushResp {applied}`、`ClipboardEntry {id, is_files, text, chars, files, thumbs, total_size, origin_device, last_device, last_copied_ms, origin_ms}`、`ClipboardFile {path, name, size, mtime}`、`ClipboardTombstone {id, deleted_ms, deleted_by}`(字段号按此序 1 起;**fetch 流契约=T5 裁定(2026-12-04):DataChunk 拼接字节=[u32 LE len][ClipboardBatch] 帧序列,发起端重组至 DataEnd 后按长度前缀切批;批构造目标 ≤2MiB、超限单条独批;泵拆帧不破批**)
+ 
+ - [ ] **Step 1: 写失败测试**——proto_roundtrip.rs 加 `clipboard_roundtrip`:构造含文字条目+文件条目+墓碑的 ClipboardPush 编解码往返,断言字段逐位相等;ClipboardDigestResp 往返断言 count/fold/max_last_copied_ms
+ - [ ] **Step 2: 跑测试确认失败**——`cargo test -p mtdss-proto --test proto_roundtrip`,Expected: FAIL(类型未定义)
+ - [ ] **Step 3: ctrl.proto 加消息组**——注释块钉 V4-2 增量纪律与编号占号(19/20/21;fetch 响应=流式帧序复用 14/17/18,同 file_read_range 先例;旧端解未知变体=缺 body INTERNAL,发起端跳过)
+ - [ ] **Step 4: 跑测试确认通过**——`cargo test -p mtdss-proto`
+ - [ ] **Step 5: Commit**——`git add proto && git commit -m "feat(v4p2): proto 剪切板消息组(digest/fetch/push,只增不改号 19-21)"`
+ 
+ ### Task 2: 条目模型与常量(model.rs)
+ 
+ **Files:**
+diff --git a/docs/superpowers/specs/2026-12-04-mtdss-v4p2-clipboard-design.md b/docs/superpowers/specs/2026-12-04-mtdss-v4p2-clipboard-design.md
+index 69cb424..356e80d 100644
+--- a/docs/superpowers/specs/2026-12-04-mtdss-v4p2-clipboard-design.md
++++ b/docs/superpowers/specs/2026-12-04-mtdss-v4p2-clipboard-design.md
+@@ -39,21 +39,21 @@
+ 
+ **存储(拆分)**:条目元数据+文字内容=`{home}/clipboard.json`(沿 tasks.json 先例:内存权威+原子写+损坏改名 `.bad-<ts>` 重开+warn;**写去抖**:变更合并 ≤250ms 一写,捕获风暴不逐条刷盘);缩略图=blob 目录(引用计数随条目,退役即删文件)。区别于任务记录的「可丢面板数据」:重开后**连接对端全量对账自动补齐自愈**(并集合并天然自愈,§3)。
+ **总额保险丝**:clipboard.json >32 MiB 时提前轮换最老条目至线下(文字 1 MiB 上限×1000 条的最坏算术以此收口;正常使用几 MiB 量级,保险丝不触)。
+ **轮换**:超 1000 条或 90 天,写路径收口退役最老(同 taskstore retire 模式);退役是本地策略,不传播,同时清对应 thumbs blob 与 clip-cache。墓碑表同文件存,30 天清理。
+ 
+ ## 3. 同步协议(ctrl 面小消息,proto 只增不改号)
+ 
+ 新增变体(请求侧编号 19+,响应侧顺延;互通纪律沿用:旧端解未知变体=缺 body INTERNAL 错误回执,发起端跳过该对端——**移动端 1.5.x 与旧桌面即此路径,零干扰**):
+ 
+ - `clipboard_digest`(握手):回 `{count, ids_fold_hash, max_last_copied_ms}` 概要指纹
+-- `clipboard_fetch`(全量):响应用 **V4-1 流式帧序**(DataBegin/Chunk/End,已有基建)分块回全部条目+墓碑——单帧帽 16 MiB 装不下最坏全量,流式天然有界
++- `clipboard_fetch`(全量):响应用 **V4-1 流式帧序**(DataBegin/Chunk/End,已有基建)分块回全部条目+墓碑——流的 DataChunk 拼接字节 = `[u32 LE len][ClipboardBatch]` 帧序列(T5 修复环裁定 2026-12-04:泵按 STREAM_CHUNK_CAP 拆帧不破批,发起端重组至 DataEnd 后按长度前缀切批解码;批构造目标 ≤2MiB、超限单条独批——保 spec §2 的 1MiB 文字条目全程可同步)
+ - `clipboard_push`(增量):单条条目或墓碑变更(捕获、置顶、删除),单帧小消息
+ 
+ **连接即对账**:CtrlPool 对端连接建立后双方交换 digest;指纹一致→仅此后增量 push;不一致→发起 fetch 全量互拉,并集合并。无游标状态机,简单自愈(指纹碰撞概率忽略;plan 可优化为增量游标,spec 不锁死)。
+ 
+ **合并规则**:
+ - 条目按 id 并集;同 id 冲突 `last_copied_ms` **max-wins**(内容同 hash 必同内容,无真冲突)
+ - 墓碑 vs 条目:`last_copied_ms > deleted_ms` → 条目胜(确定「复活」);否则删
+ - 离线插入、新受信设备进场(拉对端现存全量)、store 损坏自愈——全部走同一条「对账+并集」路径,无专门流程
+ 
+ **在线增量**:捕获/置顶/删除即对已连对端 push;同步的永远是元数据小条目(文字内容或文件名+缩略图),**真件字节永不随同步走**。
+diff --git a/proto/proto/ctrl.proto b/proto/proto/ctrl.proto
+index f70e1d9..5cd97b1 100644
+--- a/proto/proto/ctrl.proto
++++ b/proto/proto/ctrl.proto
+@@ -150,23 +150,27 @@ message DataBegin { uint64 stream_id = 1; }
+ message DataChunk { uint64 stream_id = 1; bytes data = 2; }
+ message DataEnd   { uint64 stream_id = 1; }
+ // V4-2 超级剪切板增量(只增不改号):连接即对账的三组 ctrl 小消息——
+ // digest 握手(概要指纹,一致即止)/fetch 全量/push 增量。编号 19/20/21
+ // (req 侧 digest=19/fetch=20/push=21;resp 侧只占 19/21,digest_resp=19/
+ // push_resp=21,20 留空)沿逐增惯例(当前最大号 18 + 1);CTRL_VERSION 不升
+ // (同 M4a-3 先例)。互通纪律沿用:旧端把未知 oneof 变体解成 body=None →
+ // 既有「缺 body」INTERNAL 错误回执,发起端据此跳过该对端(移动端 1.5.x
+ // 与旧桌面即此路径,零干扰)。
+ // fetch 响应复用流式帧序(14/17/18,同 file_read_range 先例:T1 留号
+-// T2 占):条目+墓碑装 ClipboardBatch(累计编码 ≤4 MiB 一批),逐批一个
+-// DataChunk——DataChunk.data = 恰一个编码后的 ClipboardBatch,故响应侧
+-// 20 恒无独立号。
++// T2 占):条目+墓碑装 ClipboardBatch(累计编码 ≤2 MiB 一批打包,单条
++// 自身越界仍自成一批),fetch 流的 DataChunk 拼接字节 = [u32 LE len]
++// [ClipboardBatch] 帧序列;发起端重组至 DataEnd 后按长度前缀切批解码;
++// 泵可按 STREAM_CHUNK_CAP 拆帧,拆帧不破批(故响应侧 20 恒无独立号)。
++// (T5 评审 Ruling 改约:原「每 DataChunk.data = 恰一个 ClipboardBatch」
++// 与 transport 泵拆帧纪律相抵,单条 >256KiB 条目无法上线——现 bytes
++// 保持不透明,长度前缀帧序归发起端重组面。)
+ // 条目语义(元数据小条目同步,真件字节永不随同步走):last_copied_ms/
+ // origin_ms = Unix 毫秒;thumbs = 线上真实 JPEG 字节(≤4 张,≤64KB/张;
+ // 本地 blob 引用(ThumbRef.file)是各设备本地存储事,绝不跨线,接收端
+ // 落自家 {home}/clipboard-thumbs/ 后本地引用);mtime 同上方三组共用语义
+ // (缺省 0 = 不可得)。
+ message ClipboardDigest { }
+ message ClipboardDigestResp {
+   uint32 count = 1;               // 条目数(历史帽 1000,uint32 足够)
+   uint64 fold = 2;                // FNV-1a 折叠指纹(对 (id,last_copied_ms) + 墓碑)
+   uint64 max_last_copied_ms = 3;  // 最新复制时刻(增量游标原料)

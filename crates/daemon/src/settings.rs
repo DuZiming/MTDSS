@@ -127,7 +127,19 @@ impl Settings {
             return Ok(Self::default());
         }
         let s = std::fs::read_to_string(&p)?;
-        Ok(serde_json::from_str(&s)?)
+        let mut cfg: Settings = serde_json::from_str(&s)?;
+        // R1 升级迁移:文件缺 clipboard_sync_to_system(=返工波前旧档)时,
+        // clipboard_capture 视为未设过——旧档的 false 是旧默认值的序列化
+        // 残留而非用户选择,按新默认(true)重置。文件一旦含新字段即视为
+        // 新档,显式值(含 false)原样尊重。
+        if serde_json::from_str::<serde_json::Value>(&s)
+            .ok()
+            .and_then(|v| v.get("clipboard_sync_to_system").cloned())
+            .is_none()
+        {
+            cfg.clipboard_capture = true;
+        }
+        Ok(cfg)
     }
 
     /// 写回 home/settings.json(与 session 同口径的私有落盘)。
@@ -275,3 +287,26 @@ mod tests {
         assert_eq!(back.recv_dir.as_deref(), Some(r"C:\_recv"));
     }
 }
+
+    /// R1 升级迁移:旧档(缺 clipboard_sync_to_system)→ capture 按新默认
+    /// 重置为 true;新档显式 false 原样尊重。
+    #[test]
+    fn rework_upgrade_migration_resets_capture_default() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"autostart":true,"clipboard_capture":false}"#,
+        )
+        .unwrap();
+        let s = Settings::load(dir.path()).unwrap();
+        assert!(s.clipboard_capture, "旧档 capture=false 为残留,迁移翻 true");
+        assert!(!s.clipboard_sync_to_system, "新字段缺省仍 false");
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("settings.json"),
+            r#"{"autostart":true,"clipboard_capture":false,"clipboard_sync_to_system":false}"#,
+        )
+        .unwrap();
+        let s2 = Settings::load(dir2.path()).unwrap();
+        assert!(!s2.clipboard_capture, "新档显式 false 原样尊重");
+    }

@@ -1,0 +1,2295 @@
+# Review package: 6152429..c1c6a29
+
+## Commits
+c1c6a29 feat(v4p2): clipboard IPC 七臂+capture 开关(settings 默认 OFF)+契约 golden
+
+## Files changed
+ crates/daemon/src/api.rs                           | 469 +++++++++++++++++++++
+ crates/daemon/src/clipboard/cmd.rs                 |  57 +++
+ crates/daemon/src/clipboard/mod.rs                 |  12 +-
+ crates/daemon/src/clipboard/model.rs               |  20 +-
+ crates/daemon/src/clipboard/serve.rs               |   9 +-
+ crates/daemon/src/lib.rs                           |  14 +
+ crates/daemon/src/settings.rs                      |  48 ++-
+ crates/daemon/src/state.rs                         |  50 +++
+ crates/daemon/tests/clipboard_api_e2e.rs           | 387 +++++++++++++++++
+ crates/daemon/tests/contract_golden.rs             | 267 ++++++++++++
+ .../contract/clipboard.capture_get.enabled.json    |   1 +
+ crates/ipc/contract/clipboard.capture_get.req.json |   1 +
+ .../ipc/contract/clipboard.capture_get.resp.json   |   1 +
+ crates/ipc/contract/clipboard.capture_set.req.json |   1 +
+ .../ipc/contract/clipboard.capture_set.resp.json   |   1 +
+ crates/ipc/contract/clipboard.confirm.req.json     |   1 +
+ crates/ipc/contract/clipboard.confirm.resp.json    |   1 +
+ crates/ipc/contract/clipboard.delete.req.json      |   1 +
+ crates/ipc/contract/clipboard.delete.resp.json     |   1 +
+ crates/ipc/contract/clipboard.import.req.json      |   1 +
+ crates/ipc/contract/clipboard.import.resp.json     |   1 +
+ .../ipc/contract/clipboard.list.current.req.json   |   1 +
+ .../ipc/contract/clipboard.list.current.resp.json  |   1 +
+ .../ipc/contract/clipboard.list.history.req.json   |   1 +
+ .../ipc/contract/clipboard.list.history.resp.json  |   1 +
+ crates/ipc/contract/clipboard.list.page.req.json   |   1 +
+ crates/ipc/contract/clipboard.list.page.resp.json  |   1 +
+ crates/ipc/contract/clipboard.list.q.req.json      |   1 +
+ crates/ipc/contract/clipboard.list.q.resp.json     |   1 +
+ crates/ipc/contract/clipboard.list.req.json        |   1 +
+ crates/ipc/contract/clipboard.list.resp.json       |   1 +
+ .../ipc/contract/clipboard.thumb.missing.req.json  |   1 +
+ .../ipc/contract/clipboard.thumb.missing.resp.json |   1 +
+ crates/ipc/contract/clipboard.thumb.req.json       |   1 +
+ crates/ipc/contract/clipboard.thumb.resp.json      |   1 +
+ crates/ipc/contract/event.clipboard_changed.json   |   1 +
+ proto/proto/ctrl.proto                             |   1 +
+ proto/tests/proto_roundtrip.rs                     |   5 +
+ 38 files changed, 1353 insertions(+), 12 deletions(-)
+
+## Diff
+diff --git a/crates/daemon/src/api.rs b/crates/daemon/src/api.rs
+index a0eb44d..6fdc8e4 100644
+--- a/crates/daemon/src/api.rs
++++ b/crates/daemon/src/api.rs
+@@ -22,20 +22,26 @@
+ //! 服务器 qr-claim/qr-approve——候选面拍平投影/裁决状态投影,令牌不出
+ //! IPC);`update.prefs.get/set` 读写更新器偏好(检查/
+ //! 安装开关,M4b Task 10;关检查连带关安装,矛盾组合 -32602);
+ //! `update.check/state/apply` 为更新核心面(M4b Task 11:强制检查/状态
+ //! 快照/下载至 ready;M4 仅 Windows——非 Windows 全臂 UNSUPPORTED_PLATFORM);
+ //! `roots.set` 为授权根热注册(V3-4 §4.1:spec 集整单换入即时生效,空集
+ //! = 恢复直通;非法根服务端丢弃留痕不报错;隐藏根 visible=false 可授权而
+ //! 不可见——对端根列表只出 visible 条目);`preview_open`/`preview_close`
+ //! 为预览回环面(V4-1 T4):文件标识换短时回环句柄 + 127.0.0.1 口凭据
+ //! (仅本机 UI 消费;handle 引用计数/60s 空闲兜底回收,见 preview::handles);
++//! `clipboard.*` 为超级剪切板面(V4-2 T7,七臂):list(双页投影/过滤/
++//! 分页)/thumb(b64)/confirm(确定=粘贴+置顶:翻 last_* max-wins + 对端
++//! 增量推 + event.clipboard_changed;粘贴动作沿 clipwin 命令缝
++//! clipboard::cmd,Task 9 消费)/delete(墓碑+广播)/import(pending 形态,
++//! 真读取 Task 9 接线)/capture_get|set(自动捕获开关,settings 默认关,
++//! 开关沿命令缝通知 clipwin);
+ //! 未知方法回
+ //! -32601。错误码约定:-32602 参数缺失/
+ //! 非法;1 业务失败(验证码错误、服务器拒绝、传输失败报告、远端浏览/操作
+ //! 失败、跨设备拒绝、transfer.* 语义校验[策略超限/dir 非法/任务不存在或
+ //! 已终态]等),message 携带上下文;2 发送互斥占用(仅遗留 send);3 对端
+ //! 离线(list/stat/delete/move/copy,目录快照 online=false 或信令未就绪;
+ //! transfer.clear 的对端残留清理同此码位)。
+ //! 事件:send 的进度逐行广播 `event.send_log`;作业的状态翻转(即发)与
+ //! 节流进度(≥400ms)广播 `event.transfer`;登录/登出翻转成功后由 state
+ //! 层广播 `event.login {"logged_in":bool}`(登出幂等成功亦发,UI 据此全量
+@@ -158,20 +164,27 @@ impl Dispatcher for ApiDispatcher {
+                 "update.check" => update_check(&state).await,
+                 "update.state" => update_state(&state),
+                 "update.apply" => update_apply(&state, params).await,
+                 "list" => ctrl_list(&state, &ctrl, params).await,
+                 "stat" => ctrl_stat(&state, &ctrl, params).await,
+                 "delete" => ctrl_delete(&state, &ctrl, params).await,
+                 "move" => ctrl_move(&state, &ctrl, params).await,
+                 "copy" => ctrl_copy(&state, &ctrl, params).await,
+                 "preview_open" => preview_open(&state, params).await,
+                 "preview_close" => preview_close(&state, params).await,
++                "clipboard.list" => clipboard_list(&state, params).await,
++                "clipboard.thumb" => clipboard_thumb(&state, params).await,
++                "clipboard.confirm" => clipboard_confirm(&state, params).await,
++                "clipboard.delete" => clipboard_delete(&state, params).await,
++                "clipboard.import" => clipboard_import(&state).await,
++                "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
++                "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
+                 other => Err(RpcError {
+                     code: ERR_METHOD_NOT_FOUND,
+                     message: format!("method not found: {other}"),
+                     data: None,
+                 }),
+             }
+         })
+     }
+ }
+ 
+@@ -2084,20 +2097,308 @@ async fn settings_set(state: &DaemonState, params: Value) -> Result<Value, RpcEr
+         next.device_name = v;
+     }
+     state.update_settings(next).map_err(|e| RpcError {
+         code: ERR_BUSINESS,
+         message: format!("设置保存失败: {e:#}"),
+         data: None,
+     })?;
+     Ok(json!({}))
+ }
+ 
++// ---------- 剪切板(clipboard.*;V4-2 T7) ----------
++
++use crate::clipboard::{emit_changed, ClipCmd, ClipEntry, ClipTomb};
++
++/// list 缺省页长与帽(spec:default 60,cap 200;超出钳到帽不报错)。
++const CLIP_LIST_LIMIT_DEFAULT: u64 = 60;
++const CLIP_LIST_LIMIT_CAP: u64 = 200;
++
++/// list 双页(current = 每 last_device 最新投影;history = 全量过滤面)。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum ClipListTab {
++    Current,
++    History,
++}
++
++/// list 类型过滤(history 页;current 页不作用——投影语义,见
++/// [`clipboard_list`])。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum ClipListFilter {
++    All,
++    Text,
++    Files,
++}
++
++/// list 参数解析(纯函数):tab/filter 枚举字面校验(未知字面 -32602)、
++/// q 字符串、offset/limit 非负整数(负数/浮点/字符串 -32602);缺省
++/// tab=history、filter=all、q=""、offset=0、limit=60(帽 200)。
++fn parse_clip_list_params(
++    params: &Value,
++) -> Result<(ClipListTab, ClipListFilter, String, u64, u64), RpcError> {
++    let invalid = |key: &str, why: &str| RpcError {
++        code: ERR_INVALID_PARAMS,
++        message: format!("缺少或非法参数: {key}({why})"),
++        data: None,
++    };
++    let tab = match params.get("tab") {
++        None | Some(Value::Null) => ClipListTab::History,
++        Some(Value::String(s)) => match s.as_str() {
++            "current" => ClipListTab::Current,
++            "history" => ClipListTab::History,
++            other => return Err(invalid("tab", &format!("current|history 之外: {other}"))),
++        },
++        Some(_) => return Err(invalid("tab", "须为字符串")),
++    };
++    let filter = match params.get("filter") {
++        None | Some(Value::Null) => ClipListFilter::All,
++        Some(Value::String(s)) => match s.as_str() {
++            "all" => ClipListFilter::All,
++            "text" => ClipListFilter::Text,
++            "files" => ClipListFilter::Files,
++            other => return Err(invalid("filter", &format!("all|text|files 之外: {other}"))),
++        },
++        Some(_) => return Err(invalid("filter", "须为字符串")),
++    };
++    let q = match params.get("q") {
++        None | Some(Value::Null) => String::new(),
++        Some(Value::String(s)) => s.clone(),
++        Some(_) => return Err(invalid("q", "须为字符串")),
++    };
++    let offset = opt_u64(params, "offset")?.unwrap_or(0);
++    let limit = opt_u64(params, "limit")?
++        .unwrap_or(CLIP_LIST_LIMIT_DEFAULT)
++        .min(CLIP_LIST_LIMIT_CAP);
++    Ok((tab, filter, q, offset, limit))
++}
++
++/// 可选非负整数参数(缺省/Null = None;类型错 -32602)。
++fn opt_u64(params: &Value, key: &str) -> Result<Option<u64>, RpcError> {
++    match params.get(key) {
++        None | Some(Value::Null) => Ok(None),
++        Some(v) => v.as_u64().map(Some).ok_or_else(|| RpcError {
++            code: ERR_INVALID_PARAMS,
++            message: format!("缺少或非法参数: {key}"),
++            data: None,
++        }),
++    }
++}
++
++/// 本机时钟(Unix 毫秒;时钟回拨退 0,store 同款口径)。
++fn clipboard_now_ms() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_millis() as u64)
++        .unwrap_or(0)
++}
++
++/// 条目 JSON 投影(纯函数):id/kind/chars/files[{name,size}]/total_size/
++/// origin_device/last_device/last_copied_ms/thumbs_n 恒在;text 仅文字条目
++/// (文件条目整键缺省,kind 已判别);truncated_total 仅截断时(未截断整键
++/// 缺省,与 dir_entry children 同 optional 语义)。键序走 serde_json Value
++/// 字母序(与 contract golden 同一实现序列化)。
++fn clipboard_entry_json(e: &ClipEntry) -> Value {
++    let mut v = json!({
++        "id": e.id,
++        "kind": if e.is_files { "files" } else { "text" },
++        "chars": e.chars,
++        "files": e
++            .files
++            .iter()
++            .map(|f| json!({ "name": f.name, "size": f.size }))
++            .collect::<Vec<_>>(),
++        "total_size": e.total_size,
++        "origin_device": e.origin_device,
++        "last_device": e.last_device,
++        "last_copied_ms": e.last_copied_ms,
++        "thumbs_n": e.thumbs.len(),
++    });
++    if !e.is_files {
++        v["text"] = json!(e.text);
++    }
++    if let Some(t) = e.truncated_total {
++        v["truncated_total"] = json!(t);
++    }
++    v
++}
++
++/// current 页投影(纯函数):每 last_device 最新一条——entries() 降序
++/// (平局 id 升序)保序去重,首见即该设备最新(平局取 id 小者,确定性);
++/// 出序即整体降序。
++fn clipboard_project_current(entries: Vec<ClipEntry>) -> Vec<ClipEntry> {
++    let mut seen = std::collections::HashSet::new();
++    entries
++        .into_iter()
++        .filter(|e| seen.insert(e.last_device.clone()))
++        .collect()
++}
++
++/// history 页过滤(纯函数):filter 选 kind;q 不区分大小写子串(文字条
++/// 目对 text 内容,文件条目对任一文件名;路径不参与——UI 搜索按可见面)。
++/// 两闸取交(filter 先行,q 后行)。
++fn clipboard_filter_entries(
++    mut entries: Vec<ClipEntry>,
++    filter: ClipListFilter,
++    q: &str,
++) -> Vec<ClipEntry> {
++    match filter {
++        ClipListFilter::Text => entries.retain(|e| !e.is_files),
++        ClipListFilter::Files => entries.retain(|e| e.is_files),
++        ClipListFilter::All => {}
++    }
++    if !q.is_empty() {
++        let needle = q.to_lowercase();
++        entries.retain(|e| {
++            if e.is_files {
++                e.files.iter().any(|f| f.name.to_lowercase().contains(&needle))
++            } else {
++                e.text.to_lowercase().contains(&needle)
++            }
++        });
++    }
++    entries
++}
++
++/// `clipboard.list {tab?, filter?, q?, offset?, limit?}` → `{entries:[…],
++/// total}`。history 页 = 全量(降序)过 filter/q 再分页,total = 过滤后
++/// 计数;current 页 = 每 last_device 最新投影,**filter/q 不作用**(投影
++/// 语义:卡片是「各设备最新一条」的实况,q 过滤会把设备整卡摘掉而该设
++/// 备旧条目可能命中,误导),total = 卡片数。分页在过滤+排序之后,
++/// offset 越界 = 空窗 total 不减。
++async fn clipboard_list(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
++    let (tab, filter, q, offset, limit) = parse_clip_list_params(&params)?;
++    let entries = state.clipboard().entries();
++    let page_entries = match tab {
++        ClipListTab::Current => clipboard_project_current(entries),
++        ClipListTab::History => clipboard_filter_entries(entries, filter, &q),
++    };
++    let total = page_entries.len();
++    let entries_page: Vec<Value> = page_entries
++        .into_iter()
++        // u64 → usize:64 位目标无损;越界值(理论不可达,参数面已校验
++        // 非负)钳到 usize::MAX = 全跳,语义仍是空窗
++        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
++        .take(usize::try_from(limit).unwrap_or(CLIP_LIST_LIMIT_CAP as usize))
++        .map(|e| clipboard_entry_json(&e))
++        .collect();
++    Ok(json!({ "entries": entries_page, "total": total }))
++}
++
++/// `clipboard.thumb {id, index}` → `{jpeg_b64}`。index 须落在条目缩略图
++/// 张数内(越界 = 业务错);blob 缺席(退役/悬空引用)= 业务错「缩略图
++/// 缺席」——UI 回退类型图标的判据文案。未知 id 同业务错(状态相关,非
++/// 参数错)。
++async fn clipboard_thumb(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
++    let id = need_str(&params, "id")?;
++    let index = opt_u64(&params, "index")?.ok_or_else(|| RpcError {
++        code: ERR_INVALID_PARAMS,
++        message: "缺少或非法参数: index".into(),
++        data: None,
++    })?;
++    let store = state.clipboard();
++    let entry = store.get(&id).ok_or_else(|| {
++        RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}"))
++    })?;
++    let r = entry.thumbs.get(index as usize).ok_or_else(|| {
++        RpcError::new(ERR_BUSINESS, format!("缩略图下标越界: {index}"))
++    })?;
++    let bytes = store.thumb_bytes(r).ok_or_else(|| {
++        RpcError::new(ERR_BUSINESS, "缩略图缺席".to_string())
++    })?;
++    use base64::Engine as _;
++    Ok(json!({
++        "jpeg_b64": base64::engine::general_purpose::STANDARD.encode(bytes),
++    }))
++}
++
++/// 本机变更收口三连(V4-2 T7;store 变更返回 true 后调):脏集记账 →
++/// 对端增量推(在线对端 clipboard_push)→ IPC 事件广播。无变更不推不
++/// 发(幂等重放静默,serve push 臂同口径)。
++fn clip_notify_changed(state: &Arc<DaemonState>, id: &str) {
++    let ids = [id.to_string()];
++    crate::clipboard::sync::note_dirty(state, &ids);
++    crate::clipboard::sync::broadcast_mutation(state);
++    emit_changed(state, &ids);
++}
++
++/// `clipboard.confirm {id}` → `{ok:true}`(确定=粘贴,spec §2):置顶面 =
++/// 翻 last_device(本机;未登录 fallback 空串)+推 last_copied_ms 入
++/// store(max-wins 折叠,同文同 id 不重复)→ 本机变更三连;粘贴面 = 沿
++/// 命令缝交 clipwin(文字 SetText 写系统剪切板 / 文件 SetDeferredFiles
++/// 挂延迟渲染壳,Task 9 消费;无窗在场时缓冲,不拦应答)。**事件/增量推
++/// 无条件发**(同毫秒重确认折叠无变更时也发——确认动作每次都发生,UI
++/// 刷新面必须到;对端 push 同载荷幂等折叠,冗余无害;delete 臂与此不同
++/// :幂等重删无动作,无变更不发)。
++async fn clipboard_confirm(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
++    let id = need_str(&params, "id")?;
++    let store = state.clipboard();
++    let mut entry = store
++        .get(&id)
++        .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
++    entry.last_device = state.self_device_id().unwrap_or_default();
++    entry.last_copied_ms = clipboard_now_ms();
++    store.upsert(&entry);
++    clip_notify_changed(state, &id);
++    if entry.is_files {
++        state.clip_cmd_send(ClipCmd::SetDeferredFiles { entry_id: id });
++    } else {
++        state.clip_cmd_send(ClipCmd::SetText(entry.text));
++    }
++    Ok(json!({ "ok": true }))
++}
++
++/// `clipboard.delete {id}` → `{ok:true}`(墓碑 + 广播 + 清 clip-cache;
++/// store.delete 摘条目/清 blob 与粘贴缓存,条目不在场也录墓碑——压制
++/// 对账回灌,幂等恒 ok)。无变更(同墓碑重放)不推不发。
++async fn clipboard_delete(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
++    let id = need_str(&params, "id")?;
++    let tomb = ClipTomb {
++        id: id.clone(),
++        deleted_ms: clipboard_now_ms(),
++        deleted_by: state.self_device_id().unwrap_or_default(),
++    };
++    if state.clipboard().delete(&tomb) {
++        clip_notify_changed(state, &id);
++    }
++    Ok(json!({ "ok": true }))
++}
++
++/// `clipboard.import {}` → `{entry_id:null, pending:true}`(本波形态:
++/// CaptureNow 入 clipwin 命令缝即返;真读取 Task 9 接线——clipwin 读现
++/// 行系统剪切板 → build_* 入 store → 事件刷新 UI,届时本臂演进为回真实
++/// entry_id。测试注入缝:lib.rs doc(hidden) clipboard_upsert_* 直插
++/// store,e2e 既有)。
++async fn clipboard_import(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
++    state.clip_cmd_send(ClipCmd::CaptureNow);
++    Ok(json!({ "entry_id": Value::Null, "pending": true }))
++}
++
++/// `clipboard.capture_get {}` → `{enabled}`(settings 权威;spec §1#12
++/// 默认关)。
++fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
++    json!({ "enabled": state.clipboard_capture() })
++}
++
++/// `clipboard.capture_set {enabled}` → `{ok:true}`(落 settings 持久化,
++/// 开关沿命令缝通知 clipwin 挂/摘 WM_CLIPBOARDUPDATE 监听——持久化失败
++/// 即不发,开关与监听不劈叉)。
++async fn clipboard_capture_set(
++    state: &Arc<DaemonState>,
++    params: Value,
++) -> Result<Value, RpcError> {
++    let enabled = need_bool(&params, "enabled")?;
++    state
++        .set_clipboard_capture(enabled)
++        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("设置自动捕获失败: {e:#}")))?;
++    state.clip_cmd_send(ClipCmd::Listen { on: enabled });
++    Ok(json!({ "ok": true }))
++}
++
+ // ---------- 更新面(update.*;Task 11,M4 仅 Windows) ----------
+ 
+ /// 非 Windows 垫片:M4 更新仅 Windows,update.* 全臂以类型化错误回绝
+ /// (`data.kind=UNSUPPORTED_PLATFORM`,code 1)——操作端据此隐藏更新入口,
+ /// 而不是收到未知方法;非 Windows 构建不进 update 模块依赖图。
+ #[cfg(not(windows))]
+ fn update_unsupported() -> RpcError {
+     RpcError::with_data(
+         ERR_BUSINESS,
+         "M4 更新仅支持 Windows",
+@@ -2474,11 +2775,179 @@ mod tests {
+         for bad in [
+             json!({"allow_remote_delete": "yes"}),
+             json!({"trusted_roots": "C:\\a"}),
+             json!({"trusted_roots": [1, 2]}),
+             json!({"device_name": 3}),
+         ] {
+             let e = parse_settings_patch(&bad).unwrap_err();
+             assert_eq!(e.code, ERR_INVALID_PARAMS, "类型错应 -32602: {bad}");
+         }
+     }
++
++    // ---------- 剪切板投影(V4-2 T7;golden 帧同源纯函数) ----------
++
++    /// 文字条目速造(id 随文,store 单测同款)。
++    fn clip_text(text: &str, ts: u64, dev: &str) -> ClipEntry {
++        ClipEntry {
++            id: crate::clipboard::text_entry_id(text),
++            is_files: false,
++            text: text.to_string(),
++            chars: text.chars().count() as u32,
++            origin_device: dev.into(),
++            last_device: dev.into(),
++            last_copied_ms: ts,
++            origin_ms: ts,
++            ..Default::default()
++        }
++    }
++
++    /// 条目 JSON 形状(键面/可选键语义):文字条目带 text、无
++    /// truncated_total;文件条目带 truncated_total、text 整键缺省;files
++    /// 元素恰 {name,size};键名 snake_case(UI/契约面)。serde_json Value
++    /// 键序字母序,与 contract golden 同一实现序列化。
++    #[test]
++    fn clipboard_entry_json_shapes() {
++        let t = clip_text("契约 Hello", 42, "dev-a");
++        let v = clipboard_entry_json(&t);
++        assert_eq!(
++            v,
++            json!({
++                "id": t.id,
++                "kind": "text",
++                "text": "契约 Hello",
++                "chars": 8,
++                "files": [],
++                "total_size": 0,
++                "origin_device": "dev-a",
++                "last_device": "dev-a",
++                "last_copied_ms": 42,
++                "thumbs_n": 0,
++            }),
++            "文字条目形状(truncated_total 整键缺省): {v}"
++        );
++        let f = ClipEntry {
++            id: "file-id".into(),
++            is_files: true,
++            text: String::new(), // 文件条目无文字
++            chars: 0,
++            files: vec![crate::clipboard::ClipFile {
++                path: "C:\\x\\a.png".into(),
++                name: "a.png".into(),
++                size: 9,
++                mtime: 5,
++            }],
++            thumbs: vec![crate::clipboard::ThumbRef { file: "t.jpg".into() }],
++            total_size: 9,
++            origin_device: "dev-b".into(),
++            last_device: "dev-b".into(),
++            last_copied_ms: 7,
++            origin_ms: 7,
++            truncated_total: Some(7),
++        };
++        let v = clipboard_entry_json(&f);
++        assert_eq!(
++            v,
++            json!({
++                "id": "file-id",
++                "kind": "files",
++                "chars": 0,
++                "files": [{ "name": "a.png", "size": 9 }],
++                "total_size": 9,
++                "origin_device": "dev-b",
++                "last_device": "dev-b",
++                "last_copied_ms": 7,
++                "thumbs_n": 1,
++                "truncated_total": 7,
++            }),
++            "文件条目形状(text 整键缺省): {v}"
++        );
++    }
++
++    /// current 投影:每 last_device 恰一条(最新;输入降序时首见即最新,
++    /// 平局 id 升序取小者),出序整体降序。
++    #[test]
++    fn clipboard_project_current_keeps_latest_per_device() {
++        let entries = vec![
++            clip_text("f", 100, "dev-b"),
++            clip_text("a2", 90, "dev-a"), // dev-a 最新
++            clip_text("a1", 80, "dev-a"), // dev-a 旧(出局)
++            clip_text("b-old", 70, "dev-b"), // dev-b 旧(出局)
++            clip_text("c", 70, "dev-c"),  // 平局时刻在列
++        ];
++        let cards = clipboard_project_current(entries);
++        let ids: Vec<String> = cards.iter().map(|e| e.id.clone()).collect();
++        assert_eq!(ids.len(), 3, "三设备三卡");
++        assert_eq!(ids[0], crate::clipboard::text_entry_id("f"));
++        assert_eq!(ids[1], crate::clipboard::text_entry_id("a2"), "dev-a 取最新");
++        assert_eq!(ids[2], crate::clipboard::text_entry_id("c"), "dev-c 首见保留");
++    }
++
++    /// history 过滤:filter 双臂;q 子串不区分大小写(文字对内容、文件对
++    /// 文件名,路径不参与);filter+q 取交;空 q 不过。
++    #[test]
++    fn clipboard_filter_matrix() {
++        let mk_files = |name: &str, ts: u64| ClipEntry {
++            id: format!("f-{name}-{ts}"),
++            is_files: true,
++            files: vec![crate::clipboard::ClipFile {
++                path: format!("C:\\deep\\{name}"),
++                name: name.into(),
++                size: 1,
++                mtime: ts as i64,
++            }],
++            last_copied_ms: ts,
++            ..Default::default()
++        };
++        let entries = vec![
++            clip_text("Hello World", 30, "a"),
++            clip_text("契约文本", 20, "b"),
++            mk_files("照片.PNG", 10),
++        ];
++        // filter 双臂
++        let t = clipboard_filter_entries(entries.clone(), ClipListFilter::Text, "");
++        assert_eq!(t.len(), 2);
++        let f = clipboard_filter_entries(entries.clone(), ClipListFilter::Files, "");
++        assert_eq!(f.len(), 1);
++        // q:大写命中小写文本;文件名不区分大小写;路径不参与
++        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "HELLO");
++        assert_eq!(q.len(), 1);
++        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "照片.png");
++        assert_eq!(q.len(), 1, "文件名 q 不区分大小写");
++        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "deep");
++        assert_eq!(q.len(), 0, "路径不参与 q");
++        // filter+q 取交
++        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::Text, "契约");
++        assert_eq!(q.len(), 1);
++        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::Files, "契约");
++        assert_eq!(q.len(), 0);
++    }
++
++    /// list 参数解析矩阵:缺省面(history/all/空 q/0/60);limit 钳帽 200;
++    /// 非法字面与类型错 -32602。
++    #[test]
++    fn clipboard_list_params_parse_matrix() {
++        let (tab, filter, q, offset, limit) =
++            parse_clip_list_params(&json!({})).unwrap();
++        assert_eq!(tab, ClipListTab::History);
++        assert_eq!(filter, ClipListFilter::All);
++        assert_eq!(q, "");
++        assert_eq!((offset, limit), (0, 60));
++        let (tab, _, _, _, limit) = parse_clip_list_params(&json!({
++            "tab": "current", "filter": "files", "q": "x", "offset": 3, "limit": 500,
++        }))
++        .unwrap();
++        assert_eq!(tab, ClipListTab::Current);
++        assert_eq!(limit, 200, "limit 钳帽(不报错)");
++        for bad in [
++            json!({"tab": "最新"}),
++            json!({"tab": 1}),
++            json!({"filter": "kind"}),
++            json!({"q": 1}),
++            json!({"offset": -1}),
++            json!({"offset": 1.5}),
++            json!({"limit": "60"}),
++        ] {
++            let e = parse_clip_list_params(&bad).unwrap_err();
++            assert_eq!(e.code, ERR_INVALID_PARAMS, "应 -32602: {bad}");
++        }
++    }
+ }
+diff --git a/crates/daemon/src/clipboard/cmd.rs b/crates/daemon/src/clipboard/cmd.rs
+new file mode 100644
+index 0000000..d7036a6
+--- /dev/null
++++ b/crates/daemon/src/clipboard/cmd.rs
+@@ -0,0 +1,57 @@
++//! 剪切板命令通道缝与变更事件(V4-2 T7)。
++//!
++//! [`ClipCmd`] 是 daemon 侧 api/capture 面与 clipwin(Task 9,Windows 消息
++//! 窗)之间的桥:确认(写系统剪切板/挂延迟渲染壳)、手动导入(CaptureNow)、
++//! 自动捕获开关沿([`Listen`])。通道在 `DaemonState` 构造期开好(容量
++//! [`CLIP_CMD_CAP`]),Sender 常驻 state,Receiver 收在单槽里由 Task 9 的
++//! `clipwin::start` 经 `state.clip_cmd_take()` **恰一次**领走(单槽
++//! `Mutex<Option<_>>`,第二次 take 即 None——多窗/重启窗claim 幂等面)。
++//! 无 clipwin 在场时 Sender 侧 best-effort(`try_send`):命令在通道里缓冲
++//! 满即弃,debug 留痕不报错——Task 9 接线前七臂的命令面全部无害空转。
++//!
++//! [`emit_changed`] 是 `event.clipboard_changed` 的唯一发射点(serve push
++//! 臂与本波七臂共用;T5 起同帧形 `{ids:[…]}`),UI 据此刷新剪切板列表。
++
++use mtdss_ipc::EventFrame;
++use std::sync::Arc;
++
++use crate::state::DaemonState;
++
++/// 通道容量:确认/导入/开关都是人手速事件,32 深度远超背压需要;满即
++/// 弃(try_send 失败 debug 留痕),clipwin 滞塞不回压 IPC 面。
++pub(crate) const CLIP_CMD_CAP: usize = 32;
++
++/// 变更事件方法名(serve.rs T5 命名沿用;UI 据此刷新)。
++pub(crate) const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
++
++/// daemon → clipwin 命令(Task 9 clipwin::start 消费;本任务先落类型与
++/// 通道,Task 9 接真窗):
++/// - `SetText`:确认文字条目 = 写系统剪切板(防回声 seq 由 clipwin 记);
++/// - `SetDeferredFiles`:确认文件条目 = 挂延迟渲染壳(CF_HDROP owner,
++///   WM_RENDERFORMAT 时按 render plan 拉取,Task 10);
++/// - `CaptureNow`:手动导入 = 读现行系统剪切板入条(import 臂;
++///   clipwin 回 store.upsert + 事件,Task 9 接线);
++/// - `Listen`:自动捕获开关沿(capture_set 臂;开 = 挂
++///   WM_CLIPBOARDUPDATE 监听,关 = 摘)。
++///
++/// **窄豁免注**:载荷字段(SetText 文本/SetDeferredFiles id/Listen 沿)
++/// Task 9 的 clipwin 泵接线前无 crate 内读取点——发送面(七臂)本任务
++/// 即接线,消费即摘。
++#[allow(dead_code)]
++#[derive(Debug)]
++pub(crate) enum ClipCmd {
++    SetText(String),
++    SetDeferredFiles { entry_id: String },
++    CaptureNow,
++    Listen { on: bool },
++}
++
++/// 广播剪切板变更事件(唯一发射点;发送败 = 无订阅者,不拦调用方)。
++/// `ids` = 本次变更的条目/墓碑 id 集(条目与墓碑同 id 域,UI 全量刷新
++/// 剪切板列表足够)。
++pub(crate) fn emit_changed(state: &Arc<DaemonState>, ids: &[String]) {
++    let _ = state.events().send(EventFrame {
++        method: EV_CLIPBOARD_CHANGED.into(),
++        params: serde_json::json!({ "ids": ids }),
++    });
++}
+diff --git a/crates/daemon/src/clipboard/mod.rs b/crates/daemon/src/clipboard/mod.rs
+index 6347abf..1c6a52f 100644
+--- a/crates/daemon/src/clipboard/mod.rs
++++ b/crates/daemon/src/clipboard/mod.rs
+@@ -12,41 +12,49 @@
+ //! 未齐(api 七臂 T7/capture T8;sync 面 T6 已接)——各自 `#[allow]` 上
+ //! 注明接线任务,到任务即摘。
+ 
+ pub(crate) mod merge;
+ // model 内捕获(Task 8)面接线前暂无 crate 消费点(proto 转换面 T5 起
+ // 经 serve 消费)。
+ #[allow(dead_code)]
+ pub(crate) mod model;
+ // store 的消费面 T5 已接 state 句柄/serve 三臂/digest;T6 已接 sync
+ // 面(digest/entries/get/tombstones/thumb_bytes/upsert/delete/sweep);
+-// 剩余面挂线于 Task 7(api 七臂)、Task 8(capture):接线前整模块暂
+-// 宽 dead_code,消费齐即摘。
++// T7 已接 api 七臂(entries/get/upsert/delete/tombstones/thumb_bytes/
++// put_thumb/flush 间接);剩余面挂线于 Task 8(capture):接线前整模块
++// 暂宽 dead_code,消费齐即摘。
+ #[allow(dead_code)]
+ pub(crate) mod store;
+ /// ctrl 响应端三臂(V4-2 T5):serve 双缝统一链头,语义见 [`serve`]。
+ pub(crate) mod serve;
+ /// 发起端同步 actor(V4-2 T6):连接即对账/在线增量/旧端跳过,语义见
+ /// [`sync`]。
+ pub(crate) mod sync;
++/// 命令通道缝与变更事件(V4-2 T7):ClipCmd 类型、通道常量与
++/// event.clipboard_changed 唯一发射点,语义见 [`cmd`]。
++pub(crate) mod cmd;
+ 
+ // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
+ // 与存储常量。
+ pub(crate) use model::{
+     ClipEntry, ClipFile, ClipTomb, ThumbRef, HISTORY_KEEP, HISTORY_TTL_MS, STORE_FUSE_BYTES,
+     TOMB_TTL_MS, WRITE_DEBOUNCE_MS,
+ };
+ pub(crate) use store::ClipboardStore;
+ 
+ // 已接线(T6 ctrl.rs 连接钩点消费面):sync actor 的对账入口。
+ pub(crate) use sync::on_peer_ready;
+ 
+ // 已接线(T5 serve 的线上形态转换):serve.rs 为 crate 内唯一消费面。
+ pub(crate) use model::{from_proto, to_proto};
+ 
++// 已接线(T7 api 七臂 + state 通道缝):命令类型与事件发射点(事件名
++// 常量 cmd 内自消费,不外借)。
++pub(crate) use cmd::{emit_changed, ClipCmd, CLIP_CMD_CAP};
++
+ // 待接线(Task 8 捕获的上限与 id 哈希;id 哈希的 text_entry_id 已由 T5
+ // lib.rs 注入缝消费,其余待 Task 8):窄豁免至接线即摘。
+ #[allow(unused_imports)]
+ pub(crate) use model::{
+     files_entry_id, text_entry_id, FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES,
+     THUMB_WIDTH, THUMBS_PER_ENTRY,
+ };
+diff --git a/crates/daemon/src/clipboard/model.rs b/crates/daemon/src/clipboard/model.rs
+index 58a831a..1c214b7 100644
+--- a/crates/daemon/src/clipboard/model.rs
++++ b/crates/daemon/src/clipboard/model.rs
+@@ -89,20 +89,26 @@ pub(crate) struct ClipEntry {
+     /// 文件字节合计(UI 汇总行)。
+     pub total_size: u64,
+     /// 首次复制来源设备(不可变;拉取目标=origin_device)。
+     pub origin_device: String,
+     /// 最近复制设备(置顶只翻此字段与 [`Self::last_copied_ms`])。
+     pub last_device: String,
+     /// 最近复制时刻(Unix 毫秒;max-wins 合并键)。
+     pub last_copied_ms: u64,
+     /// 首次复制时刻(Unix 毫秒)。
+     pub origin_ms: u64,
++    /// 截断可见面(V4-2 T8 capture):文件捕获越过
++    /// [`FILES_PER_ENTRY_CAP`] 被截断时的真实文件总数(恒 ≥65);None =
++    /// 未截断(UI 不显「共 N 项」角标)。折叠面同 id 同内容(fold_entry 只
++    /// 翻 last_*),线上 0 = 未截断(prost 无标量 presence,「缺省=0」
++    /// 同 mtime 仓库口径)。
++    pub truncated_total: Option<u32>,
+ }
+ 
+ /// 剪切板墓碑(删除事件;vs 条目 last_copied_ms 晚=删胜,早=条目复活)。
+ #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+ #[serde(default, rename_all = "camelCase")]
+ pub(crate) struct ClipTomb {
+     /// 被删条目 id。
+     pub id: String,
+     /// 删除时刻(Unix 毫秒)。
+     pub deleted_ms: u64,
+@@ -146,20 +152,21 @@ pub(crate) fn to_proto(entry: &ClipEntry, thumb_jpegs: &[Vec<u8>]) -> mtdss_prot
+         is_files: entry.is_files,
+         text: entry.text.clone(),
+         chars: entry.chars,
+         files: entry.files.iter().map(Into::into).collect(),
+         thumbs: thumb_jpegs.to_vec(),
+         total_size: entry.total_size,
+         origin_device: entry.origin_device.clone(),
+         last_device: entry.last_device.clone(),
+         last_copied_ms: entry.last_copied_ms,
+         origin_ms: entry.origin_ms,
++        truncated_total: entry.truncated_total.unwrap_or(0),
+     }
+ }
+ 
+ /// `proto::ClipboardEntry → ClipEntry`:thumbs 由调用方落 blob 后传入
+ /// 已物化的引用(数量应与线上字节一致;本层不校验,纪律归 store)。
+ pub(crate) fn from_proto(
+     entry: mtdss_proto::ctrl::ClipboardEntry,
+     thumb_refs: Vec<ThumbRef>,
+ ) -> ClipEntry {
+     ClipEntry {
+@@ -167,20 +174,21 @@ pub(crate) fn from_proto(
+         is_files: entry.is_files,
+         text: entry.text,
+         chars: entry.chars,
+         files: entry.files.into_iter().map(Into::into).collect(),
+         thumbs: thumb_refs,
+         total_size: entry.total_size,
+         origin_device: entry.origin_device,
+         last_device: entry.last_device,
+         last_copied_ms: entry.last_copied_ms,
+         origin_ms: entry.origin_ms,
++        truncated_total: (entry.truncated_total != 0).then_some(entry.truncated_total),
+     }
+ }
+ 
+ impl From<&ClipFile> for mtdss_proto::ctrl::ClipboardFile {
+     fn from(f: &ClipFile) -> Self {
+         Self {
+             path: f.path.clone(),
+             name: f.name.clone(),
+             size: f.size,
+             mtime: f.mtime,
+@@ -345,47 +353,55 @@ mod tests {
+         let entry = ClipEntry {
+             id: files_entry_id("dev-a", &files),
+             is_files: true,
+             files,
+             thumbs,
+             total_size: 9,
+             origin_device: "dev-a".into(),
+             last_device: "dev-a".into(),
+             last_copied_ms: 11,
+             origin_ms: 10,
++            truncated_total: Some(7),
+             ..Default::default()
+         };
+         let jpegs = vec![vec![0xFFu8, 0xD8], vec![0xFF, 0xD9]];
+         let wire = to_proto(&entry, &jpegs);
+         assert_eq!(wire.id, entry.id);
+         assert!(wire.is_files);
+         assert_eq!(wire.thumbs.len(), 2);
+         assert_eq!(wire.thumbs[0], jpegs[0], "线上 = 真实 JPEG 字节");
+         assert_eq!(wire.files[0].path, "/tmp/a.png");
++        // 截断可见面:线上 0 = 未截断(prost 无标量 presence,缺省承载);
++        // Some 值原样过线往返。
++        assert_eq!(wire.truncated_total, 7);
+         // 反向:落 blob 后的引用传入,本地形态恢复引用(不含字节)。
+         let back = from_proto(wire, entry.thumbs.clone());
+         assert_eq!(back, entry);
+         assert_eq!(back.thumbs[1].file, "t1.jpg", "本地 = blob 引用");
+-        // 文字条目:thumbs 恒空,两侧一致。
++        assert_eq!(back.truncated_total, Some(7), "截断面往返同值");
++        // 文字条目:thumbs 恒空,两侧一致;未截断 = 0 = None(双形态等价)。
+         let text = ClipEntry {
+             id: text_entry_id("hi"),
+             is_files: false,
+             text: "hi".into(),
+             chars: 2,
+             origin_device: "dev-a".into(),
+             last_device: "dev-a".into(),
+             last_copied_ms: 1,
+             origin_ms: 1,
+             ..Default::default()
+         };
+         let wire_text = to_proto(&text, &[]);
+         assert!(wire_text.thumbs.is_empty());
+-        assert_eq!(from_proto(wire_text, Vec::new()), text);
++        assert_eq!(wire_text.truncated_total, 0, "未截断线上 = 0");
++        let back_text = from_proto(wire_text, Vec::new());
++        assert_eq!(back_text, text);
++        assert_eq!(back_text.truncated_total, None);
+         // 墓碑 From 纯映射。
+         let tomb = ClipTomb { id: "x".into(), deleted_ms: 3, deleted_by: "d".into() };
+         let wt: mtdss_proto::ctrl::ClipboardTombstone = (&tomb).into();
+         assert_eq!(wt.id, "x");
+         assert_eq!(wt.deleted_ms, 3);
+         let back_tomb: ClipTomb = wt.into();
+         assert_eq!(back_tomb, tomb);
+     }
+ }
+diff --git a/crates/daemon/src/clipboard/serve.rs b/crates/daemon/src/clipboard/serve.rs
+index 4735806..0b2e5bb 100644
+--- a/crates/daemon/src/clipboard/serve.rs
++++ b/crates/daemon/src/clipboard/serve.rs
+@@ -44,23 +44,20 @@
+ /// 一帧 = `[u32 LE len][批编码]`,泵按 `STREAM_CHUNK_CAP` 拆帧不破批
+ /// (发起端重组后按长度前缀切批解码,见模块注)。
+ const BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
+ 
+ /// fetch 生产端通道窗口(批数):批打包目标 2 MiB([`BATCH_TARGET_BYTES`],
+ /// 单条越界批可再大),4 批通道窗口 ≈ 8 MiB、单条越界批满窗的最坏在飞
+ /// ~10 MiB 量级——消费慢即经泵的 write_all 与 QUIC 流控逐级回压(T2 泵
+ /// 链同款)。
+ const BATCH_WINDOW: usize = 4;
+ 
+-/// 变更广播事件方法名(state::EV_LOGIN 先例;UI 据此刷新剪切板列表)。
+-const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
+-
+ use mtdss_core::transport::ctrl::{CtrlChunk, CtrlReply, CtrlStreamOut};
+ use mtdss_proto::ctrl::{ctrl_response, ClipboardBatch, CtrlRequest, CtrlResponse};
+ use prost::Message as _;
+ use std::sync::Arc;
+ 
+ use super::{from_proto, to_proto, ClipEntry, ClipboardStore};
+ use crate::state::DaemonState;
+ 
+ /// ctrl 请求的剪切板分派缝(serve 面三臂统一链头,模块注):剪切板三变
+ /// 体就地消化,其余(含版本不符)返回 None 落既有链。
+@@ -122,24 +119,22 @@ pub(crate) fn digest_body(state: &Arc<DaemonState>) -> mtdss_proto::ctrl::Clipbo
+ pub(crate) async fn push_body(
+     state: &Arc<DaemonState>,
+     p: mtdss_proto::ctrl::ClipboardPush,
+ ) -> Result<mtdss_proto::ctrl::ClipboardPushResp, String> {
+     let store = state.clipboard();
+     let applied_ids = tokio::task::spawn_blocking(move || apply_batch(&store, p))
+         .await
+         .map_err(|join| format!("剪切板 push 任务收尾失败: {join}"))?;
+     if !applied_ids.is_empty() {
+         // 变更才广播(幂等重推/压制静默);广播失败无消费方,不拦应答。
+-        let _ = state.events().send(mtdss_ipc::EventFrame {
+-            method: EV_CLIPBOARD_CHANGED.into(),
+-            params: serde_json::json!({ "ids": applied_ids }),
+-        });
++        // 发射点单源化(T7):cmd::emit_changed 为唯一出口,api 七臂同帧形。
++        super::cmd::emit_changed(state, &applied_ids);
+     }
+     let applied = u32::try_from(applied_ids.len()).unwrap_or(u32::MAX);
+     Ok(mtdss_proto::ctrl::ClipboardPushResp { applied })
+ }
+ 
+ /// 批应用本体(阻塞池内跑):条目 thumbs 物化先行 → 本地形态 → upsert;
+ /// 墓碑 delete。返回 applied 条目的 id 序(条目/墓碑按载荷序混排)。
+ fn apply_batch(
+     store: &ClipboardStore,
+     p: mtdss_proto::ctrl::ClipboardPush,
+diff --git a/crates/daemon/src/lib.rs b/crates/daemon/src/lib.rs
+index 9f0552a..58fe473 100644
+--- a/crates/daemon/src/lib.rs
++++ b/crates/daemon/src/lib.rs
+@@ -892,20 +892,34 @@ impl Daemon {
+     #[doc(hidden)]
+     pub fn clipboard_entry_ids(&self) -> Vec<String> {
+         self.state
+             .clipboard()
+             .entries()
+             .into_iter()
+             .map(|e| e.id)
+             .collect()
+     }
+ 
++    /// 剪切板条目快照(测试直驱面,V4-2 T7 api e2e):全量条目的 JSON
++    /// 投影——ClipEntry 是 pub(crate) 类型不跨 crate,集成测试经本缝以
++    /// serde Value(camelCase 镜像)读 lastDevice/lastCopiedMs/thumbs 引用
++    /// 等断言面。不进 RPC 契约。
++    #[doc(hidden)]
++    pub fn clipboard_entries_snapshot(&self) -> Vec<serde_json::Value> {
++        self.state
++            .clipboard()
++            .entries()
++            .into_iter()
++            .map(|e| serde_json::to_value(&e).expect("条目序列化"))
++            .collect()
++    }
++
+     /// 剪切板 ctrl 单帧请求(测试直驱面,V4-2 T5 e2e,同 preview_thumb
+     /// 先例——CtrlPool 为 pub(crate) 不可跨 crate 命名):digest/push 走
+     /// 池主路径([`CtrlPool::clipboard_request`])。不进 RPC 契约。
+     #[doc(hidden)]
+     pub async fn clipboard_ctrl(
+         &self,
+         device: &str,
+         req: mtdss_proto::ctrl::CtrlRequest,
+     ) -> Result<mtdss_proto::ctrl::CtrlResponse, String> {
+         self.state
+diff --git a/crates/daemon/src/settings.rs b/crates/daemon/src/settings.rs
+index 772c1a6..756aa90 100644
+--- a/crates/daemon/src/settings.rs
++++ b/crates/daemon/src/settings.rs
+@@ -19,21 +19,22 @@ use std::path::Path;
+ use crate::session::write_private;
+ 
+ /// update_auto_check 的 serde 字段缺省(D8:自动检查默认开)。
+ fn default_true() -> bool {
+     true
+ }
+ 
+ /// settings.json 内容:字段缺失或整个文件缺失均回退默认(serde default;
+ /// Default 手写即 D8 默认面:autostart=false、recv_dir=None、
+ /// update_auto_check=true(检查默认开)、update_auto_install=false(安装
+-/// 默认关)。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
++/// 默认关)、V4-2 T7 clipboard_capture=false(spec §1#12 自动捕获默认
++/// 关))。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
+ /// 只写一处,不因派生 Default 的 bool 零值把检查默认翻成关)。
+ #[derive(Serialize, Deserialize, Debug, Clone)]
+ #[serde(default)]
+ pub struct Settings {
+     /// 开机自启(Windows 上与 HKCU Run 的 MTDSS 值同步)。
+     pub autostart: bool,
+     /// 接收目录覆盖;None = 使用 `{home}/inbox`。存字符串便于手改。
+     pub recv_dir: Option<String>,
+     /// 自动检查更新(D8 默认开;D4 父子耦合:关闭即连带关自动安装,
+     /// 收口在 DaemonState::set_update_check 一处)。
+@@ -56,36 +57,43 @@ pub struct Settings {
+     #[serde(default)]
+     pub trust_mode: bool,
+     /// 信任目录表(trust_mode 开时的授权根增补;绝对路径串,顺序保留;
+     /// 非法路径由守卫构造期丢弃 fail-closed)。
+     #[serde(default)]
+     pub trusted_roots: Vec<String>,
+     /// 设备名覆盖(V3-4 §5-4,默认 None = 登录回落主机名):登录表单
+     /// 迁入设置面,改名下次登录生效(既有语义)。
+     #[serde(default)]
+     pub device_name: Option<String>,
++    /// 剪切板自动捕获(V4-2 T7,spec §1#12 **默认关**、升级与新装一致、
++    /// 无首启提示):关 = 系统剪切板变化不自动入条;开 = clipwin(Task 9)
++    /// 挂 WM_CLIPBOARDUPDATE 监听。UI 剪切板窗口 ⚙ 与
++    /// clipboard.capture_set 读写同一字段(state.set_clipboard_capture)。
++    #[serde(default)]
++    pub clipboard_capture: bool,
+ }
+ 
+ impl Default for Settings {
+     /// D8 默认面 + V3-4 五新字段旧行为缺省(见类型注释);serde 的容器/
+     /// 字段缺省同源于此。
+     fn default() -> Self {
+         Self {
+             autostart: false,
+             recv_dir: None,
+             update_auto_check: true,
+             update_auto_install: false,
+             allow_remote_delete: false,
+             show_hidden: false,
+             trust_mode: false,
+             trusted_roots: Vec::new(),
+             device_name: None,
++            clipboard_capture: false,
+         }
+     }
+ }
+ 
+ impl Settings {
+     /// 从 home 读取 settings.json;文件缺失即默认,存在但损坏则硬错误。
+     pub fn load(home: &Path) -> Result<Self> {
+         let p = home.join("settings.json");
+         if !p.exists() {
+             return Ok(Self::default());
+@@ -143,35 +151,73 @@ mod tests {
+ 
+         let fresh = tempfile::tempdir().unwrap();
+         let s2 = Settings::load(fresh.path()).unwrap();
+         assert!(!s2.allow_remote_delete, "文件缺失 → 删除门默认关");
+         assert!(!s2.show_hidden, "文件缺失 → 显示隐藏默认关");
+         assert!(!s2.trust_mode, "文件缺失 → 信任模式默认关(直通)");
+         assert!(s2.trusted_roots.is_empty(), "文件缺失 → 信任目录空表");
+         assert_eq!(s2.device_name, None, "文件缺失 → 无设备名");
+     }
+ 
++    /// V4-2 T7(spec §1#12):clipboard_capture 缺省面——老 settings.json
++    /// (无新字段)与全新 home(文件缺失)两条路径都默认 **OFF**(自动
++    /// 捕获默认关、无首启提示,升级与新装一致)。
++    #[test]
++    fn clipboard_capture_defaults_off_for_old_and_missing_settings() {
++        let dir = tempfile::tempdir().unwrap();
++        std::fs::write(dir.path().join("settings.json"), r#"{"autostart":true}"#).unwrap();
++        let s = Settings::load(dir.path()).unwrap();
++        assert!(!s.clipboard_capture, "老 settings.json → 自动捕获默认关");
++
++        let fresh = tempfile::tempdir().unwrap();
++        let s2 = Settings::load(fresh.path()).unwrap();
++        assert!(!s2.clipboard_capture, "文件缺失 → 自动捕获默认关");
++    }
++
++    /// V4-2 T7:capture 开关写读回环(save→load 同值;clipboard.capture_set
++    /// 的落盘面),既有字段不受影响。
++    #[test]
++    fn clipboard_capture_roundtrip_through_settings_json() {
++        let dir = tempfile::tempdir().unwrap();
++        let s = Settings {
++            clipboard_capture: true,
++            ..Settings::default()
++        };
++        s.save(dir.path()).unwrap();
++        let back = Settings::load(dir.path()).unwrap();
++        assert!(back.clipboard_capture, "开关随 settings.json 持久");
++        assert!(!back.autostart, "既有字段不受影响");
++        // 关回:同一路径可逆(UI ⚙ 二次点击关)
++        let off = Settings {
++            clipboard_capture: false,
++            ..Settings::default()
++        };
++        off.save(dir.path()).unwrap();
++        assert!(!Settings::load(dir.path()).unwrap().clipboard_capture);
++    }
++
+     /// V3-4 §5:五新字段写读回环(save→load 同值),且既有字段不受影响
+     /// ——设置面持久化走同一 settings.json,不另立存储。
+     #[test]
+     fn v34_fields_roundtrip_through_settings_json() {
+         let dir = tempfile::tempdir().unwrap();
+         let s = Settings {
+             autostart: true,
+             recv_dir: Some(r"C:\_recv".into()),
+             update_auto_check: false,
+             update_auto_install: false,
+             allow_remote_delete: true,
+             show_hidden: true,
+             trust_mode: true,
+             trusted_roots: vec![r"D:\媒体库".into(), r"C:\代码".into()],
+             device_name: Some("台式机".into()),
++            clipboard_capture: false,
+         };
+         s.save(dir.path()).unwrap();
+         let back = Settings::load(dir.path()).unwrap();
+         assert!(back.allow_remote_delete);
+         assert!(back.show_hidden);
+         assert!(back.trust_mode);
+         assert_eq!(back.trusted_roots, vec![r"D:\媒体库".to_string(), r"C:\代码".to_string()]);
+         assert_eq!(back.device_name.as_deref(), Some("台式机"));
+         assert!(back.autostart, "既有字段不受影响");
+         assert_eq!(back.recv_dir.as_deref(), Some(r"C:\_recv"));
+diff --git a/crates/daemon/src/state.rs b/crates/daemon/src/state.rs
+index 9fb86c5..b3d15b5 100644
+--- a/crates/daemon/src/state.rs
++++ b/crates/daemon/src/state.rs
+@@ -163,20 +163,30 @@ pub(crate) struct DaemonState {
+     /// 走 flush 屏障(见 lib.rs Daemon::shutdown)。
+     clipboard: Arc<crate::clipboard::ClipboardStore>,
+     /// 剪切板同步 actor(V4-2 T6):连接即对账/在线增量广播/旧端跳过的
+     /// 簿记与计数单份(语义见 clipboard::sync)。随 state 常驻(进程内
+     /// 单份,双 daemon 测试态各持独立实例互不串扰)。
+     clipboard_sync: Arc<crate::clipboard::sync::ClipboardSyncActor>,
+     /// 剪切板 serve 旧端形态注错(V4-2 T6 e2e 专用,生产恒 false):
+     /// 置位即剪切板三臂回「缺 body INTERNAL」单帧(旧端线上形态),
+     /// sync 跳过集的实机断言面;经 doc(hidden) Daemon 缝翻转。
+     clipboard_old_peer_fault: AtomicBool,
++    /// 剪切板命令通道发送端(V4-2 T7,语义见 clipboard::cmd):确认/
++    /// 导入/捕获开关沿的 daemon → clipwin(Task 9)桥。构造期开好
++    /// (容量 [`crate::clipboard::CLIP_CMD_CAP`]),api 七臂 best-effort
++    /// try_send——无窗在场时命令缓冲/满弃,无害空转。
++    clip_cmd_tx: tokio::sync::mpsc::Sender<crate::clipboard::ClipCmd>,
++    /// 命令通道接收端单槽(V4-2 T7):Task 9 的 clipwin::start 经
++    /// [`Self::clip_cmd_take`] **恰一次**领走(单槽 Mutex<Option<_>>,
++    /// 二次 take 即 None)。领走前命令照常缓冲,接线瞬间不丢。
++    clip_cmd_rx_slot:
++        std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<crate::clipboard::ClipCmd>>>,
+     /// 更新服务(M4b Task 11):update.* RPC 的执行体与后台检查循环的状态。
+     /// Windows = 真服务;非 Windows 单元占位(见 [`UpdateSvc`])。配置由
+     /// Daemon::start 装配(生产 env 推导 / 测试注入),此处只持句柄。
+     /// 非 Windows 占位无读取点(消费面全在 Windows),按平台保留 allow。
+     #[cfg_attr(not(windows), allow(dead_code))]
+     update: UpdateSvc,
+     /// 授权根守卫(v2-P5 T2,spec §3):ctrl 浏览/操作与 jobs 发送源的
+     /// 路径收口;None 注入 = 直通(桌面默认,行为不变)。V3-4 §4.1 起
+     /// **可换**:`RwLock<Arc<RootGuard>>` 读端 clone Arc 出借(与
+     /// `ctrl()`/`tasks()` 同共享句柄模式——消费面 `state.guard().check()`
+@@ -246,20 +256,24 @@ impl DaemonState {
+         let settings = Settings::load(home)?;
+         let logged_in = session.is_some();
+         let (login_tx, login_rx) = tokio::sync::watch::channel(logged_in);
+         // 先整载任务记录再构造注册表:Jobs 的 id 计数器从持久层水位播种
+         // (持久字段 ∪ 记录推导,v3p6 §5.1-4——重启后新会话不复用已持久
+         // 化的 id,评审 Important + Review Focus 4)。
+         let tasks = Arc::new(TaskStore::load(home));
+         // 剪切板存储随 state 常驻(V4-2 T5):start 读镜像入内存 + 拉专属
+         // 写线程(损坏从空重开自愈走对端对账,不拦 daemon 启动)。
+         let clipboard = crate::clipboard::ClipboardStore::start(home);
++        // 命令通道缝(V4-2 T7):构造期开好,发送端进 state、接收端收单槽
++        // 等 Task 9 的 clipwin 领走(无窗在场时七臂命令缓冲/满弃,无害)。
++        let (clip_cmd_tx, clip_cmd_rx) =
++            tokio::sync::mpsc::channel(crate::clipboard::CLIP_CMD_CAP);
+         // jobs 注册表持有 events 克隆(bridge 源解析器 fs.request_source
+         // 的广播出口,v2-P3 T4)——先克隆再进结构体(events 字段随后搬移)
+         let jobs = Jobs::new(&tasks, events.clone(), home);
+         // 照片桥(R7):启用即随状态常驻(等待面/缓存在内存;桥不可用由
+         // 每次请求的应答窗自然呈现,无连接态)——events 先克隆再进结构体。
+         let photo = photo_serve.then(|| Arc::new(crate::photo::PhotoBridge::new(events.clone())));
+         // 预览回环口门(V4-1 T4)先造,落盘缓存(V4-1 T5)挂其注册表
+         // (在预览豁免联动);缓存构造即完成 preview-tmp 目录初始化与
+         // 记账对账清扫(daemon 启动语义,preview::cache 模块注)。缓存
+         // 随后注入回环门(T6 /jpeg 转码结果面;首枚 preview_open 前必已
+@@ -294,20 +308,22 @@ impl DaemonState {
+             hub: SignalHub::new(),
+             ctrl: Arc::new(CtrlPool::new(ctrl_tuning)),
+             xfer_slots: Default::default(),
+             xfer_dials: AtomicU64::new(0),
+             punch_memory: Default::default(),
+             jobs,
+             tasks,
+             clipboard,
+             clipboard_sync: Arc::new(crate::clipboard::sync::ClipboardSyncActor::new()),
+             clipboard_old_peer_fault: AtomicBool::new(false),
++            clip_cmd_tx,
++            clip_cmd_rx_slot: std::sync::Mutex::new(Some(clip_cmd_rx)),
+             update,
+             guard: RwLock::new(Arc::new(RootGuard::new(authorized_roots))),
+             photo,
+             serve: Arc::new(std::sync::RwLock::new(None)),
+             preview: Arc::new(crate::preview::limiter::PreviewLimiter::new()),
+             preview_gate,
+             preview_cache,
+             preview_thumb_cache,
+             rendition_sessions,
+         })
+@@ -510,20 +526,54 @@ impl DaemonState {
+     /// 设置更新自动安装:仅持久化。耦合方向单向(关检查 ⇒ 关安装),开启
+     /// 安装不反向拉起检查——UI 只在检查开启时暴露该开关,RPC 面的矛盾组合
+     /// 由 api 层先拒(update.prefs.set)。
+     pub(crate) fn set_update_install(&self, enabled: bool) -> Result<()> {
+         let mut settings = self.settings.lock().unwrap();
+         settings.update_auto_install = enabled;
+         settings.save(&self.home)?;
+         Ok(())
+     }
+ 
++    /// 剪切板自动捕获开关(V4-2 T7,settings 权威;spec §1#12 默认关)。
++    pub(crate) fn clipboard_capture(&self) -> bool {
++        self.settings.lock().unwrap().clipboard_capture
++    }
++
++    /// 设置剪切板自动捕获:仅持久化(先落盘后翻内存,set_update_install
++    /// 同款写序)。监听挂/摘的 clipwin 通知不在本方法——api 臂在成功返回
++    /// 后沿命令通道发 Listen(纯持久化失败即不发,开关与监听不劈叉)。
++    pub(crate) fn set_clipboard_capture(&self, enabled: bool) -> Result<()> {
++        let mut settings = self.settings.lock().unwrap();
++        settings.clipboard_capture = enabled;
++        settings.save(&self.home)?;
++        Ok(())
++    }
++
++    /// 剪切板命令通道 best-effort 发送(V4-2 T7;语义见 clipboard::cmd):
++    /// 满即弃 + debug 留痕(clipwin 滞塞不回压 IPC 面);接收端已被领走且
++    /// 弃(窗亡)同路径。无窗在场时命令照常缓冲(Task 9 接线瞬间不丢)。
++    pub(crate) fn clip_cmd_send(&self, cmd: crate::clipboard::ClipCmd) {
++        if let Err(err) = self.clip_cmd_tx.try_send(cmd) {
++            tracing::debug!(%err, "clipwin 命令未送达(通道满或窗亡;无害,Task 9 接线后自愈)");
++        }
++    }
++
++    /// 领走命令通道接收端(V4-2 T7):Task 9 的 clipwin::start 启动时调,
++    /// **恰一次**——单槽 take,二次调用即 None(多窗/误重入 claim 幂等面;
++    /// 未领走期间命令照常在通道缓冲,接线瞬间不丢)。
++    #[allow(dead_code)] // 消费面 = clipwin::start(Task 9);本任务留缝
++    pub(crate) fn clip_cmd_take(
++        &self,
++    ) -> Option<tokio::sync::mpsc::Receiver<crate::clipboard::ClipCmd>> {
++        self.clip_cmd_rx_slot.lock().unwrap().take()
++    }
++
+     /// 尝试获取发送互斥;占用返回 None(send RPC 据此立即回 code 2,不排队)。
+     pub(crate) fn try_send_permit(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+         self.send_lock.try_lock().ok()
+     }
+ 
+     /// 发送编排选项(启动时注入,Copy 取用)。
+     pub(crate) fn send_opts(&self) -> SendOpts {
+         self.send_opts
+     }
+ 
+diff --git a/crates/daemon/tests/clipboard_api_e2e.rs b/crates/daemon/tests/clipboard_api_e2e.rs
+new file mode 100644
+index 0000000..823de2e
+--- /dev/null
++++ b/crates/daemon/tests/clipboard_api_e2e.rs
+@@ -0,0 +1,387 @@
++//! 剪切板 IPC 七臂行为测试(V4-2 T7,daemon_basic 同款:进程内单 daemon
++//! + IpcClient,离线稳态——七臂全部纯本地面,不涉 ctrl/信令):
++//! - list:空仓双页、降序、current 每 last_device 最新投影、filter/q
++//!   (不区分大小写子串)、offset/limit 分页(total=过滤后计数)、参数
++//!   校验 -32602;
++//! - thumb:b64 往返、越界/缺 blob/未知 id 的业务错误;
++//! - confirm:置顶语义——同文不重复、last_device/last_copied_ms 翻新、
++//!   event.clipboard_changed 广播、未知 id 业务错误;
++//! - delete:墓碑落库(条目消失)+ 幂等(条目不在场同样 ok);
++//! - import:pending 形态(真读取 Task 9 clipwin 接线);
++//! - capture_get/set:默认 OFF(spec §1#12)、set 翻面、跨重启持久。
++
++use base64::Engine as _;
++use mtdss_daemon::{Daemon, DaemonOpts};
++use mtdss_ipc::{EventFrame, IpcClient, RpcError};
++use serde_json::{json, Value};
++use std::time::Duration;
++
++/// 调用超时:IpcClient::call 无内建超时,测试自带上界防悬挂。
++const CALL_TIMEOUT: Duration = Duration::from_secs(10);
++
++/// 本机时钟(Unix 毫秒;注入时标用现实值,防 TTL/轮换误触——store 每次
++/// upsert 都过 90 天 TTL 轮换,旧时标注入即刻退役,serve/sync e2e 同款
++/// 纪律)。
++fn now_ms() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_millis() as u64)
++        .unwrap_or(0)
++}
++
++/// 临时 home + 显式 recv_dir 的启动选项(daemon_basic 同款;不碰真实
++/// mtdss_home)。
++fn opts(home: &std::path::Path) -> DaemonOpts {
++    DaemonOpts {
++        recv_dir: home.join("inbox"),
++        tray: false,
++        authorized_roots: None,
++        inbox_staging: None,
++        inbox_publish: false,
++        photo_serve: false,
++        ctrl_tuning: None,
++    }
++}
++
++/// 限时调用;超时即失败(暴露悬挂)。
++async fn call(client: &IpcClient, method: &str, params: Value) -> Result<Value, RpcError> {
++    match tokio::time::timeout(CALL_TIMEOUT, client.call(method, params)).await {
++        Ok(r) => r,
++        Err(_) => panic!("call {method} 超时({CALL_TIMEOUT:?})"),
++    }
++}
++
++/// 注入文字条目并返回 id(内容寻址,sha256 hex)。
++fn inject_text(daemon: &Daemon, text: &str, ts: u64, dev: &str) -> String {
++    daemon.clipboard_upsert_text(text, ts, dev)
++}
++
++/// 注入带缩略图的文件条目并返回 id(lib.rs 测试缝:单文件,size=3)。
++fn inject_file(daemon: &Daemon, name: &str, ts: u64, dev: &str, thumb: &[u8]) -> String {
++    daemon.clipboard_upsert_file_entry(name, ts, dev, thumb)
++}
++
++/// 等一帧指定方法的事件(broadcast 慢半拍,轮询等)。
++async fn wait_event(
++    rx: &mut tokio::sync::broadcast::Receiver<EventFrame>,
++    method: &str,
++) -> EventFrame {
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
++    loop {
++        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
++            Ok(Ok(ev)) if ev.method == method => return ev,
++            Ok(Ok(_)) => {} // 无关帧
++            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
++            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
++                panic!("事件通道关闭({method})")
++            }
++            Err(_) => {}
++        }
++        assert!(
++            tokio::time::Instant::now() < deadline,
++            "等 {method} 事件超时"
++        );
++    }
++}
++
++/// 注入后 list(显式 tab/filter/q/offset/limit 全参)。
++async fn clip_list(
++    client: &IpcClient,
++    tab: &str,
++    filter: &str,
++    q: &str,
++    offset: u64,
++    limit: u64,
++) -> Value {
++    call(
++        client,
++        "clipboard.list",
++        json!({ "tab": tab, "filter": filter, "q": q, "offset": offset, "limit": limit }),
++    )
++    .await
++    .expect("clipboard.list 应成功")
++}
++
++#[tokio::test]
++async fn list_empty_both_tabs_and_defaults() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++    // 显式参数:双页皆空
++    let r = clip_list(&c, "history", "all", "", 0, 60).await;
++    assert_eq!(r, json!({ "entries": [], "total": 0 }));
++    let r = clip_list(&c, "current", "all", "", 0, 60).await;
++    assert_eq!(r, json!({ "entries": [], "total": 0 }));
++    // 缺省参数(空对象):tab 默认 history、limit 默认 60、offset 默认 0
++    let r = call(&c, "clipboard.list", json!({})).await.unwrap();
++    assert_eq!(r, json!({ "entries": [], "total": 0 }));
++    daemon.shutdown().await.unwrap();
++}
++
++#[tokio::test]
++async fn list_history_order_filter_q_and_pagination() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++    let base = now_ms();
++    let id_a = inject_text(&daemon, "hello world", base, "dev-a");
++    let id_b = inject_text(&daemon, "契约文本", base + 10, "dev-b");
++    let id_f = inject_file(&daemon, "照片.PNG", base + 20, "dev-a", b"jpeg");
++
++    // 降序:file(ts+20) → text-b(+10) → text-a
++    let r = clip_list(&c, "history", "all", "", 0, 60).await;
++    assert_eq!(r["total"], 3);
++    let ids: Vec<&str> = r["entries"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
++    assert_eq!(ids, vec![id_f.as_str(), id_b.as_str(), id_a.as_str()]);
++    // 文件条目形状:kind/files/total_size/thumbs_n;文字键缺席;键名 snake_case
++    let f = &r["entries"][0];
++    assert_eq!(f["kind"], "files");
++    assert_eq!(f["files"], json!([{ "name": "照片.PNG", "size": 3 }]));
++    assert_eq!(f["total_size"], 3);
++    assert_eq!(f["thumbs_n"], 1);
++    assert!(f.get("text").is_none(), "文件条目不带 text 键: {f}");
++    assert!(f.get("truncated_total").is_none(), "未截断缺省");
++    // 文字条目形状:text/chars 在场,files 恒空数组
++    let t = &r["entries"][2];
++    assert_eq!(t["kind"], "text");
++    assert_eq!(t["text"], "hello world");
++    assert_eq!(t["chars"], 11);
++    assert_eq!(t["files"], json!([]));
++
++    // filter 双臂
++    let r = clip_list(&c, "history", "text", "", 0, 60).await;
++    assert_eq!(r["total"], 2);
++    let r = clip_list(&c, "history", "files", "", 0, 60).await;
++    assert_eq!(r["total"], 1);
++    assert_eq!(r["entries"][0]["id"], id_f);
++
++    // q 子串不区分大小写:大写命中小写文本;文件名同理
++    let r = clip_list(&c, "history", "all", "HELLO", 0, 60).await;
++    assert_eq!(r["total"], 1);
++    assert_eq!(r["entries"][0]["id"], id_a);
++    let r = clip_list(&c, "history", "all", "照片.png", 0, 60).await;
++    assert_eq!(r["total"], 1, "q 对文件名不区分大小写: {r}");
++    assert_eq!(r["entries"][0]["id"], id_f);
++    let r = clip_list(&c, "history", "all", "不存在子串", 0, 60).await;
++    assert_eq!(r, json!({ "entries": [], "total": 0 }));
++    // q 作用于过滤后的集合(filter=text + q)
++    let r = clip_list(&c, "history", "text", "契约", 0, 60).await;
++    assert_eq!(r["total"], 1);
++    assert_eq!(r["entries"][0]["id"], id_b);
++
++    // 分页:窗口切序,total 不减;offset 越界 = 空窗
++    let r = clip_list(&c, "history", "all", "", 1, 1).await;
++    assert_eq!(r["total"], 3);
++    assert_eq!(r["entries"][0]["id"], id_b, "窗口取降序第 2 条");
++    let r = clip_list(&c, "history", "all", "", 0, 2).await;
++    assert_eq!(r["total"], 3);
++    assert_eq!(r["entries"].as_array().unwrap().len(), 2);
++    let r = clip_list(&c, "history", "all", "", 3, 60).await;
++    assert_eq!(r, json!({ "entries": [], "total": 3 }), "offset 越界 = 空窗");
++
++    // current 投影:每 last_device 最新一条(dev-a 最新 = file;dev-b = text-b)
++    let r = clip_list(&c, "current", "all", "", 0, 60).await;
++    assert_eq!(r["total"], 2, "两设备两卡: {r}");
++    let ids: Vec<&str> = r["entries"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
++    assert_eq!(ids, vec![id_f.as_str(), id_b.as_str()]);
++    // 同设备两复制:仅最新入卡(dev-a 注入更新的第二条文字)
++    let id_a2 = inject_text(&daemon, "hello again", base + 30, "dev-a");
++    let r = clip_list(&c, "current", "all", "", 0, 60).await;
++    assert_eq!(r["total"], 2, "仍两设备两卡");
++    assert_eq!(r["entries"][0]["id"], id_a2, "dev-a 卡片翻到最新");
++    assert_eq!(r["entries"][1]["id"], id_b);
++
++    // 参数校验:非法 tab/filter/-32602;负 offset/limit 与类型错 -32602
++    for bad in [
++        json!({ "tab": "其他" }),
++        json!({ "tab": 1 }),
++        json!({ "filter": "未知" }),
++        json!({ "q": 3 }),
++        json!({ "offset": -1 }),
++        json!({ "limit": "很多" }),
++    ] {
++        let e = call(&c, "clipboard.list", bad.clone()).await.unwrap_err();
++        assert_eq!(e.code, -32602, "参数错应 -32602: {bad} → {e:?}");
++    }
++    daemon.shutdown().await.unwrap();
++}
++
++#[tokio::test]
++async fn thumb_roundtrip_and_errors() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++    let id = inject_file(&daemon, "封面.jpg", now_ms(), "dev-a", b"jpeg-bytes-01");
++    let r = call(&c, "clipboard.thumb", json!({ "id": id, "index": 0 })).await.unwrap();
++    let bytes = base64::engine::general_purpose::STANDARD
++        .decode(r["jpeg_b64"].as_str().unwrap())
++        .unwrap();
++    assert_eq!(bytes, b"jpeg-bytes-01", "jpeg_b64 解码 = 注入字节");
++
++    // 越界(单张条目 index=1)
++    let e = call(&c, "clipboard.thumb", json!({ "id": id, "index": 1 })).await.unwrap_err();
++    assert_eq!(e.code, 1);
++    // 未知 id
++    let e = call(&c, "clipboard.thumb", json!({ "id": "无此条目", "index": 0 })).await.unwrap_err();
++    assert_eq!(e.code, 1);
++    // 参数缺/类型错 -32602
++    let e = call(&c, "clipboard.thumb", json!({ "id": id })).await.unwrap_err();
++    assert_eq!(e.code, -32602);
++    let e = call(&c, "clipboard.thumb", json!({ "id": id, "index": "0" })).await.unwrap_err();
++    assert_eq!(e.code, -32602);
++    daemon.shutdown().await.unwrap();
++}
++
++#[tokio::test]
++async fn thumb_missing_blob_is_business_error() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++    // 注入后撤 blob(制造「引用在场、blob 缺席」——store 注既定口径:
++    // 悬空引用取图 None,UI 回退类型图标)
++    let id = inject_file(&daemon, "封面.jpg", now_ms(), "dev-a", b"jpeg-bytes-01");
++    let snap = daemon.clipboard_entries_snapshot();
++    let blob = snap
++        .iter()
++        .find(|e| e["id"] == json!(id))
++        .expect("注入条目在场")["thumbs"][0]["file"]
++        .as_str()
++        .expect("blob 文件名")
++        .to_owned();
++    std::fs::remove_file(home.path().join("clipboard-thumbs").join(blob))
++        .expect("撤 blob 文件");
++    let e = call(&c, "clipboard.thumb", json!({ "id": id, "index": 0 })).await.unwrap_err();
++    assert_eq!(e.code, 1);
++    assert_eq!(e.message, "缩略图缺席", "文案钉死(UI 回退判据)");
++    daemon.shutdown().await.unwrap();
++}
++
++#[tokio::test]
++async fn confirm_pins_and_broadcasts() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++    let mut ev = c.events();
++    // 注入时标回退 1s:置顶 bump 到确认时刻的现实 now,恒严格更新(fold
++    // 必变更)——同毫秒竞态(测试负载下注入与确认同拍)不构成测试输入。
++    let ts = now_ms().saturating_sub(1000);
++    let id = inject_text(&daemon, "置顶我", ts, "dev-旧机");
++
++    let r = call(&c, "clipboard.confirm", json!({ "id": id })).await.unwrap();
++    assert_eq!(r, json!({ "ok": true }));
++
++    // 置顶语义:不重复、last_device 翻本机(未登录 fallback 空串)、
++    // last_copied_ms 推进到现实时标
++    let snap = daemon.clipboard_entries_snapshot();
++    let entry = snap.iter().find(|e| e["id"] == json!(id)).expect("置顶后条目仍在场");
++    assert_eq!(daemon.clipboard_entry_ids().len(), 1, "同文不重复");
++    assert_eq!(entry["lastDevice"], "", "未登录 fallback 空设备串");
++    let bumped = entry["lastCopiedMs"].as_u64().expect("毫秒时标");
++    assert!(bumped > ts, "置顶翻到现实时标(严格晚于注入值): {bumped} > {ts}");
++
++    // 广播:event.clipboard_changed ids=[id]
++    let frame = wait_event(&mut ev, "event.clipboard_changed").await;
++    assert_eq!(frame.params, json!({ "ids": [id] }), "确认帧 ids: {frame:?}");
++
++    // 幂等重确认(紧贴同拍,store 折叠可能无变更):事件仍发——确认动作
++    // 每次都发生(系统剪切板被写),UI 刷新面必须在(api.rs confirm 注)
++    let r = call(&c, "clipboard.confirm", json!({ "id": id })).await.unwrap();
++    assert_eq!(r, json!({ "ok": true }));
++    let frame2 = wait_event(&mut ev, "event.clipboard_changed").await;
++    assert_eq!(frame2.params, json!({ "ids": [id] }), "重确认帧照发: {frame2:?}");
++
++    // 未知 id:业务错误
++    let e = call(&c, "clipboard.confirm", json!({ "id": "无此条目" })).await.unwrap_err();
++    assert_eq!(e.code, 1);
++    // 参数缺 -32602
++    let e = call(&c, "clipboard.confirm", json!({})).await.unwrap_err();
++    assert_eq!(e.code, -32602);
++    daemon.shutdown().await.unwrap();
++}
++
++#[tokio::test]
++async fn confirm_files_entry_ok() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++    let id = inject_file(&daemon, "资料.zip", now_ms(), "dev-a", b"jpeg");
++    let r = call(&c, "clipboard.confirm", json!({ "id": id })).await.unwrap();
++    assert_eq!(r, json!({ "ok": true }), "文件条目确认 = 挂延迟渲染壳(Task 9 消费)");
++    daemon.shutdown().await.unwrap();
++}
++
++#[tokio::test]
++async fn delete_tombstones_and_is_idempotent() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++    let mut ev = c.events();
++    let id = inject_text(&daemon, "删我", now_ms(), "dev-a");
++
++    let r = call(&c, "clipboard.delete", json!({ "id": id })).await.unwrap();
++    assert_eq!(r, json!({ "ok": true }));
++    assert!(!daemon.clipboard_entry_ids().contains(&id), "条目摘除");
++    assert!(daemon.clipboard_tombstone_ids().contains(&id), "墓碑落库");
++    let frame = wait_event(&mut ev, "event.clipboard_changed").await;
++    assert_eq!(frame.params, json!({ "ids": [id] }), "删除帧 ids: {frame:?}");
++
++    // 幂等:重复删、删未知 id 都 ok(条目不在场照样录墓碑/静默)
++    let r = call(&c, "clipboard.delete", json!({ "id": id })).await.unwrap();
++    assert_eq!(r, json!({ "ok": true }));
++    let r = call(&c, "clipboard.delete", json!({ "id": "从未存在" })).await.unwrap();
++    assert_eq!(r, json!({ "ok": true }));
++    // 参数缺 -32602
++    let e = call(&c, "clipboard.delete", json!({})).await.unwrap_err();
++    assert_eq!(e.code, -32602);
++    daemon.shutdown().await.unwrap();
++}
++
++#[tokio::test]
++async fn import_returns_pending_shape() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++    let r = call(&c, "clipboard.import", json!({})).await.unwrap();
++    assert_eq!(
++        r,
++        json!({ "entry_id": Value::Null, "pending": true }),
++        "本波 pending 形态(真读取 Task 9 接线)"
++    );
++    daemon.shutdown().await.unwrap();
++}
++
++#[tokio::test]
++async fn capture_switch_defaults_off_and_persists_across_restart() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++
++    let r = call(&c, "clipboard.capture_get", json!({})).await.unwrap();
++    assert_eq!(r, json!({ "enabled": false }), "默认 OFF(spec §1#12)");
++
++    let r = call(&c, "clipboard.capture_set", json!({ "enabled": true })).await.unwrap();
++    assert_eq!(r, json!({ "ok": true }));
++    let r = call(&c, "clipboard.capture_get", json!({})).await.unwrap();
++    assert_eq!(r, json!({ "enabled": true }));
++
++    // 落盘:settings.json 含 snake_case 键(Settings 无 rename_all)
++    let body = std::fs::read_to_string(home.path().join("settings.json")).unwrap();
++    assert!(body.contains("\"clipboard_capture\": true"), "落盘断言: {body}");
++
++    // 参数校验 -32602
++    let e = call(&c, "clipboard.capture_set", json!({})).await.unwrap_err();
++    assert_eq!(e.code, -32602);
++    let e = call(&c, "clipboard.capture_set", json!({ "enabled": "开" })).await.unwrap_err();
++    assert_eq!(e.code, -32602);
++
++    // 跨重启持久:客户端句柄先弃(Windows 命名管道名随打开的客户句柄
++    // 存续——不弃则 daemon2 同名重绑超时,contract_golden 收摊节同款纪律),
++    // 再收摊重开同 home,get true
++    drop(c);
++    daemon.shutdown().await.unwrap();
++    let daemon2 = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c2 = IpcClient::connect(home.path()).await.unwrap();
++    let r = call(&c2, "clipboard.capture_get", json!({})).await.unwrap();
++    assert_eq!(r, json!({ "enabled": true }), "重启后开关持久");
++    daemon2.shutdown().await.unwrap();
++}
+diff --git a/crates/daemon/tests/contract_golden.rs b/crates/daemon/tests/contract_golden.rs
+index 8d67383..ffcc74e 100644
+--- a/crates/daemon/tests/contract_golden.rs
++++ b/crates/daemon/tests/contract_golden.rs
+@@ -129,20 +129,50 @@ const QR_DEAD: &str = "qrt-contract-dead";
+ /// 目录样本同一口径——golden 双平台逐字节一致)。
+ const QR_CANDIDATE_NAME: &str = "契约新机";
+ /// 账号固定样本(ok 新形态带 account_id;daemon 不投影,仅形态完整)。
+ const ACCT_ID: &str = "acct-contract";
+ /// KV 透传样本(键/值/updated_at 全固定)。
+ const KV_KEY: &str = "常用目录";
+ const KV_VALUE: &str = "{\"dirs\":[\"/工作\"]}";
+ const KV_UPDATED: i64 = 1_760_000_400;
+ /// status 的 recv_dir 固定样本(字符串原样透传,不校验存在性)。
+ const RECV_DIR_SAMPLE: &str = "/mtdss/contract-inbox";
++// ---- V4-2 T7 剪切板 fixture(全部固定值,golden 逐字节) ----
++// 条目时标刻意取「远早于 90 天 TTL」的历史值:读路径(list/thumb)不轮换
++// (逐字节稳定),写路径(confirm 的 upsert)恒定地把「除被置顶条目外的
++// 全部超龄条目退役」——该行为不随运行日期漂移(时标只会更老),golden
++// 永久可复现。id = sha256(文本)/文件 id = sha256(device+有序 path+size+
++// mtime)(model.rs 同算法,本文件自算;不入 golden 的字段不预置,serde
++// default 补齐)。
++const CLIP_TEXT_A: &str = "契约文本·甲";
++const CLIP_TEXT_B: &str = "契约文本·乙";
++const CLIP_DEV_A: &str = "dev-甲机";
++const CLIP_DEV_B: &str = "dev-乙机";
++const CLIP_TS_A: u64 = 1_760_000_000_000;
++const CLIP_TS_B: u64 = 1_760_000_050_000;
++const CLIP_TS_FILE: u64 = 1_760_000_100_000;
++const CLIP_FILE_NAME: &str = "样本.png";
++const CLIP_FILE_PATH: &str = "C:\\契约\\样本.png";
++const CLIP_FILE_SIZE: u64 = 4096;
++const CLIP_FILE_MTIME: i64 = 1_760_000_000_000;
++/// 文件条目 truncated_total 线形态样本(capture 只在 >64 文件截断时置值,
++/// spec §2;此处钉「可选键在场 + 整数形态」,数值非生产可达形态,
++/// list.resp.entries.json 样本帧同一手法)。
++const CLIP_TRUNCATED_TOTAL: u32 = 7;
++/// 缩略图 blob 名与固定字节(preset 落盘,thumb golden = 其 b64;悬挂引用
++/// 样本:引用在场而 blob 缺席 = UI 回退类型图标的「缩略图缺席」错误契约)。
++const CLIP_THUMB_BLOB: &str = "golden-thumb-0.jpg";
++const CLIP_THUMB_BYTES: &[u8] = &[
++    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
++    0x01,
++];
++const CLIP_THUMB_GHOST: &str = "golden-thumb-ghost.jpg";
+ /// preview_open.resp 的定值替换样本(V4-1 T4):handle/port/token 真捕获
+ /// 值随机(句柄防猜、口随机、token 每实例一枚),逐字节不可复现——形状由
+ /// 真响应断言(三字段在场非空),值以定样本替换后经 result_resp_frame
+ /// 构造帧(status.resp.android 同款手法;port 样本避开 STUB_PORT)。
+ const PREVIEW_HANDLE_SAMPLE: &str = "prev-fixed-0000000000000001";
+ const PREVIEW_PORT_SAMPLE: u16 = 39801;
+ const PREVIEW_TOKEN_SAMPLE: &str = "prev-fixed-token";
+ /// 单次 RPC 收读上界(防悬挂;所有覆盖 op 均为快操作)。
+ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+ /// 事件排空的静默判定窗与总上界(建队/翻转帧在触发点即广播,静默即全到)。
+@@ -481,20 +511,90 @@ fn preset_home(home: &Path, self_id: &str) {
+             "files_done": 0, "files_total": 0, "bytes_done": 0, "bytes_total": 0,
+             "state": "cancelled", "error": null,
+             "created_ms": 1760000100000u64, "finished_ms": 1760000120000u64,
+         },
+     ]);
+     std::fs::write(
+         home.join("tasks.json"),
+         serde_json::to_string_pretty(&recs).expect("任务记录序列化"),
+     )
+     .expect("写预置 tasks.json");
++
++    // ---- V4-2 T7 剪切板预置:clipboard.json + 缩略图 blob ----
++    // 两条文字条目(两设备)+ 一条带缩略图与 truncated_total 的文件条目 +
++    // 一条悬挂缩略图引用(ghost blob 不落盘)的条目——「缩略图缺席」错误
++    // 契约的原料。store::load 不轮换(写路径收口),超龄时标原样入内存。
++    let id_a = clip_text_id(CLIP_TEXT_A);
++    let id_b = clip_text_id(CLIP_TEXT_B);
++    let files_b = vec![serde_json::json!({
++        "path": CLIP_FILE_PATH,
++        "name": CLIP_FILE_NAME,
++        "size": CLIP_FILE_SIZE,
++        "mtime": CLIP_FILE_MTIME,
++    })];
++    let id_file = clip_files_id(CLIP_DEV_B, CLIP_FILE_PATH, CLIP_FILE_SIZE, CLIP_FILE_MTIME);
++    let clip = serde_json::json!({
++        "entries": [
++            {
++                "id": id_file, "isFiles": true, "files": files_b,
++                "thumbs": [{ "file": CLIP_THUMB_BLOB }],
++                "totalSize": CLIP_FILE_SIZE,
++                "truncatedTotal": CLIP_TRUNCATED_TOTAL,
++                "originDevice": CLIP_DEV_B, "lastDevice": CLIP_DEV_B,
++                "lastCopiedMs": CLIP_TS_FILE, "originMs": CLIP_TS_FILE,
++            },
++            {
++                "id": id_b, "isFiles": false,
++                "text": CLIP_TEXT_B, "chars": CLIP_TEXT_B.chars().count(),
++                "thumbs": [{ "file": CLIP_THUMB_GHOST }],
++                "originDevice": CLIP_DEV_B, "lastDevice": CLIP_DEV_B,
++                "lastCopiedMs": CLIP_TS_B, "originMs": CLIP_TS_B,
++            },
++            {
++                "id": id_a, "isFiles": false,
++                "text": CLIP_TEXT_A, "chars": CLIP_TEXT_A.chars().count(),
++                "originDevice": CLIP_DEV_A, "lastDevice": CLIP_DEV_A,
++                "lastCopiedMs": CLIP_TS_A, "originMs": CLIP_TS_A,
++            },
++        ],
++        "tombstones": [],
++    });
++    std::fs::write(
++        home.join("clipboard.json"),
++        serde_json::to_string_pretty(&clip).expect("剪切板预置序列化"),
++    )
++    .expect("写预置 clipboard.json");
++    let thumbs_dir = home.join("clipboard-thumbs");
++    std::fs::create_dir_all(&thumbs_dir).expect("建缩略图 blob 目录");
++    std::fs::write(thumbs_dir.join(CLIP_THUMB_BLOB), CLIP_THUMB_BYTES)
++        .expect("写预置缩略图 blob");
++    // ghost 引用不落盘:CLIP_THUMB_GHOST 刻意缺席(store.load 不校验引用)。
++}
++
++/// 文字条目 id(model.rs text_entry_id 同算法:sha256(文本 UTF-8) hex)。
++fn clip_text_id(text: &str) -> String {
++    use sha2::{Digest, Sha256};
++    hex::encode(Sha256::digest(text.as_bytes()))
++}
++
++/// 文件条目 id(model.rs files_entry_id 同算法:sha256(device 长前缀 +
++/// device + 逐文件(路径长前缀 + path + size + mtime)) hex;单文件样本)。
++fn clip_files_id(device: &str, path: &str, size: u64, mtime: i64) -> String {
++    use sha2::{Digest, Sha256};
++    let mut h = Sha256::new();
++    h.update((device.len() as u64).to_le_bytes());
++    h.update(device.as_bytes());
++    h.update((path.len() as u64).to_le_bytes());
++    h.update(path.as_bytes());
++    h.update(size.to_le_bytes());
++    h.update(mtime.to_le_bytes());
++    hex::encode(h.finalize())
+ }
+ 
+ // ---------- 应答解析/断言助手 ----------
+ 
+ /// 帧字节去掉尾换行。
+ fn line_body(b: &[u8]) -> &[u8] {
+     b.strip_suffix(b"\n").unwrap_or(b)
+ }
+ 
+ /// 应答行的 result(错误应答即 panic,带帧全文——fixture 语义漂移在断言层
+@@ -1172,20 +1272,173 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
+     let (req, resp) = c
+         .rpc("preview_close", json!({ "handle": PREVIEW_HANDLE_SAMPLE }))
+         .await;
+     assert_eq!(
+         parse_result(&resp),
+         json!({}),
+         "close 幂等成功面(未知 handle 同空对象)"
+     );
+     put(&mut g, "preview_close", req, resp);
+ 
++    // ---- V4-2 T7 剪切板 IPC 面:空态(全新 daemon 直驱)+ 预置态七臂 ----
++    // 空态:临时 pristine daemon(独立 home/套接字,未登录可读——剪切板是
++    // 本地便利数据,list 无会话门),store 从空启动,钉「entries 空数组 +
++    // total 0」的空仓形态后即收摊。
++    {
++        let pristine_home = tempfile::tempdir().unwrap();
++        let pristine = Daemon::start(
++            pristine_home.path(),
++            DaemonOpts {
++                recv_dir: pristine_home.path().join("inbox"),
++                tray: false,
++                authorized_roots: None,
++                inbox_staging: None,
++                inbox_publish: false,
++                photo_serve: false,
++                ctrl_tuning: None,
++            },
++        )
++        .await
++        .expect("pristine daemon 启动");
++        let mut c0 = RawClient::connect(pristine_home.path()).await;
++        let (req, resp) = c0
++            .rpc(
++                "clipboard.list",
++                json!({ "tab": "history", "filter": "all", "q": "", "offset": 0, "limit": 60 }),
++            )
++            .await;
++        assert_eq!(parse_result(&resp), json!({ "entries": [], "total": 0 }));
++        put(&mut g, "clipboard.list", req, resp);
++        drop(c0);
++        pristine.shutdown().await.expect("pristine daemon 收摊");
++    }
++
++    // 预置态 id(与 preset_home 同源;golden 断言与帧共用):
++    let id_a = clip_text_id(CLIP_TEXT_A);
++    let id_b = clip_text_id(CLIP_TEXT_B);
++    let id_file = clip_files_id(CLIP_DEV_B, CLIP_FILE_PATH, CLIP_FILE_SIZE, CLIP_FILE_MTIME);
++
++    // 历史页:预置三条按 last_copied_ms 降序(文件条目 > text-b > text-a);
++    // 键序走 serde_json Value 字母序(daemon 侧同实现,逐字节可比)。
++    let (req, resp) = c
++        .rpc(
++            "clipboard.list",
++            json!({ "tab": "history", "filter": "all", "q": "", "offset": 0, "limit": 60 }),
++        )
++        .await;
++    let r = parse_result(&resp);
++    assert_eq!(r["total"], 3, "预置三条: {r}");
++    assert_eq!(r["entries"].as_array().map(Vec::len), Some(3));
++    assert_eq!(r["entries"][0]["id"], id_file);
++    assert_eq!(r["entries"][0]["kind"], "files");
++    assert_eq!(r["entries"][0]["truncated_total"], CLIP_TRUNCATED_TOTAL);
++    assert_eq!(r["entries"][1]["id"], id_b, "text-b 次新");
++    assert_eq!(r["entries"][1]["kind"], "text");
++    assert!(r["entries"][1].get("truncated_total").is_none(), "未截断缺省: {r}");
++    assert_eq!(r["entries"][2]["id"], id_a);
++    put(&mut g, "clipboard.list.history", req, resp);
++
++    // 当前页:每 last_device 最新一条投影(dev-乙机=文件条目,dev-甲机=
++    // text-a),再整体降序 = 2 张卡片;total = 卡片数。filter/q 不作用于
++    // 本页(投影语义,api.rs 注)。
++    let (req, resp) = c
++        .rpc(
++            "clipboard.list",
++            json!({ "tab": "current", "filter": "all", "q": "", "offset": 0, "limit": 60 }),
++        )
++        .await;
++    let r = parse_result(&resp);
++    assert_eq!(r["total"], 2, "两设备两卡: {r}");
++    assert_eq!(r["entries"][0]["id"], id_file, "dev-乙机最新 = 文件条目");
++    assert_eq!(r["entries"][1]["id"], id_a, "dev-甲机唯一条目");
++    put(&mut g, "clipboard.list.current", req, resp);
++
++    // q 过滤(文字子串命中两条文字条目,文件条目名不含):
++    let (req, resp) = c
++        .rpc(
++            "clipboard.list",
++            json!({ "tab": "history", "filter": "all", "q": "契约文本", "offset": 0, "limit": 60 }),
++        )
++        .await;
++    let r = parse_result(&resp);
++    assert_eq!(r["total"], 2, "q 命中两条文字条目: {r}");
++    assert_eq!(r["entries"][0]["id"], id_b);
++    assert_eq!(r["entries"][1]["id"], id_a);
++    put(&mut g, "clipboard.list.q", req, resp);
++
++    // 过滤 + 分页:filter=text 收两条,offset=1 limit=1 取第二条(text-a);
++    // total = 过滤后计数(分页不减)。
++    let (req, resp) = c
++        .rpc(
++            "clipboard.list",
++            json!({ "tab": "history", "filter": "text", "q": "", "offset": 1, "limit": 1 }),
++        )
++        .await;
++    let r = parse_result(&resp);
++    assert_eq!(r["total"], 2, "total 为过滤后计数: {r}");
++    assert_eq!(r["entries"].as_array().map(Vec::len), Some(1));
++    assert_eq!(r["entries"][0]["id"], id_a, "窗口取过滤序第 2 条");
++    put(&mut g, "clipboard.list.page", req, resp);
++
++    // 缩略图:blob 在场 → jpeg_b64(固定字节固定编码);
++    // 悬挂引用(blob 缺席)→ 业务错误「缩略图缺席」(UI 回退类型图标)。
++    let (req, resp) = c
++        .rpc("clipboard.thumb", json!({ "id": id_file, "index": 0 }))
++        .await;
++    let r = parse_result(&resp);
++    use base64::Engine as _;
++    assert_eq!(
++        r["jpeg_b64"],
++        json!(base64::engine::general_purpose::STANDARD.encode(CLIP_THUMB_BYTES)),
++        "jpeg_b64 = 预置 blob 字节的 base64"
++    );
++    put(&mut g, "clipboard.thumb", req, resp);
++
++    let (req, resp) = c
++        .rpc("clipboard.thumb", json!({ "id": id_b, "index": 0 }))
++        .await;
++    let (code, msg) = parse_error(&resp);
++    assert_eq!(code, 1, "缩略图缺席是业务错误");
++    assert_eq!(msg, "缩略图缺席", "文案钉死(UI 回退判据)");
++    put(&mut g, "clipboard.thumb.missing", req, resp);
++
++    // import(手动导入):daemon 侧本波为「测试注入缝」形态——命令入
++    // clipwin 缝,真读取 Task 9 接线;响应恒 pending 形态。
++    let (req, resp) = c.rpc("clipboard.import", json!({})).await;
++    assert_eq!(parse_result(&resp), json!({ "entry_id": null, "pending": true }));
++    put(&mut g, "clipboard.import", req, resp);
++
++    // 自动捕获开关:缺省 OFF(spec §1#12,fixture home 无 settings.json =
++    // 全新装机同源)→ set 落盘翻面 → get true。
++    let (req, resp) = c.rpc("clipboard.capture_get", json!({})).await;
++    assert_eq!(parse_result(&resp), json!({ "enabled": false }), "默认关");
++    put(&mut g, "clipboard.capture_get", req, resp);
++
++    let (req, resp) = c.rpc("clipboard.capture_set", json!({ "enabled": true })).await;
++    assert_eq!(parse_result(&resp), json!({ "ok": true }));
++    put(&mut g, "clipboard.capture_set", req, resp);
++
++    let (_req, resp) = c.rpc("clipboard.capture_get", json!({})).await;
++    assert_eq!(parse_result(&resp), json!({ "enabled": true }));
++    g.insert("clipboard.capture_get.enabled.json".into(), resp);
++
++    // confirm(置顶)/ delete(墓碑):本波固定 {ok:true} 形态;置顶翻
++    // last_*/广播的语义面归 api e2e(golden 只钉响应与事件帧——置顶后
++    // 的时间戳是现实值,列表形态不可逐字节入锚)。
++    let (req, resp) = c.rpc("clipboard.confirm", json!({ "id": id_a })).await;
++    assert_eq!(parse_result(&resp), json!({ "ok": true }));
++    put(&mut g, "clipboard.confirm", req, resp);
++
++    let (req, resp) = c.rpc("clipboard.delete", json!({ "id": id_b })).await;
++    assert_eq!(parse_result(&resp), json!({ "ok": true }));
++    put(&mut g, "clipboard.delete", req, resp);
++
+     // ---- 登出(幂等成功;此后的会话面回到未登录) ----
+     let (req, resp) = c.rpc("login.logout", json!({})).await;
+     assert_eq!(parse_result(&resp), json!({}));
+     put(&mut g, "login.logout", req, resp);
+ 
+     // ---- 事件帧 ----
+     c.drain().await;
+     // 真捕获:登录翻转(verify 成功即广播)与作业 "3" 建队帧(建卡同步
+     // 发出,先于 start 应答;首帧即 queued 态)。
+     let ev_login = take_event(&c.events, "event.login(logged_in=true)", |v| {
+@@ -1195,20 +1448,34 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
+         v["method"] == "event.transfer" && v["params"]["id"] == "3"
+     });
+     {
+         let v: Value = serde_json::from_slice(line_body(&ev_transfer)).unwrap();
+         assert_eq!(v["params"]["state"], "queued", "首帧即建队态: {v}");
+         assert_eq!(v["params"]["files_total"], 1);
+         assert_eq!(v["params"]["bytes_total"], FIXTURE_SIZE as u64);
+     }
+     g.insert("event.login.json".into(), ev_login);
+     g.insert("event.transfer.json".into(), ev_transfer);
++    // 真捕获:clipboard.confirm 触发的变更帧(V4-2 T7;ids = 置顶条目 id,
++    // 与 delete/远端 push 的帧同形,单帧钉死形状)。
++    let ev_clip = take_event(&c.events, "event.clipboard_changed(confirm)", |v| {
++        v["method"] == "event.clipboard_changed"
++    });
++    {
++        let v: Value = serde_json::from_slice(line_body(&ev_clip)).unwrap();
++        assert_eq!(
++            v["params"]["ids"],
++            json!([clip_text_id(CLIP_TEXT_A)]),
++            "confirm 帧的 ids = 被置顶条目: {v}"
++        );
++    }
++    g.insert("event.clipboard_changed.json".into(), ev_clip);
+     // 构造帧(发射点同形;event.devices 的目录列表取自真 devices RPC 的
+     // 同一 build_snapshot 投影输出):
+     g.insert(
+         "event.online.json".into(),
+         event_frame("event.online", json!({ "online": true })),
+     );
+     g.insert(
+         "event.devices.json".into(),
+         event_frame("event.devices", json!({ "devices": devices_list })),
+     );
+diff --git a/crates/ipc/contract/clipboard.capture_get.enabled.json b/crates/ipc/contract/clipboard.capture_get.enabled.json
+new file mode 100644
+index 0000000..07b1fd3
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.capture_get.enabled.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"enabled":true}}
+diff --git a/crates/ipc/contract/clipboard.capture_get.req.json b/crates/ipc/contract/clipboard.capture_get.req.json
+new file mode 100644
+index 0000000..6d50983
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.capture_get.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.capture_get","params":{}}
+diff --git a/crates/ipc/contract/clipboard.capture_get.resp.json b/crates/ipc/contract/clipboard.capture_get.resp.json
+new file mode 100644
+index 0000000..1cbab88
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.capture_get.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"enabled":false}}
+diff --git a/crates/ipc/contract/clipboard.capture_set.req.json b/crates/ipc/contract/clipboard.capture_set.req.json
+new file mode 100644
+index 0000000..906f27d
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.capture_set.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.capture_set","params":{"enabled":true}}
+diff --git a/crates/ipc/contract/clipboard.capture_set.resp.json b/crates/ipc/contract/clipboard.capture_set.resp.json
+new file mode 100644
+index 0000000..a9c5e73
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.capture_set.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"ok":true}}
+diff --git a/crates/ipc/contract/clipboard.confirm.req.json b/crates/ipc/contract/clipboard.confirm.req.json
+new file mode 100644
+index 0000000..317510a
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.confirm.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.confirm","params":{"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4"}}
+diff --git a/crates/ipc/contract/clipboard.confirm.resp.json b/crates/ipc/contract/clipboard.confirm.resp.json
+new file mode 100644
+index 0000000..a9c5e73
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.confirm.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"ok":true}}
+diff --git a/crates/ipc/contract/clipboard.delete.req.json b/crates/ipc/contract/clipboard.delete.req.json
+new file mode 100644
+index 0000000..86845dd
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.delete.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.delete","params":{"id":"048669702a7b91043fb42f296808277374cfcb31956d346785949052fd54a2df"}}
+diff --git a/crates/ipc/contract/clipboard.delete.resp.json b/crates/ipc/contract/clipboard.delete.resp.json
+new file mode 100644
+index 0000000..a9c5e73
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.delete.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"ok":true}}
+diff --git a/crates/ipc/contract/clipboard.import.req.json b/crates/ipc/contract/clipboard.import.req.json
+new file mode 100644
+index 0000000..2eadf36
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.import.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.import","params":{}}
+diff --git a/crates/ipc/contract/clipboard.import.resp.json b/crates/ipc/contract/clipboard.import.resp.json
+new file mode 100644
+index 0000000..a26ba79
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.import.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"entry_id":null,"pending":true}}
+diff --git a/crates/ipc/contract/clipboard.list.current.req.json b/crates/ipc/contract/clipboard.list.current.req.json
+new file mode 100644
+index 0000000..470c03e
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.current.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.list","params":{"filter":"all","limit":60,"offset":0,"q":"","tab":"current"}}
+diff --git a/crates/ipc/contract/clipboard.list.current.resp.json b/crates/ipc/contract/clipboard.list.current.resp.json
+new file mode 100644
+index 0000000..3a4af1d
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.current.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"entries":[{"chars":0,"files":[{"name":"样本.png","size":4096}],"id":"3d3c4f6cc539b93c9f9cef4786378d0c21b64a7f57c89b9057f77773bfd13474","kind":"files","last_copied_ms":1760000100000,"last_device":"dev-乙机","origin_device":"dev-乙机","thumbs_n":1,"total_size":4096,"truncated_total":7},{"chars":6,"files":[],"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4","kind":"text","last_copied_ms":1760000000000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":2}}
+diff --git a/crates/ipc/contract/clipboard.list.history.req.json b/crates/ipc/contract/clipboard.list.history.req.json
+new file mode 100644
+index 0000000..9d1755c
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.history.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.list","params":{"filter":"all","limit":60,"offset":0,"q":"","tab":"history"}}
+diff --git a/crates/ipc/contract/clipboard.list.history.resp.json b/crates/ipc/contract/clipboard.list.history.resp.json
+new file mode 100644
+index 0000000..c751806
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.history.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"entries":[{"chars":0,"files":[{"name":"样本.png","size":4096}],"id":"3d3c4f6cc539b93c9f9cef4786378d0c21b64a7f57c89b9057f77773bfd13474","kind":"files","last_copied_ms":1760000100000,"last_device":"dev-乙机","origin_device":"dev-乙机","thumbs_n":1,"total_size":4096,"truncated_total":7},{"chars":6,"files":[],"id":"048669702a7b91043fb42f296808277374cfcb31956d346785949052fd54a2df","kind":"text","last_copied_ms":1760000050000,"last_device":"dev-乙机","origin_device":"dev-乙机","text":"契约文本·乙","thumbs_n":1,"total_size":0},{"chars":6,"files":[],"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4","kind":"text","last_copied_ms":1760000000000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":3}}
+diff --git a/crates/ipc/contract/clipboard.list.page.req.json b/crates/ipc/contract/clipboard.list.page.req.json
+new file mode 100644
+index 0000000..677f9fd
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.page.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.list","params":{"filter":"text","limit":1,"offset":1,"q":"","tab":"history"}}
+diff --git a/crates/ipc/contract/clipboard.list.page.resp.json b/crates/ipc/contract/clipboard.list.page.resp.json
+new file mode 100644
+index 0000000..28bd4ff
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.page.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"entries":[{"chars":6,"files":[],"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4","kind":"text","last_copied_ms":1760000000000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":2}}
+diff --git a/crates/ipc/contract/clipboard.list.q.req.json b/crates/ipc/contract/clipboard.list.q.req.json
+new file mode 100644
+index 0000000..77e7b30
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.q.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.list","params":{"filter":"all","limit":60,"offset":0,"q":"契约文本","tab":"history"}}
+diff --git a/crates/ipc/contract/clipboard.list.q.resp.json b/crates/ipc/contract/clipboard.list.q.resp.json
+new file mode 100644
+index 0000000..adb60d8
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.q.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"entries":[{"chars":6,"files":[],"id":"048669702a7b91043fb42f296808277374cfcb31956d346785949052fd54a2df","kind":"text","last_copied_ms":1760000050000,"last_device":"dev-乙机","origin_device":"dev-乙机","text":"契约文本·乙","thumbs_n":1,"total_size":0},{"chars":6,"files":[],"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4","kind":"text","last_copied_ms":1760000000000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":2}}
+diff --git a/crates/ipc/contract/clipboard.list.req.json b/crates/ipc/contract/clipboard.list.req.json
+new file mode 100644
+index 0000000..9d1755c
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.list","params":{"filter":"all","limit":60,"offset":0,"q":"","tab":"history"}}
+diff --git a/crates/ipc/contract/clipboard.list.resp.json b/crates/ipc/contract/clipboard.list.resp.json
+new file mode 100644
+index 0000000..42412d0
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.list.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"entries":[],"total":0}}
+diff --git a/crates/ipc/contract/clipboard.thumb.missing.req.json b/crates/ipc/contract/clipboard.thumb.missing.req.json
+new file mode 100644
+index 0000000..468f637
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.thumb.missing.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.thumb","params":{"id":"048669702a7b91043fb42f296808277374cfcb31956d346785949052fd54a2df","index":0}}
+diff --git a/crates/ipc/contract/clipboard.thumb.missing.resp.json b/crates/ipc/contract/clipboard.thumb.missing.resp.json
+new file mode 100644
+index 0000000..e138860
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.thumb.missing.resp.json
+@@ -0,0 +1 @@
++{"error":{"code":1,"message":"缩略图缺席"},"id":1}
+diff --git a/crates/ipc/contract/clipboard.thumb.req.json b/crates/ipc/contract/clipboard.thumb.req.json
+new file mode 100644
+index 0000000..64eee6a
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.thumb.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.thumb","params":{"id":"3d3c4f6cc539b93c9f9cef4786378d0c21b64a7f57c89b9057f77773bfd13474","index":0}}
+diff --git a/crates/ipc/contract/clipboard.thumb.resp.json b/crates/ipc/contract/clipboard.thumb.resp.json
+new file mode 100644
+index 0000000..7bab583
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.thumb.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"jpeg_b64":"/9j/4AAQSkZJRgABAQAAAQ=="}}
+diff --git a/crates/ipc/contract/event.clipboard_changed.json b/crates/ipc/contract/event.clipboard_changed.json
+new file mode 100644
+index 0000000..0cfc80e
+--- /dev/null
++++ b/crates/ipc/contract/event.clipboard_changed.json
+@@ -0,0 +1 @@
++{"jsonrpc":"2.0","method":"event.clipboard_changed","params":{"ids":["80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4"]}}
+diff --git a/proto/proto/ctrl.proto b/proto/proto/ctrl.proto
+index 5cd97b1..6f9bfc9 100644
+--- a/proto/proto/ctrl.proto
++++ b/proto/proto/ctrl.proto
+@@ -190,20 +190,21 @@ message ClipboardEntry {
+   bool is_files = 2;
+   string text = 3;                // 文字条目全文(≤1 MiB);文件条目恒空
+   uint32 chars = 4;               // 文字字符数(UI 预览行原料)
+   repeated ClipboardFile files = 5;   // 文件条目(≤64 文件)
+   repeated bytes thumbs = 6;      // 真实 JPEG 字节(≤4 张,≤64KB/张;文字条目恒空)
+   uint64 total_size = 7;          // 文件字节合计(UI 汇总行)
+   string origin_device = 8;       // 拉取目标=origin_device(不可变)
+   string last_device = 9;         // 置顶只翻此字段
+   uint64 last_copied_ms = 10;     // max-wins 合并键
+   uint64 origin_ms = 11;
++  uint32 truncated_total = 12;    // 截断可见面:文件捕获 >64 被截断时的真实总数(≥65);0 = 未截断(prost 无标量 presence,「缺省=0」同 mtime 口径)
+ }
+ message ClipboardFile {
+   string path = 1;   // origin 设备上的绝对路径(拉取原料)
+   string name = 2;   // 显示名
+   uint64 size = 3;
+   int64 mtime = 4;   // Unix 毫秒;缺省 0 = 不可得(同上方三组共用语义)
+ }
+ message ClipboardTombstone {
+   string id = 1;           // 被删条目 id
+   uint64 deleted_ms = 2;   // vs 条目 last_copied_ms:晚=删胜,早=条目胜(复活)
+diff --git a/proto/tests/proto_roundtrip.rs b/proto/tests/proto_roundtrip.rs
+index 672d813..c72b70e 100644
+--- a/proto/tests/proto_roundtrip.rs
++++ b/proto/tests/proto_roundtrip.rs
+@@ -427,20 +427,21 @@ fn clipboard_roundtrip() {
+             is_files: false,
+             text: "契约 全量".into(),
+             chars: 5,
+             files: vec![],
+             thumbs: vec![],
+             total_size: 15,
+             origin_device: "dev-a".into(),
+             last_device: "dev-a".into(),
+             last_copied_ms: 1_760_000_300_000,
+             origin_ms: 1_760_000_300_000,
++            truncated_total: 0, // 未截断(V4-2 T8:缺省形 0 = None)
+         }],
+         tombstones: vec![ClipboardTombstone {
+             id: "e".repeat(64),
+             deleted_ms: 1_760_000_400_000,
+             deleted_by: "dev-b".into(),
+         }],
+     };
+     let back = ClipboardBatch::decode(batch.encode_to_vec().as_slice()).unwrap();
+     assert_eq!(back.entries.len(), 1);
+     assert_eq!(back.entries[0].id, "d".repeat(64));
+@@ -456,20 +457,21 @@ fn clipboard_roundtrip() {
+                 is_files: false,
+                 text: "契约 剪切板 文字".into(),
+                 chars: 9,
+                 files: vec![],
+                 thumbs: vec![],
+                 total_size: 23, // UTF-8 字节面(7 中文×3 + 2 空格)
+                 origin_device: "dev-a".into(),
+                 last_device: "dev-b".into(), // 置顶翻 last_device,origin 不动
+                 last_copied_ms: 1_760_000_000_000,
+                 origin_ms: 1_759_999_000_000,
++                truncated_total: 0,
+             },
+             ClipboardEntry {
+                 id: "b".repeat(64),
+                 is_files: true,
+                 text: String::new(), // 文件条目无文字
+                 chars: 0,
+                 files: vec![
+                     ClipboardFile {
+                         path: "/远端/契约 文件.txt".into(),
+                         name: "契约 文件.txt".into(),
+@@ -485,20 +487,21 @@ fn clipboard_roundtrip() {
+                 ],
+                 thumbs: vec![
+                     b"\xff\xd8fake-jpeg-0".to_vec(), // 线上=真实 JPEG 字节
+                     b"\xff\xd8fake-jpeg-1".to_vec(),
+                 ],
+                 total_size: 4104,
+                 origin_device: "dev-a".into(),
+                 last_device: "dev-a".into(),
+                 last_copied_ms: 1_760_000_100_000,
+                 origin_ms: 1_760_000_100_000,
++                truncated_total: 65, // 截断可见面(V4-2 T8:65 文件 → 64+总数)
+             },
+         ],
+         tombstones: vec![ClipboardTombstone {
+             id: "c".repeat(64),
+             deleted_ms: 1_760_000_200_000,
+             deleted_by: "dev-a".into(),
+         }],
+     };
+     let req = CtrlRequest {
+         version: mtdss_proto::CTRL_VERSION,
+@@ -513,20 +516,21 @@ fn clipboard_roundtrip() {
+             assert!(!t.is_files);
+             assert_eq!(t.text, "契约 剪切板 文字");
+             assert_eq!(t.chars, 9);
+             assert!(t.files.is_empty());
+             assert!(t.thumbs.is_empty());
+             assert_eq!(t.total_size, 23);
+             assert_eq!(t.origin_device, "dev-a");
+             assert_eq!(t.last_device, "dev-b");
+             assert_eq!(t.last_copied_ms, 1_760_000_000_000);
+             assert_eq!(t.origin_ms, 1_759_999_000_000);
++            assert_eq!(t.truncated_total, 0, "未截断 = 缺省 0");
+             let f = &p.entries[1]; // 文件条目逐字段相等
+             assert_eq!(f.id, "b".repeat(64));
+             assert!(f.is_files);
+             assert!(f.text.is_empty());
+             assert_eq!(f.chars, 0);
+             assert_eq!(f.files.len(), 2);
+             assert_eq!(f.files[0].path, "/远端/契约 文件.txt");
+             assert_eq!(f.files[0].name, "契约 文件.txt");
+             assert_eq!(f.files[0].size, 4096);
+             assert_eq!(f.files[0].mtime, 1_760_000_000_000);
+@@ -537,20 +541,21 @@ fn clipboard_roundtrip() {
+                     b"\xff\xd8fake-jpeg-0".to_vec(),
+                     b"\xff\xd8fake-jpeg-1".to_vec()
+                 ],
+                 "缩略图=真实 JPEG 字节逐张保真"
+             );
+             assert_eq!(f.total_size, 4104);
+             assert_eq!(f.origin_device, "dev-a");
+             assert_eq!(f.last_device, "dev-a");
+             assert_eq!(f.last_copied_ms, 1_760_000_100_000);
+             assert_eq!(f.origin_ms, 1_760_000_100_000);
++            assert_eq!(f.truncated_total, 65, "截断可见面逐字节保真");
+             assert_eq!(p.tombstones.len(), 1);
+             let tb = &p.tombstones[0];
+             assert_eq!(tb.id, "c".repeat(64));
+             assert_eq!(tb.deleted_ms, 1_760_000_200_000);
+             assert_eq!(tb.deleted_by, "dev-a");
+         }
+         other => panic!("expected clipboard_push, got {other:?}"),
+     }
+     // push 回执:applied 应用条数
+     let resp = CtrlResponse {
