@@ -6,6 +6,7 @@
 - mockup 存档:`.superpowers/brainstorm/43775-1796368328/content/`(pc-window.html 定稿依据;mobile-clipboard.html 仅存档,实装后置)
 - 版本:1.6.0;范围=**Windows 桌面端**;移动端(安卓/iOS)与位图条目=后续增量(用户 2026-12-04 钦定:先实测 PC 效果再排)
 - **R1 修订(2026-12-05,用户重裁定,本文相应条目已就地改写)**:双开关模型——自动捕获默认 **ON**(取代 §1#12 原默认关裁定)+ 自动同步系统剪切板(新增,默认 OFF、边沿触发、本地捕获豁免);动作拆分 复制(copy,仅写系统剪切板)/ 设为最新(make_newest,原「确定」改名,不再写系统剪切板);OFF 模式「导入系统剪切板」钮摘除。
+- **R3 修订(2026-12-07,用户钦定,§4 渲染/粘贴小节与 §8 验收线 2/3 已就地改写)**:远端条目粘贴改**粘贴传输窗口模型**——渲染秒答(本机即时/远端有界 ≤5s 唤起等待后恒回空 HDROP),真件下载归窗口经 `clipboard.transfer_start` 直落目标目录(一次复制一窗、关窗=取消、冲突 skip/overwrite 窗口面收口);clip-cache 拉取链(看门狗/缓存快路径)退役,clip-cache 降级为遗留清理面;目标目录三层探测无选择器退路。UI 面(窗口本体/冲突收口交互)落 R3b。
 
 ## 0. 定位
 
@@ -65,9 +66,12 @@
 **防回声**:写系统剪切板(复制/设为最新/自动同步)时记录自写 seq,监听见自写直接忽略;hash 去重兜底。**自动同步的回写同链**:引擎沿与手动复制同一 SetText/SetDeferredFiles 入口写,seq 自写表自动覆盖自动写路径——自家写永不回捕成「新复制」。
 **OFF**:捕获关 = 不注册监听;照常接收与合并(伞形语义)。~~窗口常驻「导入系统剪切板」钮~~(**R1 摘除**:手动入条面退场;捕获默认 ON 后手动导入无场景)。
 **写文字**:CF_UNICODETEXT(ipc_bridge copy_text 先例)。
-**写文件=延迟渲染 CF_HDROP**:daemon 消息窗为 clipboard owner,`SetClipboardData(CF_HDROP, NULL)`;WM_RENDERFORMAT 时:文件在本机(origin_device=自己)→直接 HDROP;远端→**向 origin_device** 经现有传输引擎拉到 `{home}/clip-cache/` 再 HDROP(拉取=download 作业,任务卡可见进度)。粘贴语义=复制(Explorer 从 cache 拷贝,不删源)。clip-cache **只作本机粘贴缓存,不作同步源/回退源**(§1#10)。
-**已知代价(接受)**:远端文件渲染期间 Explorer 粘贴等待(进度在任务卡);粘贴时源离线/失败=粘贴落空+daemon 系统通知(toast)告知原因(剪切板渲染面无法弹 UI,通知是唯一错误面);daemon 退出=壳失效(常驻先例)。
-**缓存清理**:clip-cache 随条目退役/墓碑删除清理,空闲上限留 plan。
+**写文件=延迟渲染 CF_HDROP(R3 重裁定:粘贴传输窗口模型,取代原 clip-cache 拉取链)**:daemon 消息窗为 clipboard owner,`SetClipboardData(CF_HDROP, NULL)`;WM_RENDERFORMAT(CF_HDROP)时按条目归属分臂:
+- **本机条目**(origin_device=自己):直读路径装配真 HDROP(存在性过滤),即时秒答;壳槽保留(同壳重复渲染幂等,重复粘贴零成本);
+- **远端条目**:**渲染面零下载零落盘**——先 daemon 侧做粘贴目标目录三层探测:①前台窗 HWND 对 ShellWindows COM 枚举逐窗 HWND 比对 → 命中窗 LocationURL 还原本地目录;②枚举未命中而前台类名为 CabinetWClass/ExploreWClass → 窗口标题按**无歧义绝对路径形态**兜底(纯文件夹名等不可解析形态放落,宁可失败不猜);③前台为桌面(Progman/WorkerW)→ FOLDERID_Desktop。探测预算 **800ms 硬界**(watchdog 线程 + channel,COM 挂死 shell 不拖渲染泵)。随后 uilaunch 拉起 ui `--clipboard-transfer <entry_id>`(目标目录经 `MTDSS_CLIP_TARGET` 环境变量携带——目录含空格/Unicode 不走 argv 面;探测失败置 `!error` 哨兵),泵**有界 ≤5s 等 `clipboard.transfer_window_ack` RPC**,然后恒回**空 HDROP**(Explorer 粘贴零文件、不悬挂)并**消费壳槽**——**一次「复制」至多唤起一个窗口**,后续渲染请求/剪切板翻动不重弹。真件下载由窗口驱动:`clipboard.transfer_claim`(文件清单/来源名渲染面)+ `clipboard.transfer_start {entry_id, target_dir, skip, overwrite}`(既有 download 作业直落目标目录,任务卡可见进度;**冲突 skip/overwrite 策略在窗口面收口**),取消 = 窗口关闭调 transfer.cancel,窗口生命周期外零持久。
+- **无退路(用户钦定)**:三层探测全失败不存在目录选择器回退——窗口显「无法确定粘贴目标」即自退,渲染照常空 HDROP 收口;超时/唤起失败 = 空表 + toast「粘贴传输窗口唤起失败」。
+**已知代价(接受)**:远端粘贴=Explorer 本体得零文件,真件由传输窗口落目标目录(用户可见双面:窗口进度+任务卡;与「Explorer 自己完成拷贝」的手感不同,换取粘贴不悬挂与窗口内可交互的冲突收口);粘贴时源离线=窗口内提示(零下载);daemon 退出=壳失效(常驻先例)。
+**缓存清理**:clip-cache **退役为遗留清理面**(旧版存量目录随条目退役/墓碑删除照常清扫),新链路零写入——远端渲染与窗口下载都不碰该目录。
 
 ## 5. UI(Windows 桌面,React/Tauri)
 
@@ -98,7 +102,7 @@
 ## 8. 验收线
 
 1. PC-A 复制文字→B 窗口即刻见;B「复制」(或自动同步开着时随推送自动落)→B 系统剪切板任意 App 可粘;A 窗口该条在 B「设为最新」后置顶挂 B 名下
-2. A 资源管理器复制 5 文件→B 见文件卡(缩略图封面);B「复制」→Explorer Ctrl+V 下载落盘(任务卡可见进度);A 离线时 B 粘贴=落空+toast 提示
+2. A 资源管理器复制 5 文件→B 见文件卡(缩略图封面);B「复制」→B 侧 Explorer Ctrl+V **唤起粘贴传输窗口**(目标目录自动三层探测)→真件经窗口下载直落目标目录(窗口进度+任务卡可见;冲突 skip/overwrite 窗口内收口,Explorer 本体零文件不悬挂;**一次复制一窗,关窗=取消**);A 离线时 B 粘贴=窗口内「源离线」提示零下载;目标目录探测失败=窗口「无法确定粘贴目标」自退(无选择器退路)
 2b. 多跳源指向:A 捕获→B 设为最新→C 从同步卡片再复制→粘贴拉取仍正确指向 A;复制 >64 个文件→卡片显截断「64/N」,粘贴只得收录项
 3. Synshu 内浏览远端 Ctrl+C→Explorer Ctrl+V 同 2(转正链路)
 4. B 断网复制 3 条→上线后 A 补齐一致;新受信设备进场自动拉全量
