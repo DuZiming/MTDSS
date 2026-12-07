@@ -882,6 +882,36 @@ impl Daemon {
     /// 形态同 store 单测的 text_entry 速造)。返回条目 id(sha256 hex,
     /// 断言面用)。不进 RPC 契约。
     #[doc(hidden)]
+    /// 模拟远端推送应用(测试直驱面:走 serve 同一 apply_batch 路径含
+    /// R4b 应用侧采纳;不经网络)。
+    #[doc(hidden)]
+    pub async fn clipboard_apply_push_text_for_diag(
+        &self,
+        text: &str,
+        ts_ms: u64,
+        device: &str,
+    ) -> Result<mtdss_proto::ctrl::ClipboardPushResp, String> {
+        let e = mtdss_proto::ctrl::ClipboardEntry {
+            id: crate::clipboard::text_entry_id(text),
+            is_files: false,
+            text: text.to_string(),
+            chars: text.chars().count() as u32,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        crate::clipboard::serve::push_body(
+            &self.state,
+            mtdss_proto::ctrl::ClipboardPush {
+                entries: vec![e],
+                tombstones: vec![],
+            },
+        )
+        .await
+    }
+
     pub fn clipboard_upsert_text(&self, text: &str, ts_ms: u64, device: &str) -> String {
         let entry = crate::clipboard::ClipEntry {
             id: crate::clipboard::text_entry_id(text),
@@ -896,6 +926,9 @@ impl Daemon {
         };
         let id = entry.id.clone();
         self.state.clipboard().upsert(&entry);
+        // 本地捕获记账(R4b 双向抑制测试缝:与 clipwin 捕获臂同记——
+        // 应用侧采纳据此识别近同时双捕)。
+        self.state.clipboard_echo().note_local_captured(std::slice::from_ref(&id));
         id
     }
 

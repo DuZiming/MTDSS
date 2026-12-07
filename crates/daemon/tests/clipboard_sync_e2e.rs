@@ -543,3 +543,45 @@ async fn sync_reconcile_over_forced_relay() {
     });
     run.await.expect("sync relay e2e exceeded 360s");
 }
+
+/// R4b 归属双向抑制——应用侧采纳(向日葵快于推送的实锚形态):本地先
+/// 捕获转写条目(挂 B),远端推送后到(携 A 归属),近同时双捕=回声对
+/// → 采纳推送方归属(A);时刻取 max+1 保折叠生效。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn echo_pair_push_adoption() {
+    let home = tempfile::tempdir().unwrap();
+    let opts = mtdss_daemon::DaemonOpts {
+        recv_dir: home.path().join("inbox"),
+        tray: false,
+        authorized_roots: None,
+        inbox_staging: None,
+        inbox_publish: false,
+        photo_serve: false,
+        ctrl_tuning: None,
+    };
+    let daemon = mtdss_daemon::Daemon::start(home.path(), opts)
+        .await
+        .expect("daemon");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // 场景:A 机真复制(t0)→ 向日葵 100ms 先到 B → B 本地捕获(t1>t0,
+    // 挂 B)→ A 的推送 300ms 后到(t0 携 A 归属)→ 旧 max-wins 保 B(错);
+    // 新:近同时双捕 → 采纳推送方 A。
+    let t0 = now;
+    let t1 = now + 100; // B 转写捕获时刻(向日葵快)
+    let id = daemon.clipboard_upsert_text("echo-pair-text", t1, "dev-b"); // B 本地先建
+    tokio::time::sleep(Duration::from_millis(50)).await; // 窗内
+    let r = daemon.clipboard_apply_push_text_for_diag("echo-pair-text", t0, "dev-a").await; // A 推送后到
+    println!("push result: {r:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let snap = daemon.clipboard_entries_snapshot();
+    let e = snap.iter().find(|v| v["id"].as_str().map(|s| s == id).unwrap_or(false))
+        .expect("条目在场");
+    println!("entry last_device={} last_copied_ms={}", e["lastDevice"], e["lastCopiedMs"]);
+    assert_eq!(e["lastDevice"], "dev-a", "近同时双捕:采纳推送方归属");
+    assert_eq!(e["lastCopiedMs"].as_u64(), Some(t1 + 1), "时刻=max+1(折叠生效面)");
+    let _ = daemon.shutdown().await;
+}

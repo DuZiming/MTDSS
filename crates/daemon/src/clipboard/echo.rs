@@ -17,16 +17,45 @@ use std::time::{Duration, Instant};
 /// 回声窗(用户钦定 3s:远端桌面工具剪贴板同步的典型往返上界)。
 pub(crate) const REMOTE_ECHO_MS: u64 = 3000;
 
-/// 远端应用记录(进程内;重启即空 = 无历史回声面)。
+/// 远端应用记录 + 本地捕获记录(进程内;重启即空 = 无历史回声面)。
+/// 两张表合成**双向**回声判定:
+/// - 远端应用表 → 捕获侧抑制(先推送后捕获序:窗内同 id 捕获=转写,跳过);
+/// - 本地捕获表 → 应用侧采纳(先捕获后推送序——向日葵比推送快时,
+///   本地先建了同 id 条目;推送后到,近同时双捕=回声对,**采纳推送方
+///   归属**(推送方=真复制者,本地那条是向日葵转写)——max-wins 单看
+///   时间戳会把归属判给转写方,现场实锚:文字恒显 B)。
 pub(crate) struct ClipboardEcho {
     inner: Mutex<Vec<(String, Instant)>>,
+    local_captures: Mutex<Vec<(String, Instant)>>,
 }
 
 impl ClipboardEcho {
     pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new(Vec::new()),
+            local_captures: Mutex::new(Vec::new()),
         }
+    }
+
+    /// 本地捕获记账(clipwin 捕获臂过回声检查后调;测试缝同记)。
+    pub(crate) fn note_local_captured(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut g = self.local_captures.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|(_, t)| now.duration_since(*t) < Duration::from_millis(REMOTE_ECHO_MS));
+        for id in ids {
+            g.push((id.clone(), now));
+        }
+    }
+
+    /// 应用侧回声对判定:本地 3s 内捕获过同 id(近同时双捕)。
+    pub(crate) fn is_recent_local_capture(&self, id: &str) -> bool {
+        let now = Instant::now();
+        let mut g = self.local_captures.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|(_, t)| now.duration_since(*t) < Duration::from_millis(REMOTE_ECHO_MS));
+        g.iter().any(|(i, _)| i == id)
     }
 
     /// 远端条目应用记账(serve push / sync fetch 两口调;ids 为空零开销)。

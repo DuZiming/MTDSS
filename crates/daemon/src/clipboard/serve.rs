@@ -121,7 +121,8 @@ pub(crate) async fn push_body(
     p: mtdss_proto::ctrl::ClipboardPush,
 ) -> Result<mtdss_proto::ctrl::ClipboardPushResp, String> {
     let store = state.clipboard();
-    let applied_ids = tokio::task::spawn_blocking(move || apply_batch(&store, p))
+    let echo = state.clipboard_echo();
+    let applied_ids = tokio::task::spawn_blocking(move || apply_batch(&store, &echo, p))
         .await
         .map_err(|join| format!("剪切板 push 任务收尾失败: {join}"))?;
     if !applied_ids.is_empty() {
@@ -147,6 +148,7 @@ pub(crate) async fn push_body(
 /// 墓碑 delete。返回 applied 条目的 id 序(条目/墓碑按载荷序混排)。
 fn apply_batch(
     store: &ClipboardStore,
+    echo: &std::sync::Arc<crate::clipboard::echo::ClipboardEcho>,
     p: mtdss_proto::ctrl::ClipboardPush,
 ) -> Vec<String> {
     let mut applied_ids = Vec::new();
@@ -155,7 +157,27 @@ fn apply_batch(
         // 再转本地形态——upsert 前必物化(条目绝不引用不存在的 blob)。
         // 单张落败不拦条目(引用悬空 = 取图 None,UI 无封面,store 注)。
         let refs: Vec<_> = entry.thumbs.iter().map(|jpeg| store.put_thumb(jpeg)).collect();
-        let local: ClipEntry = from_proto(entry, refs.clone());
+        let mut local: ClipEntry = from_proto(entry, refs.clone());
+        // 应用侧回声对采纳(R4b 归属双向抑制的另半边):本地 3s 内刚捕获
+        // 过同 id 且归属相异 = 近同时双捕(向日葵转写比推送快,本地先建
+        // 了转写条目)→ 采纳推送方归属(=真复制者)。时刻面取 max(壳序
+        // 稳定——B 侧钟慢时推送 ts 偏老,直接采纳会把条目沉底)。
+        if echo.is_recent_local_capture(&local.id) {
+            if let Some(existing) = store.get(&local.id) {
+                if existing.last_device != local.last_device {
+                    // 时刻取 max 再 +1:fold_entry 严格大于才更新——恰等时
+                    // 采纳会被 no-op 吞掉(applied=0,现场实锚);+1ms 使
+                    // 采纳必然生效,壳序影响可忽略。
+                    local.last_copied_ms = local.last_copied_ms.max(existing.last_copied_ms) + 1;
+                    tracing::info!(
+                        id = %local.id,
+                        from = existing.last_device,
+                        adopt = local.last_device,
+                        "近同时双捕回声对:采纳推送方归属(时刻取 max)"
+                    );
+                }
+            }
+        }
         if store.upsert(&local) {
             applied_ids.push(local.id);
         } else {

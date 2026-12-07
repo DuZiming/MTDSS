@@ -184,7 +184,7 @@ const OPEN_BACKOFF_MS: [u64; OPEN_ATTEMPTS - 1] =
 /// 传输窗口 ack 有界等待(R3 钉死 ≤5s):暖启 ui 的 ack ~100-300ms,
 /// 冷启 1-3s;5s 上界兜住慢盘冷启,超时 = 唤起失败口径(空 HDROP +
 /// toast),渲染面永不悬挂。
-const RENDER_ACK_WAIT: Duration = Duration::from_secs(5);
+const RENDER_ACK_WAIT: Duration = Duration::from_secs(8);
 
 // ---------------------------------------------------------------------------
 // 纯函数缝(单测直驱;无 FFI)
@@ -611,6 +611,9 @@ fn capture_and_notify(state: &Arc<DaemonState>, rt: &Handle) -> Option<String> {
         return Some(entry.id);
     }
     let changed = store.upsert(&entry);
+    // 本地捕获记账(R4b 归属双向抑制:应用侧采纳的原料——远端推送后到
+    // 时据此识别近同时双捕=回声对,采纳推送方归属)。
+    state.clipboard_echo().note_local_captured(std::slice::from_ref(&entry.id));
     if changed {
         notify_changed(rt, state, &entry.id);
     }
@@ -1049,20 +1052,30 @@ fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
 /// `clipboard.transfer_start` 直落目标目录),渲染面零下载零落盘。
 fn remote_window_flow(ctx: &mut PumpCtx, entry_id: &str, device: &str) -> LRESULT {
     tracing::info!(id = %entry_id, device, "远端渲染:粘贴传输窗口流程开始(渲染面零下载)");
-    // 目标目录三层探测(watchdog 线程 800ms 硬预算;失败 = None →
-    // `!error` 哨兵,窗口显「无法确定粘贴目标」即自退,无选择器退路)
+    // 目标目录三层探测(watchdog 线程 800ms 硬预算)。
+    // **探测兼做粘贴意图过滤器(R4b 用户钦定:只有真粘贴才有弹窗)**:
+    // 探测失败(前台非 Explorer/桌面——向日葵触碰剪贴板、格式探测类
+    // 读取)= 非真消费 → **拒渲**:不 SetClipboardData(win32 语义:属主
+    // 不应答则本次取数落空,延迟声明保留)、不消费壳、不开窗、无 toast。
+    // 真 Ctrl+V/手动粘贴时前台必是文件夹/桌面,探测必成功,窗口才走。
     let target = paste_target::detect_paste_target();
+    let Some(target) = target else {
+        tracing::debug!(
+            id = %entry_id,
+            "目标目录探测失败(前台非粘贴目标):按非真粘贴拒渲,壳保留"
+        );
+        // 拒渲 = 恒回 0 不调 SetClipboardData(与空表应答的区别:空表会
+        // 把延迟声明置换成真实空数据,壳就此失效;拒渲保声明存续)。
+        return 0;
+    };
     tracing::info!(
         id = %entry_id,
-        target = target
-            .as_deref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| crate::uilaunch::CLIP_TARGET_ERROR.into()),
+        target = target.display().to_string(),
         "目标目录探测收口"
     );
     // 先武装 ack 槽(顺序纪律,模块注),再唤起
     let rx = ctx.state.clip_transfer_ack_arm(entry_id);
-    let spawned = crate::uilaunch::open_clipboard_transfer_window(entry_id, target.as_deref());
+    let spawned = crate::uilaunch::open_clipboard_transfer_window(entry_id, Some(&target));
     if !spawned {
         // 唤起失败:拆槽收口,不等一个不可能到来的 ack
         ctx.state.clip_transfer_ack_disarm(entry_id);

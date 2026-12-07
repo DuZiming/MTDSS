@@ -142,6 +142,20 @@ pub(crate) fn note_store_change(
         // 写装配与确认/copy 面同一 write_cmd_for(防回声闭环见模块注);
         // 无 clipwin 在场时命令缓冲/满弃(best-effort,引擎不自建错误面)。
         if let Some(entry) = newest_entry {
+            // **文件条目跳过(R4b 用户钦定:收文件推送零剪贴板动作)**:
+            // 文件的写面=延迟渲染壳,壳=「粘贴时拉路径传输」的触发器——
+            // 自动发送替远端条目挂壳 = 无人粘贴也有壳,向日葵/任何剪贴板
+            // 触碰者即刻触发渲染流程(现场实锚:116ms 后假渲染+唤起失败
+            // toast,壳被消费,真粘贴无反应)。文字直写无此面;文件必须
+            // 经「复制」按钮显式挂壳(spec §4 语义)。
+            if entry.is_files {
+                tracing::info!(
+                    id = %entry.id,
+                    origin = ?origin,
+                    "自动同步:文件条目跳过(粘贴传输须「复制」显式挂壳,接收面零剪贴板动作)"
+                );
+                return;
+            }
             let cmd: ClipCmd = write_cmd_for(&entry);
             tracing::info!(id = %entry.id, origin = ?origin, "自动同步:历史最新条目写入系统剪切板");
             state.clip_cmd_send(cmd);
@@ -372,10 +386,27 @@ mod tests {
         };
         state.clipboard().upsert(&entry);
         note_store_change(&state, ClipChangeOrigin::RemotePush, &[id]);
-        let cmd = rx.try_recv().expect("文件 newest → 写命令");
+        // R4b 新语义:文件 newest → 零命令(跳过);补一条文字 newest 验
+        // 引擎未死(开关还开着,文字臂照写)。
+        assert!(rx.try_recv().is_err(), "文件 newest 必须零命令(钦定跳过)");
+        let tid = crate::clipboard::text_entry_id("after-file-text");
+        let tentry = crate::clipboard::ClipEntry {
+            id: tid.clone(),
+            is_files: false,
+            text: "after-file-text".into(),
+            chars: 16,
+            last_device: "dev-a".into(),
+            origin_device: "dev-a".into(),
+            last_copied_ms: base + 1,
+            origin_ms: base + 1,
+            ..Default::default()
+        };
+        state.clipboard().upsert(&tentry);
+        note_store_change(&state, ClipChangeOrigin::RemotePush, &[tid]);
+        let cmd = rx.try_recv().expect("文字 newest 照写");
         assert!(
-            matches!(cmd, ClipCmd::SetDeferredFiles { .. }),
-            "文件条目 → 延迟渲染壳: {cmd:?}"
+            matches!(cmd, ClipCmd::SetText(ref t) if t == "after-file-text"),
+            "文件跳过不伤文字臂: {cmd:?}"
         );
     }
 }
