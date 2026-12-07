@@ -225,7 +225,7 @@ export interface TransferPolicy {
 /// `clipboard.transfer_claim {entry_id}` → [`TransferClaim`]。文字条目/
 /// 未知 id = 业务错(code 1,调用方呈现)。
 export async function transferClaim(entryId: string): Promise<TransferClaim> {
-  return invoke<TransferClaim>("clipboard_transfer_claim", { entry_id: entryId });
+  return invoke<TransferClaim>("clipboard_transfer_claim", { entryId });
 }
 
 /// `clipboard.transfer_start {entry_id,target_dir,skip?,overwrite?}` →
@@ -238,8 +238,8 @@ export async function transferStart(
   policy?: TransferPolicy,
 ): Promise<{ job_id: string }> {
   const params: Record<string, unknown> = {
-    entry_id: entryId,
-    target_dir: targetDir,
+    entryId,
+    targetDir,
   };
   if (policy != null) {
     params.skip = policy.skip;
@@ -251,7 +251,7 @@ export async function transferStart(
 /// `clipboard.transfer_window_ack {entry_id}` → {ok:true}(挂载首 RPC,
 /// 解 daemon 渲染臂 ≤5s 有界等待;恒 ok 无错误面)。
 export async function transferWindowAck(entryId: string): Promise<{ ok: boolean }> {
-  return invoke<{ ok: boolean }>("clipboard_transfer_window_ack", { entry_id: entryId });
+  return invoke<{ ok: boolean }>("clipboard_transfer_window_ack", { entryId });
 }
 
 /// 订阅粘贴传输小窗打开路由事件(镜像 clipboardPageRequested):daemon
@@ -279,14 +279,14 @@ export async function takeClipboardTransferRequest(): Promise<string | null> {
 /// null,调用方按哨兵同款错误态收口——环境变量不跨单实例进程边界,暖启
 /// 转发面靠本缝把目标目录送进窗口进程)。
 export async function takeClipboardTransferTarget(entryId: string): Promise<string | null> {
-  return invoke<string | null>("take_clipboard_transfer_target", { entry_id: entryId });
+  return invoke<string | null>("take_clipboard_transfer_target", { entryId });
 }
 
 /// 开/置前粘贴传输小窗(R3b):单例复用(在场即置前,新单由小窗自听
 /// 接),缺席运行时创建(boot 注入 entry_id,initialization_script)。主窗
 /// 路由监听与冷启动标记消费共用此入口。
 export async function openTransferWindow(entryId: string): Promise<void> {
-  return invoke<void>("open_clipboard_transfer_window", { entry_id: entryId });
+  return invoke<void>("open_clipboard_transfer_window", { entryId });
 }
 
 // ---------- 变更静默窗合并 ----------

@@ -172,7 +172,7 @@ describe("粘贴传输小窗 RPC(R3b,invoke 线形,命令名逐字)", () => {
       thumbs_n: 1,
     });
     const claim = await transferClaim("e-1");
-    expect(invokeMock).toHaveBeenCalledWith("clipboard_transfer_claim", { entry_id: "e-1" });
+    expect(invokeMock).toHaveBeenCalledWith("clipboard_transfer_claim", { entryId: "e-1" });
     expect(claim.files).toEqual([{ name: "a.png", size: 12 }]);
     expect(claim.origin_name).toBe("我的电脑");
     expect(claim.thumbs_n).toBe(1);
@@ -182,8 +182,8 @@ describe("粘贴传输小窗 RPC(R3b,invoke 线形,命令名逐字)", () => {
     invokeMock.mockResolvedValueOnce({ job_id: "j-1" });
     await expect(transferStart("e-1", "C:\\t")).resolves.toEqual({ job_id: "j-1" });
     expect(invokeMock).toHaveBeenCalledWith("clipboard_transfer_start", {
-      entry_id: "e-1",
-      target_dir: "C:\\t",
+      entryId: "e-1",
+      targetDir: "C:\\t",
     });
   });
 
@@ -191,8 +191,8 @@ describe("粘贴传输小窗 RPC(R3b,invoke 线形,命令名逐字)", () => {
     invokeMock.mockResolvedValueOnce({ job_id: "j-2" });
     await transferStart("e-1", "C:\\t", { skip: ["a.txt"], overwrite: ["b.txt"] });
     expect(invokeMock).toHaveBeenLastCalledWith("clipboard_transfer_start", {
-      entry_id: "e-1",
-      target_dir: "C:\\t",
+      entryId: "e-1",
+      targetDir: "C:\\t",
       skip: ["a.txt"],
       overwrite: ["b.txt"],
     });
@@ -201,7 +201,7 @@ describe("粘贴传输小窗 RPC(R3b,invoke 线形,命令名逐字)", () => {
   it("transferWindowAck:clipboard_transfer_window_ack {entry_id}(挂载首 RPC)", async () => {
     invokeMock.mockResolvedValueOnce({ ok: true });
     await expect(transferWindowAck("e-9")).resolves.toEqual({ ok: true });
-    expect(invokeMock).toHaveBeenCalledWith("clipboard_transfer_window_ack", { entry_id: "e-9" });
+    expect(invokeMock).toHaveBeenCalledWith("clipboard_transfer_window_ack", { entryId: "e-9" });
   });
 
   it("takeClipboardTransferRequest/takeClipboardTransferTarget:取走口命令名逐字(载荷/缺席 null)", async () => {
@@ -212,12 +212,12 @@ describe("粘贴传输小窗 RPC(R3b,invoke 线形,命令名逐字)", () => {
     await expect(takeClipboardTransferRequest()).resolves.toBeNull();
     invokeMock.mockResolvedValueOnce("C:\\t");
     await expect(takeClipboardTransferTarget("e-1")).resolves.toBe("C:\\t");
-    expect(invokeMock).toHaveBeenCalledWith("take_clipboard_transfer_target", { entry_id: "e-1" });
+    expect(invokeMock).toHaveBeenCalledWith("take_clipboard_transfer_target", { entryId: "e-1" });
   });
 
   it("openTransferWindow:open_clipboard_transfer_window {entry_id}", async () => {
     await openTransferWindow("e-1");
-    expect(invokeMock).toHaveBeenCalledWith("open_clipboard_transfer_window", { entry_id: "e-1" });
+    expect(invokeMock).toHaveBeenCalledWith("open_clipboard_transfer_window", { entryId: "e-1" });
   });
 
   it("哨兵与事件名常量钉死(跨端缝面,漂移即显形)", () => {
@@ -256,7 +256,7 @@ describe("事件订阅(事件名逐字,payload 拆包)", () => {
   });
 
   it("onClipboardTransferRequested:daemon://open-clipboard-transfer;entry_id 拆包直递(R3b)", async () => {
-    let handler!: (e: { payload: { entry_id: string } }) => void;
+    let handler!: (e: { payload: { entryId: string } }) => void;
     listenMock.mockImplementation(async (_event: string, h: typeof handler) => {
       handler = h;
       return () => {};
@@ -264,7 +264,7 @@ describe("事件订阅(事件名逐字,payload 拆包)", () => {
     const seen: string[] = [];
     const un = await onClipboardTransferRequested((id) => seen.push(id));
     expect(listenMock).toHaveBeenCalledWith(EV_OPEN_CLIPBOARD_TRANSFER, expect.any(Function));
-    handler({ payload: { entry_id: "e-7" } });
+    (handler as (e: unknown) => void)({ payload: { entry_id: "e-7" } });
     expect(seen).toEqual(["e-7"]);
     expect(typeof un).toBe("function");
   });
