@@ -72,6 +72,9 @@ impl ClipboardEcho {
     }
 
     /// 捕获回声判定:同 id 在窗内 = 回声(抑制 upsert)。
+    /// 消费面 = clipwin 捕获臂(Windows);非 Windows lib 面无消费者,
+    /// CI clippy 1.100 -D 实红——沿 build_hdrop_bytes cfg_attr 门先例。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn is_remote_echo(&self, id: &str) -> bool {
         let now = Instant::now();
         let mut g = self.lock();
