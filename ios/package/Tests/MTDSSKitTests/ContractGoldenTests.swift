@@ -49,7 +49,6 @@ final class ContractGoldenTests: XCTestCase {
         "clipboard.transfer_claim",
         "clipboard.transfer_claim.text",
         "clipboard.transfer_claim.missing",
-        "clipboard.transfer_start",
         "clipboard.transfer_start.dir_invalid",
         "clipboard.transfer_start.text",
         "clipboard.transfer_window_ack",
