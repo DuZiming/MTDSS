@@ -756,6 +756,12 @@ export default function TransferWindow() {
         jobIdRef.current != null && !isTerminalState(jobStateRef.current ?? "");
       if (activeJob || phaseRef.current === "starting") {
         e.preventDefault();
+        // R3 评审 Important#1 收口:先藏窗(观感即关),再**顺序等 cancel
+        // 落地**(3s 帽,webview 存活期间 invoke 必达 daemon)才销毁——
+        // 竞速窗形态下 destroy 先于 invoke 到达=取消丢失、作业孤儿后台
+        // 续跑,违「不放后台」钦定;顺序化后唯一残留面=IPC 断连(进程
+        // 亡),任务卡可见可手取消为兜底。
+        void getCurrentWindow().hide().catch(() => {});
         try {
           if (phaseRef.current === "starting" && startPromiseRef.current != null) {
             // 起步竞态:作业 id 未回,先等 transfer_start 落定(带超时)
@@ -768,7 +774,7 @@ export default function TransferWindow() {
           if (jid != null && !isTerminalState(jobStateRef.current ?? "")) {
             await Promise.race([
               daemonTransferCancel(jid).catch(() => {}),
-              new Promise((r) => setTimeout(r, 400)),
+              new Promise((r) => setTimeout(r, 3000)),
             ]);
           }
         } catch {

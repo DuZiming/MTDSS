@@ -7,9 +7,10 @@
 //! [`sync`](T6:发起端同步 actor——连接即对账/在线增量广播/旧端跳过)、
 //! [`cmd`](T7:clipwin 命令缝与变更事件;R1 起含 copy/autosync 共用的
 //! write_cmd_for 装配单点)、[`capture`](T8:捕获构建纯核心——上限/
-//! 缩略图预算/远端缩略图拉取)、[`render`](T10:延迟渲染决策与拉取执行
-//! ——render_plan/build_hdrop_bytes/execute_pull)、[`autosync`](R1 重
-//! 裁定:自动同步系统剪切板引擎——newest 边沿触发、来源豁免)。
+//! 缩略图预算/远端缩略图拉取)、[`render`](R3:延迟渲染决策与本机装配
+//! ——render_plan/build_hdrop_bytes/execute_local_render;远端走粘贴
+//! 传输小窗,渲染面零下载)、[`autosync`](R1 重裁定:自动同步系统剪切板
+//! 引擎——newest 边沿触发、来源豁免)。
 //!
 //! **豁免注**:T2/T3 的模块级 `#[allow(dead_code)]`(model/store)已随
 //! T8 捕获面接线摘除——model 的捕获上限、id 哈希与 store 的 put_thumb
