@@ -191,6 +191,7 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.sync_get" => Ok(clipboard_sync_get(&state)),
                 "clipboard.sync_set" => clipboard_sync_set(&state, params).await,
                 "clipboard.note_copy" => clipboard_note_copy(&state, params).await,
+                "clipboard.arm_shell" => clipboard_arm_shell(&state, params).await,
                 "clipboard.transfer_claim" => clipboard_transfer_claim(&state, params).await,
                 "clipboard.transfer_start" => clipboard_transfer_start(&state, params).await,
                 "clipboard.transfer_window_ack" => Ok(clipboard_transfer_window_ack(&state, params)),
@@ -2546,6 +2547,21 @@ async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<
     // 挂壳(内容已在系统剪切板),自动同步不重复写。
     clip_notify_changed(state, &id, ClipChangeOrigin::LocalMutation);
     state.clip_cmd_send(ClipCmd::SetDeferredFiles { entry_id: id });
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.arm_shell {device, paths}` -> {ok:true}(R4d:Synshu 内部
+/// Ctrl=C 的只挂壳面——零 store 条目、零超级剪切板入口、零同步;
+/// 文件信息直进 pending 槽,渲染/传输窗口从槽取料。
+async fn clipboard_arm_shell(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let device = need_str(&params, "device")?;
+    let paths = need_str_array(&params, "paths")?;
+    if paths.is_empty() {
+        return Err(RpcError { code: ERR_INVALID_PARAMS, message: "paths 不得为空".into(), data: None });
+    }
+    let total = paths.len();
+    let capped: Vec<String> = paths[..total.min(FILES_PER_ENTRY_CAP)].to_vec();
+    state.clip_cmd_send(ClipCmd::ArmShellDirect { device, paths: capped });
     Ok(json!({ "ok": true }))
 }
 

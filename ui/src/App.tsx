@@ -182,8 +182,8 @@ import {
 } from "./settings/model";
 import { loadTheme, nextTheme, saveTheme, type ThemeId } from "./lib/theme";
 import {
+  armShell,
   clipboardPageRequested,
-  noteCopy,
   onClipboardTransferRequested,
   openClipboardWindow,
   openTransferWindow,
@@ -2059,7 +2059,7 @@ export default function App() {
       // 粘贴接线,fire-and-forget——内部剪贴板语义不动,失败仅丢壳不拦
       // 内部粘贴)。
       const paths = entries.map((e) => e.path);
-      void noteCopy(cur.device, paths).catch(() => {});
+      void armShell(cur.device, paths).catch(() => {});
     },
     [nav.current, selection, rows],
   );
@@ -2402,7 +2402,7 @@ export default function App() {
       setClip({ device: groups[0].device, entries: groups[0].entries, cut });
       // R4c:快捷目录面同接线
       const fpaths = groups[0].entries.map((e: FsEntry) => e.path);
-      void noteCopy(groups[0].device, fpaths).catch(() => {});
+      void armShell(groups[0].device, fpaths).catch(() => {});
     },
     [nav.current, pushToast, t],
   );

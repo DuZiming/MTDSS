@@ -291,7 +291,7 @@ struct PumpCtx {
     listening: bool,
     /// 延迟渲染壳的条目 id 单槽(SetDeferredFiles 声明;重复声明置换,
     /// SetText 清场同步清空)。Task 10 的渲染体按此读条目。
-    pending_deferred: Option<String>,
+    pending_deferred: Option<DeferredShell>,
 }
 
 thread_local! {
@@ -377,7 +377,7 @@ fn clipwin_thread(
             last_seq: 0,
             self_writes: SelfWrites::default(),
             listening: false,
-            pending_deferred: None,
+            pending_deferred: None as Option<DeferredShell>,
         });
     });
     let hwnd = unsafe { create_message_window() }.context("创建剪切板消息窗失败")?;
@@ -540,13 +540,36 @@ fn dispatch_cmd(cmd: ClipCmd) {
                     tracing::warn!(msg, "剪切板确认写文字失败(剪切板未动)");
                 }
             },
+            ClipCmd::ArmShellDirect { device, paths } => {
+                // R4d:Synshu Ctrl=C 直接挂壳(零 store 条目;与
+                // SetDeferredFiles 同一 claim FFI,仅槽载荷形态不同)。
+                match unsafe { claim_deferred_files(ctx.hwnd) } {
+                    ClaimOutcome::Claimed(seq) => {
+                        tracing::debug!(
+                            device = %device,
+                            n = paths.len(),
+                            "剪切板确认:直接文件壳已挂(Synshu 复制,零条目)"
+                        );
+                        ctx.pending_deferred =
+                            Some(DeferredShell::Direct { device, paths });
+                        ctx.self_writes.remember(seq);
+                    }
+                    ClaimOutcome::FailedPostEmpty => {
+                        ctx.pending_deferred = None;
+                        tracing::warn!("直接文件壳挂载失败(剪切板已被清空)");
+                    }
+                    ClaimOutcome::FailedPreEmpty => {
+                        tracing::warn!("直接文件壳挂载失败(剪切板未动)");
+                    }
+                }
+            }
             ClipCmd::SetDeferredFiles { entry_id } => {
                 match unsafe { claim_deferred_files(ctx.hwnd) } {
                     ClaimOutcome::Claimed(seq) => {
                         tracing::debug!(id = %entry_id, "剪切板确认:文件延迟渲染壳已挂");
                         // 壳声明成功:整槽置换(陈旧 id 不滞留,重确认
                         // 同/异条目都落新 id)
-                        ctx.pending_deferred = Some(entry_id);
+                        ctx.pending_deferred = Some(DeferredShell::Entry(entry_id));
                         ctx.self_writes.remember(seq);
                     }
                     ClaimOutcome::FailedPostEmpty => {
@@ -560,6 +583,18 @@ fn dispatch_cmd(cmd: ClipCmd) {
             }
         }
     })
+}
+
+/// 延迟渲染壳的 pending 载荷(R4d 双形态):
+/// - [`DeferredShell::Entry`]:超级剪切板「复制」按钮 → 条目 id(渲染时
+///   查 store;现有路径不动);
+/// - [`DeferredShell::Direct`]:Synshu 内部 Ctrl=C → 直接文件信息(不经
+///   store——用户钦定 Synshu 复制不进超级剪切板;渲染/传输窗口从本
+///   载料,Entry 路径的 store 依赖在此形态下全部旁路)。
+#[derive(Debug, Clone)]
+enum DeferredShell {
+    Entry(String),
+    Direct { device: String, paths: Vec<String> },
 }
 
 /// 监听挂/摘(幂等:同沿重复命令跳过,不重复 Add/Remove)。失败仅
@@ -983,21 +1018,55 @@ fn handle_message(ctx: &mut PumpCtx, msg: u32, wparam: WPARAM) -> Option<LRESULT
 /// - 远端条目(R3):粘贴传输窗口流程([`remote_window_flow`]),槽
 ///   **消费**(一窗一「复制」)。
 fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
-    let Some(entry_id) = ctx.pending_deferred.clone() else {
+    let Some(shell) = ctx.pending_deferred.clone() else {
         return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
     };
-    let Some(entry) = ctx.state.clipboard().get(&entry_id) else {
-        // 条目已不在:槽消费(陈旧 id 不滞留)+ toast
-        ctx.pending_deferred = None;
-        tracing::warn!(id = %entry_id, "延迟渲染:条目已不在,渲染空表");
-        crate::notify::notify_one("超级剪切板", "粘贴拉取失败:条目已不在");
-        return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
+    // R4d 双形态:Entry(超级剪切板路径,查 store)vs Direct(Synshu
+    // Ctrl=C 路径,直接文件信息,不经 store——钦定不进超级剪切板)。
+    let (entry, entry_label) = match shell {
+        DeferredShell::Entry(entry_id) => {
+            let Some(entry) = ctx.state.clipboard().get(&entry_id) else {
+                // 条目已不在:槽消费(陈旧 id 不滞留)+ toast
+                ctx.pending_deferred = None;
+                tracing::warn!(id = %entry_id, "延迟渲染:条目已不在,渲染空表");
+                crate::notify::notify_one("超级剪切板", "粘贴拉取失败:条目已不在");
+                return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
+            };
+            (entry, format!("entry:{entry_id}"))
+        }
+        DeferredShell::Direct { device, paths } => {
+            // 直接形态:构造临时 ClipEntry(不进 store,仅本渲染用)
+            let files: Vec<crate::clipboard::ClipFile> = paths.iter().map(|p| {
+                let pb = std::path::PathBuf::from(p);
+                let meta = std::fs::metadata(&pb).ok();
+                crate::clipboard::ClipFile {
+                    path: p.clone(),
+                    name: pb.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    mtime: meta.and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0),
+                }
+            }).collect();
+            let entry = crate::clipboard::ClipEntry {
+                id: crate::clipboard::files_entry_id(&device, &files),
+                is_files: true,
+                files,
+                origin_device: device.clone(),
+                last_device: device,
+                ..Default::default()
+            };
+            (entry, "direct".to_string())
+        }
     };
     let self_device = ctx.state.self_device_id().unwrap_or_default();
     match render_plan(&entry, &self_device) {
         RenderPlan::Fail { reason } => {
             ctx.pending_deferred = None;
-            tracing::warn!(id = %entry_id, reason = %reason, "延迟渲染决策失败,渲染空表");
+            tracing::warn!(id = %entry_label, reason = %reason, "延迟渲染决策失败,渲染空表");
             crate::notify::notify_one("超级剪切板", &format!("粘贴拉取失败:{reason}"));
             unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) }
         }
@@ -1008,14 +1077,14 @@ fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
             let paths = match render::execute_local_render(&plan) {
                 Ok(paths) => {
                     tracing::info!(
-                        id = %entry_id,
+                        id = %entry_label,
                         n = paths.len(),
                         "本机条目渲染完成,真 HDROP 已投递(粘贴端从本机路径取件)"
                     );
                     paths
                 }
                 Err(reason) => {
-                    tracing::warn!(id = %entry_id, reason = %reason, "本机渲染失败,渲染空表");
+                    tracing::warn!(id = %entry_label, reason = %reason, "本机渲染失败,渲染空表");
                     crate::notify::notify_one("超级剪切板", &format!("粘贴拉取失败:{reason}"));
                     Vec::new()
                 }
@@ -1027,7 +1096,7 @@ fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
                 // WM_RENDERALLFORMATS(属主窗销毁前补渲染,仅泵收尾路径
                 // 可达):进程将亡,不开窗口流程,静默空表;槽状态随泵线
                 // 程消亡,无需记账。
-                tracing::debug!(id = %entry_id, "延迟渲染收尾补渲染:远端不开窗口流程,空表");
+                tracing::debug!(id = %entry_label, "延迟渲染收尾补渲染:远端不开窗口流程,空表");
                 return unsafe {
                     set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[]))
                 };
@@ -1035,7 +1104,7 @@ fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
             // 远端:粘贴传输窗口流程(R3 用户钦定)。槽先消费(一窗一
             // 「复制」;后续渲染请求/剪切板翻动不重弹)。
             ctx.pending_deferred = None;
-            remote_window_flow(ctx, &entry_id, &device)
+            remote_window_flow(ctx, &entry.id, &device)
         }
     }
 }

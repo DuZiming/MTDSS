@@ -1109,6 +1109,18 @@ pub async fn clipboard_delete(state: State<'_, DaemonBridge>, id: String) -> Res
     rpc(&state, "clipboard.delete", json!({ "id": id }), RPC_TIMEOUT).await
 }
 
+/// `clipboard_arm_shell {device, paths}` → {ok}(R4d:Synshu Ctrl+C **只挂壳
+/// 不记条**——用户钦定 Synshu 复制不进超级剪切板;透传 daemon
+/// clipboard.arm_shell,文件信息直进 pending 槽)。
+#[tauri::command]
+pub async fn clipboard_arm_shell(
+    state: State<'_, DaemonBridge>,
+    device: String,
+    paths: Vec<String>,
+) -> Result<Value, String> {
+    rpc(&state, "clipboard.arm_shell", json!({ "device": device, "paths": paths }), RPC_TIMEOUT).await
+}
+
 /// `clipboard_note_copy {device, paths}` → {ok}(clipboard.note_copy 透传:
 /// in-Synshu Ctrl+C 显式记条 + 挂延迟渲染壳——Synshu→Explorer 粘贴的
 /// 接线面,R4c 补)。

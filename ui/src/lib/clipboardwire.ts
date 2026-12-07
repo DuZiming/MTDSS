@@ -227,6 +227,12 @@ export interface TransferPolicy {
 /// `clipboard.note_copy {device, paths}` → {ok:true}(in-Synshu Ctrl+C 显式
 /// 记条 + 挂延迟渲染壳——Synshu→Explorer 粘贴的接线面,R4c 补)。
 /// device = 文件路径坐标系设备(self = 本机);paths = 绝对路径表。
+/// `clipboard.arm_shell {device, paths}` -> {ok}(R4d:Synshu Ctrl+C **只挂壳
+/// 不记条**——用户钦定 Synshu 复制不进超级剪切板;文件信息直进 pending 槽)。
+export async function armShell(device: string, paths: string[]): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_arm_shell", { device, paths });
+}
+
 export async function noteCopy(device: string, paths: string[]): Promise<{ ok: boolean }> {
   return invoke<{ ok: boolean }>("clipboard_note_copy", { device, paths });
 }

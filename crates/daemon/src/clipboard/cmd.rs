@@ -46,6 +46,10 @@ pub(crate) const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
 pub(crate) enum ClipCmd {
     SetText(String),
     SetDeferredFiles { entry_id: String },
+    /// R4d:Synshu 内部 Ctrl=C 直接挂壳(不创建 store 条目——用户钦定
+    /// Synshu 复制不进超级剪切板;文件信息直存 pending 槽,渲染/传输
+    /// 窗口从槽取料不经 store)。
+    ArmShellDirect { device: String, paths: Vec<String> },
     Listen { on: bool },
 }
 
