@@ -183,6 +183,7 @@ import {
 import { loadTheme, nextTheme, saveTheme, type ThemeId } from "./lib/theme";
 import {
   clipboardPageRequested,
+  noteCopy,
   onClipboardTransferRequested,
   openClipboardWindow,
   openTransferWindow,
@@ -2054,6 +2055,11 @@ export default function App() {
       const entries = rows.filter((r) => selection.has(r.path));
       if (entries.length === 0) return;
       setClip({ device: cur.device, entries, cut });
+      // R4c:in-Synshu Ctrl=C → 同步记条 + 挂延迟渲染壳(Synshu→Explorer
+      // 粘贴接线,fire-and-forget——内部剪贴板语义不动,失败仅丢壳不拦
+      // 内部粘贴)。
+      const paths = entries.map((e) => e.path);
+      void noteCopy(cur.device, paths).catch(() => {});
     },
     [nav.current, selection, rows],
   );
@@ -2394,6 +2400,9 @@ export default function App() {
         return;
       }
       setClip({ device: groups[0].device, entries: groups[0].entries, cut });
+      // R4c:快捷目录面同接线
+      const fpaths = groups[0].entries.map((e: FsEntry) => e.path);
+      void noteCopy(groups[0].device, fpaths).catch(() => {});
     },
     [nav.current, pushToast, t],
   );

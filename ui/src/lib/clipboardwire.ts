@@ -224,6 +224,13 @@ export interface TransferPolicy {
 
 /// `clipboard.transfer_claim {entry_id}` → [`TransferClaim`]。文字条目/
 /// 未知 id = 业务错(code 1,调用方呈现)。
+/// `clipboard.note_copy {device, paths}` → {ok:true}(in-Synshu Ctrl+C 显式
+/// 记条 + 挂延迟渲染壳——Synshu→Explorer 粘贴的接线面,R4c 补)。
+/// device = 文件路径坐标系设备(self = 本机);paths = 绝对路径表。
+export async function noteCopy(device: string, paths: string[]): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_note_copy", { device, paths });
+}
+
 export async function transferClaim(entryId: string): Promise<TransferClaim> {
   return invoke<TransferClaim>("clipboard_transfer_claim", { entryId });
 }

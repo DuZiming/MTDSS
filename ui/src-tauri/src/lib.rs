@@ -289,6 +289,7 @@ pub fn run() {
             ipc_bridge::clipboard_make_newest,
             ipc_bridge::clipboard_copy,
             ipc_bridge::clipboard_delete,
+            ipc_bridge::clipboard_note_copy,
             ipc_bridge::clipboard_capture_get,
             ipc_bridge::clipboard_capture_set,
             ipc_bridge::clipboard_sync_get,

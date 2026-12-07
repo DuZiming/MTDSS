@@ -1109,6 +1109,19 @@ pub async fn clipboard_delete(state: State<'_, DaemonBridge>, id: String) -> Res
     rpc(&state, "clipboard.delete", json!({ "id": id }), RPC_TIMEOUT).await
 }
 
+/// `clipboard_note_copy {device, paths}` → {ok}(clipboard.note_copy 透传:
+/// in-Synshu Ctrl+C 显式记条 + 挂延迟渲染壳——Synshu→Explorer 粘贴的
+/// 接线面,R4c 补)。
+#[tauri::command]
+pub async fn clipboard_note_copy(
+    state: State<'_, DaemonBridge>,
+    device: String,
+    paths: Vec<String>,
+) -> Result<Value, String> {
+    rpc(&state, "clipboard.note_copy", json!({ "device": device, "paths": paths }), RPC_TIMEOUT)
+        .await
+}
+
 /// `clipboard_capture_get {}` → {enabled}(clipboard.capture_get 透传:
 /// settings 权威,R1 默认开)。
 #[tauri::command]
