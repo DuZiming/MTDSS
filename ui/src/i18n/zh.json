@@ -107,6 +107,20 @@
     "copyFailed": "复制失败",
     "newestFailed": "设为最新失败"
   },
+  "clipxfer": {
+    "targetLabel": "粘贴到",
+    "noTarget": "无法确定粘贴目标",
+    "noTargetHint": "未能在前台定位目标文件夹,请回到目标文件夹重新粘贴",
+    "close": "关闭",
+    "openFolder": "打开文件夹",
+    "prepare": "正在准备…",
+    "done": "传输完成",
+    "failedLabel": "传输失败",
+    "startFailed": "传输启动失败",
+    "scanFailed": "无法读取目标文件夹",
+    "claimFailed": "无法获取条目内容",
+    "metaLine": "来自 {{origin}} · {{count}} 项 · 共 {{size}}"
+  },
   "devices": {
     "column": {
       "name": "名称",

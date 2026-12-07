@@ -7,6 +7,7 @@
 - 版本:1.6.0;范围=**Windows 桌面端**;移动端(安卓/iOS)与位图条目=后续增量(用户 2026-12-04 钦定:先实测 PC 效果再排)
 - **R1 修订(2026-12-05,用户重裁定,本文相应条目已就地改写)**:双开关模型——自动捕获默认 **ON**(取代 §1#12 原默认关裁定)+ 自动同步系统剪切板(新增,默认 OFF、边沿触发、本地捕获豁免);动作拆分 复制(copy,仅写系统剪切板)/ 设为最新(make_newest,原「确定」改名,不再写系统剪切板);OFF 模式「导入系统剪切板」钮摘除。
 - **R3 修订(2026-12-07,用户钦定,§4 渲染/粘贴小节与 §8 验收线 2/3 已就地改写)**:远端条目粘贴改**粘贴传输窗口模型**——渲染秒答(本机即时/远端有界 ≤5s 唤起等待后恒回空 HDROP),真件下载归窗口经 `clipboard.transfer_start` 直落目标目录(一次复制一窗、关窗=取消、冲突 skip/overwrite 窗口面收口);clip-cache 拉取链(看门狗/缓存快路径)退役,clip-cache 降级为遗留清理面;目标目录三层探测无选择器退路。UI 面(窗口本体/冲突收口交互)落 R3b。
+- **R3b 修订(2026-12-07,R3b 落码,§5 增粘贴传输小窗小节)**:§5 末补「粘贴传输小窗」条目——窗口本体/挂载 ack/目标目录转交/重名预扫对话/四态/关窗即取消的 UI 面;§4 的 daemon 面不变。
 
 ## 0. 定位
 
@@ -81,6 +82,7 @@
 - **动作语义(R1 拆分,取代原「确定」单钮)**:「复制」=仅写系统剪切板(文字 SetText / 文件延迟渲染壳),零 store 变更零同步零事件,列表顺序不动;「设为最新」=置顶(翻 last_device/last_copied_ms,跨端同步)但**不写系统剪切板**——写入面 = 复制钮(手动)与自动同步引擎(开关开时 newest 变更边沿自动写,§1#12)
 - 标题栏 ⚙=剪切板双开关(daemon settings 持久,§1#12 R1:自动捕获默认 **ON** 无首启提示、自动同步默认 **OFF** 边沿触发;与托盘 设置▸超级剪切板 同一权威);~~常驻「导入系统剪切板」钮~~(**R1 摘除**,§4)
 - IPC:`clipboard.list/filter`、`clipboard.copy(id)`、`clipboard.make_newest(id)`(R1 改名自 confirm)、`clipboard.delete(id)`、`clipboard.capture_get/set`、`clipboard.sync_get/set`(R1 新增);事件 `event.clipboard_changed` 推增量
+- **粘贴传输小窗(R3b,§4 远端渲染臂的窗口本体)**:独立小窗 ≈440×520(label `clipboard-transfer`,transfer.html 独立页,原生窗框;单例复用——在场即置前,空闲态自听换单、忙态仅聚焦不接)。路由镜像 `--clipboard-page` 全套:daemon 渲染臂拉起 ui.exe `--clipboard-transfer <entry_id>` → 冷启动标记(`take_clipboard_transfer_request`)/暖启单实例转发(`daemon://open-clipboard-transfer`,entry_id 载荷)→ 主窗消费开窗(小窗自听补位)。目标目录经启动进程落盘转交(`{home}/ui-clip-transfer-<id>.txt`,读走即焚——环境变量不跨单实例进程边界,argv 按 §4 裁定不携目录);`!error` 哨兵/转交缺席 = 「无法确定粘贴目标」错误态 + 关闭钮,无选择器退路。挂载**首 RPC 恒为 `clipboard.transfer_window_ack`**(先于一切其他工作,解 §4 ≤5s 有界等待);随后 `transfer_claim` 渲染只读目标目录 + 文件清单(名/大小/懒缩略,复用既有 clipboard.thumb 会话缓存),来源设备显示名+项数+总量一行。**重名预扫**:`list` device="self" 直调本机目标目录,名字比对(主窗冲突预扫同口径);零冲突直发 `transfer_start`(无对话),有冲突弹重名对话(跳过/覆盖逐条 + 全部跳过/全部覆盖批量,四键语义与主窗 ConflictDialog 同词面同纯函数 lib/conflict;取消 = 放弃本次即关窗)。四态:传输中(进度条+速度+文件计数,既有传输事件流按 job_id 过滤,取消钮)/完成(✓+「打开文件夹」plugin-opener)/作业失败(原因+「重试」同参重发 transfer_start)/起步业务错如源离线未登录(原因+关闭)。**关窗即取消**(用户钦定,无确认层):Esc/X/取消钮在作业活跃(含 transfer_start 在途的起步竞态)时先 `transfer.cancel` 再销毁,终态后为普通关闭。
 - 空态/引导文案、组件切分留 plan
 
 ## 6. 与既有面的耦合

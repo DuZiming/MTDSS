@@ -950,6 +950,94 @@ pub async fn close_clipboard_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// ---------- 粘贴传输小窗(V4-2 R3b;daemon WM_RENDERFORMAT 远端臂唤起) ----------
+
+/// 粘贴传输小窗 label(WebviewWindow 唯一标签;单例复用判定键;capabilities
+/// default.json windows 数组同步点名,event.listen/窗口权限才可达)。
+const CLIP_TRANSFER_WINDOW_LABEL: &str = "clipboard-transfer";
+
+/// 粘贴传输小窗入口页 URL(进程 nonce 防陈缓存,clipboard_page_url 同款
+/// 防线:WebView2 对入口 html 的启发式缓存,升级后旧 html+旧 hash JS 可
+/// 整体命中——每进程一枚 nonce,入口 URL 变即缓存必 miss)。
+fn transfer_page_url() -> String {
+    use std::sync::OnceLock;
+    static NONCE: OnceLock<String> = OnceLock::new();
+    let n = NONCE.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+            .to_string()
+    });
+    format!("transfer.html?v={n}")
+}
+
+/// `open_clipboard_transfer_window {entry_id}`(R3b):粘贴传输小窗——
+/// 单例复用:窗在场即 unminimize+show+set_focus 置前(新单由小窗自身的
+/// `daemon://open-clipboard-transfer` 自听接手:空闲态换单、忙态仅聚焦,
+/// 窗口内语义自裁);缺席才运行时创建(可见起步,popout.rs 同款已证路径;
+/// 440×520)。entry_id 经 initialization_script 注入
+/// `window.__MTDSS_TRANSFER_BOOT__`(popout.rs boot 载荷同缝;webview 每
+/// 次加载先于页面脚本执行,取走式消费不落 localStorage)。入参形状在
+/// crate 根已校验过一次,此处再门一道(defense in depth:argv 面不可信,
+/// id 进 boot 注入串前必须过形)。
+#[tauri::command]
+pub async fn open_clipboard_transfer_window(
+    app: AppHandle,
+    entry_id: String,
+) -> Result<(), String> {
+    if !crate::clip_entry_id_valid(&entry_id) {
+        return Err(format!("entry_id 形不合法: {entry_id}"));
+    }
+    if let Some(w) = app.get_webview_window(CLIP_TRANSFER_WINDOW_LABEL) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let boot_js = format!(
+        "window.__MTDSS_TRANSFER_BOOT__ = {};",
+        serde_json::json!({ "entry_id": entry_id })
+    );
+    use tauri::webview::WebviewWindowBuilder;
+    use tauri::WebviewUrl;
+    WebviewWindowBuilder::new(
+        &app,
+        CLIP_TRANSFER_WINDOW_LABEL,
+        WebviewUrl::App(transfer_page_url().into()),
+    )
+    .title("粘贴传输")
+    .inner_size(440.0, 520.0)
+    .visible(true)
+    .initialization_script(boot_js)
+    .build()
+    .map_err(|e| format!("创建粘贴传输窗口失败: {e}"))?;
+    Ok(())
+}
+
+/// `take_clipboard_transfer_target {entry_id}` → Option<String>(R3b):
+/// 读走即焚的目标目录转交 stash(写侧 = daemon 拉起的带参 ui 进程,见
+/// crate 根 `boot_clipboard_transfer`;读侧 = 小窗挂载面)。读失败/文件
+/// 缺席/形不合法恒 None——调用方(小窗)按哨兵同款「无法确定粘贴目标」
+/// 错误态收口(daemon 侧 ack 恒回 ok,渲染臂不悬挂)。
+#[tauri::command]
+pub async fn take_clipboard_transfer_target(entry_id: String) -> Result<Option<String>, String> {
+    let Some(path) = crate::clip_transfer_stash_path(&entry_id) else {
+        return Ok(None);
+    };
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    // 读走即焚(消费一次;陈旧遗留 = 上次未开窗的滞留,焚后自净)。
+    let _ = std::fs::remove_file(&path);
+    let target = content.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(target.to_string()))
+}
+
 /// `clipboard_list {tab,filter,q,offset,limit}` → {entries,total}(
 /// clipboard.list 透传;本地 store 读,通用超时。缺省填充在 TS 侧
 /// clipboardwire.ts clipListParams 装配,桥面全参透传不整形)。
@@ -1062,6 +1150,71 @@ pub async fn clipboard_sync_set(
         &state,
         "clipboard.sync_set",
         json!({ "enabled": enabled }),
+        RPC_TIMEOUT,
+    )
+    .await
+}
+
+// ---------- 粘贴传输小窗 RPC 面(V4-2 R3b;daemon clipboard.transfer_* 三臂透传) ----------
+
+/// `clipboard_transfer_claim {entry_id}` → claim 投影(R3b):文件清单/
+/// 总量/来源名/缩略图数(clipboard.transfer_claim 透传;本地 store 读,
+/// 通用超时)。文字条目/未知 id = 业务错原样上抛(小窗按错误态呈现)。
+#[tauri::command]
+pub async fn clipboard_transfer_claim(
+    state: State<'_, DaemonBridge>,
+    entry_id: String,
+) -> Result<Value, String> {
+    rpc(
+        &state,
+        "clipboard.transfer_claim",
+        json!({ "entry_id": entry_id }),
+        RPC_TIMEOUT,
+    )
+    .await
+}
+
+/// `clipboard_transfer_start {entry_id,target_dir,skip?,overwrite?}` →
+/// {job_id}(R3b):既有 download 作业直落目标目录
+/// (clipboard.transfer_start 透传;起始同步校验快、驱动在 daemon 后台,
+/// 通用超时)。skip/overwrite 为可选冲突策略名单(R3b 重名预扫裁决产
+/// 出),缺省不携键 = daemon 侧 policy 缺省。
+#[tauri::command]
+pub async fn clipboard_transfer_start(
+    state: State<'_, DaemonBridge>,
+    entry_id: String,
+    target_dir: String,
+    skip: Option<Vec<String>>,
+    overwrite: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let mut params = json!({ "entry_id": entry_id, "target_dir": target_dir });
+    if let Some(s) = skip {
+        params["skip"] = json!(s);
+    }
+    if let Some(o) = overwrite {
+        params["overwrite"] = json!(o);
+    }
+    rpc(
+        &state,
+        "clipboard.transfer_start",
+        params,
+        RPC_TIMEOUT,
+    )
+    .await
+}
+
+/// `clipboard_transfer_window_ack {entry_id}` → {ok:true}(R3b 挂载首
+/// RPC):clipboard.transfer_window_ack 透传,恰配在场武装槽才引爆渲染
+/// 臂的有界等待;恒 ok 无错误面(daemon 侧语义)。
+#[tauri::command]
+pub async fn clipboard_transfer_window_ack(
+    state: State<'_, DaemonBridge>,
+    entry_id: String,
+) -> Result<Value, String> {
+    rpc(
+        &state,
+        "clipboard.transfer_window_ack",
+        json!({ "entry_id": entry_id }),
         RPC_TIMEOUT,
     )
     .await

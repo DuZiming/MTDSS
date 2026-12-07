@@ -51,10 +51,11 @@ const THUMB_CACHE_CAP = 400;
 /// 缓存(模块级,key=`${id}:${index}`):值 = dataURL 的在途/已决 Promise。
 /// **同步入缓**——并发调用共享同一 Promise,天然去重;**失败即出缓**
 /// (catch 内 delete):瞬时 daemon 抖动不毒化格位,后续渲染重试,成功
-/// 才长驻(缩略图按 (id,index) 不可变,成功缓存无失效面)。
+/// 才长驻(缩略图按 (id,index) 不可变,成功缓存无失效面)。export 仅面
+/// 扩(粘贴传输小窗 R3b 文件行懒缩略复用同一会话缓存,零行为改动)。
 const thumbCache = new Map<string, Promise<string | null>>();
 
-function fetchThumb(id: string, index: number): Promise<string | null> {
+export function fetchThumb(id: string, index: number): Promise<string | null> {
   const key = `${id}:${index}`;
   const hit = thumbCache.get(key);
   if (hit != null) return hit;

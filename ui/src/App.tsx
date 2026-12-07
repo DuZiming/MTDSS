@@ -183,8 +183,11 @@ import {
 import { loadTheme, nextTheme, saveTheme, type ThemeId } from "./lib/theme";
 import {
   clipboardPageRequested,
+  onClipboardTransferRequested,
   openClipboardWindow,
+  openTransferWindow,
   takeClipboardPageRequest,
+  takeClipboardTransferRequest,
 } from "./lib/clipboardwire";
 import {
   INBOX_SENTINEL,
@@ -814,6 +817,22 @@ export default function App() {
     };
   }, []);
 
+  /// 冷启动 `--clipboard-transfer <entry_id>` 路由标记(V4-2 R3b,镜像
+  /// 上款,载荷 = entry_id):daemon 粘贴渲染臂拉起 ui.exe 带参(无既有
+  /// 实例转发)时 Rust 侧置位,挂载后拉取消费(取走即清)→ 开粘贴传输
+  /// 小窗(单例置前;目标目录由小窗经 stash 转交自取)。
+  useEffect(() => {
+    let stale = false;
+    void takeClipboardTransferRequest()
+      .then((id) => {
+        if (id != null && !stale) void openTransferWindow(id).catch(() => {});
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, []);
+
   /// 更新页挂载对账(Task 15):拉一次 update.state——UI 启动前已发生、
   /// 无新事件可推的状态翻转(冷启动时 daemon 已检得新版)由此补齐。
   useEffect(() => {
@@ -912,6 +931,10 @@ export default function App() {
       // ui.exe --clipboard-page → 单实例回调转发本事件 → 开剪切板独立窗
       // (单例置前;窗已开即聚焦)。
       clipboardPageRequested(() => void openClipboardWindow().catch(() => {})),
+      // 粘贴传输小窗打开路由(V4-2 R3b):daemon 粘贴渲染臂拉起 ui.exe
+      // --clipboard-transfer <id> → 单实例回调转发本事件(entry_id 载荷)
+      // → 开粘贴传输小窗(单例置前;窗已开由小窗自听接单)。
+      onClipboardTransferRequested((id) => void openTransferWindow(id).catch(() => {})),
     ];
     return () => {
       void Promise.all(unlisteners).then((uns) => uns.forEach((u) => u()));

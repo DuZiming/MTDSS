@@ -20,6 +20,13 @@
 /// 事件面:daemon://clipboard_changed(daemon event.clipboard_changed 经
 /// 桥转发,{ids} 增量)、daemon://open-clipboard(单实例回调转发,镜像
 /// daemon://open-update;热键 Alt+Shift+V → ui.exe --clipboard-page)。
+///
+/// **R3b 粘贴传输小窗面**(daemon WM_RENDERFORMAT 远端臂唤起,api.rs
+/// transfer_claim/transfer_start/transfer_window_ack 三臂的透传包装 +
+/// daemon://open-clipboard-transfer 路由事件(带 entry_id 载荷)+ 冷启动
+/// 标记/目标目录转交两取走口 + openTransferWindow 开窗):窗口挂载即
+/// ack(解 daemon ≤5s 有界等待)→ claim 渲染 → transfer_start 直落目标
+/// 目录;`!error` 哨兵 = 「无法确定粘贴目标」错误态(无退路)。
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -182,6 +189,104 @@ export async function openClipboardWindow(): Promise<void> {
 /// 关闭超级剪切板独立窗(页面 Esc/X 收口;窗 label 定点,仅剪切板页调)。
 export async function closeClipboardWindow(): Promise<void> {
   return invoke<void>("close_clipboard_window", undefined);
+}
+
+// ---------- 粘贴传输小窗(V4-2 R3b:daemon WM_RENDERFORMAT 远端臂唤起) ----------
+
+/// 目标目录探测失败哨兵(daemon uilaunch::CLIP_TARGET_ERROR 的 TS 镜像,
+/// 逐字对齐;`MTDSS_CLIP_TARGET` 载荷等值 = 「无法确定粘贴目标」错误态,
+/// 无选择器退路,用户钦定)。
+export const CLIP_TARGET_ERROR = "!error";
+
+/// 粘贴传输小窗打开路由事件窗口名(单实例回调转发,镜像
+/// daemon://open-clipboard;daemon 粘贴渲染臂拉起 ui.exe
+/// `--clipboard-transfer <entry_id>`)。
+export const EV_OPEN_CLIPBOARD_TRANSFER = "daemon://open-clipboard-transfer";
+
+/// `clipboard.transfer_claim {entry_id}` 响应(daemon api.rs 投影逐字:
+/// 文件清单/总量/来源设备与显示名/缩略图数;truncated_total 仅截断条目
+/// 携带)。缩略图另经既有 getThumb 懒取。
+export interface TransferClaim {
+  files: WireEntryFile[];
+  total_size: number;
+  truncated_total?: number;
+  origin_device: string;
+  origin_name: string;
+  thumbs_n: number;
+}
+
+/// 传输启动冲突策略(skip/overwrite 名单;判定键 = 条目名,与 ctrl 面
+/// policy_key(目标目录,名)同口径——窗口预扫产出)。空表 = 无冲突直发。
+export interface TransferPolicy {
+  skip: string[];
+  overwrite: string[];
+}
+
+/// `clipboard.transfer_claim {entry_id}` → [`TransferClaim`]。文字条目/
+/// 未知 id = 业务错(code 1,调用方呈现)。
+export async function transferClaim(entryId: string): Promise<TransferClaim> {
+  return invoke<TransferClaim>("clipboard_transfer_claim", { entry_id: entryId });
+}
+
+/// `clipboard.transfer_start {entry_id,target_dir,skip?,overwrite?}` →
+/// {job_id}(既有 download 作业直落目标目录;策略仅在名单非空时携键,
+/// 缺键 = daemon 侧 policy 缺省)。源离线等错误在作业面随传输事件呈现,
+/// 同步业务错(dir 非法/条目面)直接抛出。
+export async function transferStart(
+  entryId: string,
+  targetDir: string,
+  policy?: TransferPolicy,
+): Promise<{ job_id: string }> {
+  const params: Record<string, unknown> = {
+    entry_id: entryId,
+    target_dir: targetDir,
+  };
+  if (policy != null) {
+    params.skip = policy.skip;
+    params.overwrite = policy.overwrite;
+  }
+  return invoke<{ job_id: string }>("clipboard_transfer_start", params);
+}
+
+/// `clipboard.transfer_window_ack {entry_id}` → {ok:true}(挂载首 RPC,
+/// 解 daemon 渲染臂 ≤5s 有界等待;恒 ok 无错误面)。
+export async function transferWindowAck(entryId: string): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_transfer_window_ack", { entry_id: entryId });
+}
+
+/// 订阅粘贴传输小窗打开路由事件(镜像 clipboardPageRequested):daemon
+/// 渲染臂拉起 ui.exe `--clipboard-transfer <id>` → 单实例回调转发本事件
+/// (payload {entry_id}),主窗前端据此调 openTransferWindow();小窗自身
+/// 也监听(主窗缺席时的自听补位 + 空闲窗换单)。
+export function onClipboardTransferRequested(
+  cb: (entryId: string) => void,
+): Promise<UnlistenFn> {
+  return listen<{ entry_id: string }>(EV_OPEN_CLIPBOARD_TRANSFER, (e) =>
+    cb(e.payload.entry_id),
+  );
+}
+
+/// 取走冷启动 `--clipboard-transfer` 路由标记(镜像
+/// takeClipboardPageRequest;载荷 = entry_id):ui.exe 直接带参启动(无
+/// 既有实例转发)时 Rust 侧置位;取走即清,幂等。主窗前端挂载时拉一次,
+/// 有载荷即开粘贴传输小窗。
+export async function takeClipboardTransferRequest(): Promise<string | null> {
+  return invoke<string | null>("take_clipboard_transfer_request", undefined);
+}
+
+/// 取走 `--clipboard-transfer <entry_id>` 唤起单落盘的目标目录转交载荷
+/// (daemon spawn 进程写 `MTDSS_CLIP_TARGET` 值,读走即焚;读失败/缺席 =
+/// null,调用方按哨兵同款错误态收口——环境变量不跨单实例进程边界,暖启
+/// 转发面靠本缝把目标目录送进窗口进程)。
+export async function takeClipboardTransferTarget(entryId: string): Promise<string | null> {
+  return invoke<string | null>("take_clipboard_transfer_target", { entry_id: entryId });
+}
+
+/// 开/置前粘贴传输小窗(R3b):单例复用(在场即置前,新单由小窗自听
+/// 接),缺席运行时创建(boot 注入 entry_id,initialization_script)。主窗
+/// 路由监听与冷启动标记消费共用此入口。
+export async function openTransferWindow(entryId: string): Promise<void> {
+  return invoke<void>("open_clipboard_transfer_window", { entry_id: entryId });
 }
 
 // ---------- 变更静默窗合并 ----------
