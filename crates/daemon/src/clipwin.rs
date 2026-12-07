@@ -541,8 +541,44 @@ fn dispatch_cmd(cmd: ClipCmd) {
                 }
             },
             ClipCmd::ArmShellDirect { device, paths } => {
-                // R4d:Synshu Ctrl=C 直接挂壳(零 store 条目;与
-                // SetDeferredFiles 同一 claim FFI,仅槽载荷形态不同)。
+                // R4d:Synshu Ctrl=C 直接挂壳(零 store 条目)。
+                // **本机文件绕过延迟渲染(R4e 现场修)**:路径就在本机盘上,
+                // 无需延迟——直写真实 HDROP(EmptyClipboard → SetClipboardData
+                // 带真字节)。延迟渲染壳的根本缺陷:剪贴板管理器(向日葵/
+                // ToDesk 等)在壳挂上瞬间即来读取,触发 WM_RENDERFORMAT,
+                // 意图过滤正确拒绝后管理器可能清掉/覆写剪贴板=壳丢失,
+                // 真粘贴落空。真实 HDROP 无此面:数据已在剪贴板上,任何
+                // 读取者(Explorer/向日葵)都拿到真文件列表,粘贴即得。
+                // 远端文件保留延迟渲染(文件不在本机,无法直写;走传输小窗)。
+                let self_dev = ctx.state.self_device_id().unwrap_or_default();
+                if device == self_dev {
+                    // 本机:直写真实 HDROP(存在性过滤 → 空=toast)
+                    let pb: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                    let existing: Vec<PathBuf> = pb.iter()
+                        .filter(|p| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
+                        .cloned().collect();
+                    if existing.is_empty() {
+                        tracing::warn!(device = %device, "本机直写 HDROP:路径全部缺席,跳过");
+                        return;
+                    }
+                    let bytes = build_hdrop_bytes(&existing);
+                    match unsafe { write_real_hdrop(ctx.hwnd, &bytes) } {
+                        RealHdropOutcome::Written(seq) => {
+                            tracing::info!(
+                                n = existing.len(),
+                                "本机文件真实 HDROP 已写入(绕过延迟渲染,粘贴即得)"
+                            );
+                            ctx.pending_deferred = None; // 真实数据,无壳
+                            ctx.self_writes.remember(seq);
+                        }
+                        RealHdropOutcome::Failed(msg) => {
+                            ctx.pending_deferred = None;
+                            tracing::warn!(msg, "本机真实 HDROP 写入失败");
+                        }
+                    }
+                    return;
+                }
+                // 远端:延迟渲染 + 传输小窗(文件不在本机)
                 match unsafe { claim_deferred_files(ctx.hwnd) } {
                     ClaimOutcome::Claimed(seq) => {
                         tracing::debug!(
@@ -564,6 +600,37 @@ fn dispatch_cmd(cmd: ClipCmd) {
                 }
             }
             ClipCmd::SetDeferredFiles { entry_id } => {
+                // **本机条目旁路(R4e)**:origin==self 的条目,文件路径在
+                // 本机盘上——直写真实 HDROP(同 ArmShellDirect 旁路;
+                // 延迟渲染在剪贴板管理器环境下的固有权衡,见该臂注)。
+                // 远端条目保留延迟渲染(传输小窗流)。
+                if let Some(entry) = ctx.state.clipboard().get(&entry_id) {
+                    let self_dev = ctx.state.self_device_id().unwrap_or_default();
+                    if entry.origin_device == self_dev && entry.is_files {
+                        let existing: Vec<PathBuf> = entry.files.iter()
+                            .map(|f| PathBuf::from(&f.path))
+                            .filter(|p| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
+                            .collect();
+                        if !existing.is_empty() {
+                            let bytes = build_hdrop_bytes(&existing);
+                            match unsafe { write_real_hdrop(ctx.hwnd, &bytes) } {
+                                RealHdropOutcome::Written(seq) => {
+                                    tracing::info!(
+                                        id = %entry_id,
+                                        n = existing.len(),
+                                        "本机条目真实 HDROP 已写入(复制按钮,绕过延迟渲染)"
+                                    );
+                                    ctx.pending_deferred = None;
+                                    ctx.self_writes.remember(seq);
+                                    return;
+                                }
+                                RealHdropOutcome::Failed(msg) => {
+                                    tracing::warn!(id = %entry_id, msg, "本机条目真实 HDROP 写入失败,回落延迟");
+                                }
+                            }
+                        }
+                    }
+                }
                 match unsafe { claim_deferred_files(ctx.hwnd) } {
                     ClaimOutcome::Claimed(seq) => {
                         tracing::debug!(id = %entry_id, "剪切板确认:文件延迟渲染壳已挂");
@@ -894,6 +961,43 @@ enum ClaimOutcome {
 ///
 /// # Safety
 /// win32 剪贴板写 FFI;仅泵线程调用(`hwnd` = 泵窗句柄)。
+/// 真实 HDROP 写入结果(R4e 本机旁路)。
+enum RealHdropOutcome {
+    Written(u32),
+    Failed(String),
+}
+
+/// 直写真实 CF_HDROP 字节到系统剪贴板(R4e 本机文件旁路)。
+unsafe fn write_real_hdrop(hwnd: HWND, bytes: &[u8]) -> RealHdropOutcome {
+    if !open_clipboard_with_retry(hwnd) {
+        return RealHdropOutcome::Failed("OpenClipboard failed".into());
+    }
+    EmptyClipboard();
+    let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if h.is_null() {
+        CloseClipboard();
+        return RealHdropOutcome::Failed("GlobalAlloc failed".into());
+    }
+    let p = GlobalLock(h);
+    if p.is_null() {
+        GlobalFree(h);
+        CloseClipboard();
+        return RealHdropOutcome::Failed("GlobalLock failed".into());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+    GlobalUnlock(h);
+    let ok = !SetClipboardData(CF_HDROP as u32, h).is_null();
+    if !ok {
+        GlobalFree(h);
+    }
+    CloseClipboard();
+    if ok {
+        RealHdropOutcome::Written(GetClipboardSequenceNumber())
+    } else {
+        RealHdropOutcome::Failed("SetClipboardData failed".into())
+    }
+}
+
 unsafe fn claim_deferred_files(hwnd: HWND) -> ClaimOutcome {
     if !open_clipboard_with_retry(hwnd) {
         return ClaimOutcome::FailedPreEmpty;
