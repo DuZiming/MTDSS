@@ -67,6 +67,13 @@ class ContractGoldenTest {
         "clipboard.sync_set",
         "clipboard.thumb",
         "clipboard.thumb.missing",
+        "clipboard.transfer_claim",
+        "clipboard.transfer_claim.text",
+        "clipboard.transfer_claim.missing",
+        "clipboard.transfer_start",
+        "clipboard.transfer_start.dir_invalid",
+        "clipboard.transfer_start.text",
+        "clipboard.transfer_window_ack",
     )
 
     /** android 变体 golden(T6 平台投影:status 收件箱哨兵 / set_recv_dir 拒绝)。 */

@@ -46,6 +46,13 @@ final class ContractGoldenTests: XCTestCase {
         "clipboard.sync_set",
         "clipboard.thumb",
         "clipboard.thumb.missing",
+        "clipboard.transfer_claim",
+        "clipboard.transfer_claim.text",
+        "clipboard.transfer_claim.missing",
+        "clipboard.transfer_start",
+        "clipboard.transfer_start.dir_invalid",
+        "clipboard.transfer_start.text",
+        "clipboard.transfer_window_ack",
     ]
 
     /// 平台变体 golden(T6 安卓收件箱哨兵投影;iOS 收件箱 = App Documents 绝对
