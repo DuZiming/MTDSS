@@ -526,6 +526,9 @@ async fn sync_switch_defaults_off_and_persists_across_restart() {
 ///   = dir 非法先于登录);非法目录 → 业务错「dir 非法」;文字条目 →
 ///   业务错;未知 id → 业务错;参数校验 -32602;
 /// - transfer_window_ack:恒 `{ok:true}`(槽空 = 无观察面空转)。
+/// 平台无关绝对路径常量(transfer_start 校验面只看绝对形态,不触盘)。
+const ABS_DEST: &str = if cfg!(windows) { "C:\\dest" } else { "/tmp/mtdss-v4p2-dest" };
+
 #[tokio::test]
 async fn transfer_window_arms_claim_start_ack() {
     let home = tempfile::tempdir().unwrap();
@@ -586,7 +589,7 @@ async fn transfer_window_arms_claim_start_ack() {
     let e = call(
         &c,
         "clipboard.transfer_start",
-        json!({ "entry_id": text_id, "target_dir": "C:\\dest" }),
+        json!({ "entry_id": text_id, "target_dir": ABS_DEST }),
     )
     .await
     .unwrap_err();
@@ -596,7 +599,7 @@ async fn transfer_window_arms_claim_start_ack() {
     let e = call(
         &c,
         "clipboard.transfer_start",
-        json!({ "entry_id": "不存在的 id", "target_dir": "C:\\dest" }),
+        json!({ "entry_id": "不存在的 id", "target_dir": ABS_DEST }),
     )
     .await
     .unwrap_err();
@@ -605,7 +608,7 @@ async fn transfer_window_arms_claim_start_ack() {
     let e = call(
         &c,
         "clipboard.transfer_start",
-        json!({ "entry_id": file_id, "target_dir": "C:\\dest" }),
+        json!({ "entry_id": file_id, "target_dir": ABS_DEST }),
     )
     .await
     .unwrap_err();
