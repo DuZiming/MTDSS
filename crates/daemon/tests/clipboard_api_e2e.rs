@@ -526,7 +526,7 @@ async fn sync_switch_defaults_off_and_persists_across_restart() {
 ///   = dir 非法先于登录);非法目录 → 业务错「dir 非法」;文字条目 →
 ///   业务错;未知 id → 业务错;参数校验 -32602;
 /// - transfer_window_ack:恒 `{ok:true}`(槽空 = 无观察面空转)。
-/// 平台无关绝对路径常量(transfer_start 校验面只看绝对形态,不触盘)。
+// 平台无关绝对路径常量(transfer_start 校验面只看绝对形态,不触盘)。
 const ABS_DEST: &str = if cfg!(windows) { "C:\\dest" } else { "/tmp/mtdss-v4p2-dest" };
 
 #[tokio::test]
