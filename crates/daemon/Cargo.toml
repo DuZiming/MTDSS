@@ -76,6 +76,13 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_UI_Shell",
+    # 粘贴目标目录探测(V4-2 R3):GetForegroundWindow/GetClassNameW/
+    # GetWindowTextW(WindowsAndMessaging)+ ShellWindows COM 枚举的
+    # VARIANT 面(Ole/Variant;IShellWindows::Item 的 cfg 门)+ 既有
+    # IShellItemImageFactory 的 Com/Shells。
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
 ] }
 # V4-2 T8 capture 缩略图预算面:JPEG 解码+重编码(Shell q90 产物与远端
 # 字节超 64 KiB 帽时的步降收口;仅 jpeg 特性,免默认全家桶)。V4-1

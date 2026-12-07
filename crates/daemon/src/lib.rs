@@ -1079,14 +1079,14 @@ impl Daemon {
             .collect()
     }
 
-    /// 延迟渲染拉取直驱(测试直驱面,V4-2 T10 e2e):条目定位 → 渲染决策
-    /// (render_plan,origin_device 指向)→ 执行(execute_pull:Local
-    /// 过滤 / Pull 缓存快路径+下载看门狗)整链转发——**与 clipwin 泵臂同
-    /// 体**(泵线程经运行时句柄 block_on 驱动同一 async 面;本缝不经消息
-    /// 窗/Explorer,决策与拉取核心窗口无关的钉死形态由此证明)。返回落盘
-    /// 路径表(Pull = clip-cache/<id>/ 下文件名路径,Local = 原路径),失败
-    /// 携原因文案(条目已不在/源离线/超时等,e2e 断言文案用)。不进 RPC
-    /// 契约。
+    /// 延迟渲染决策/本机装配直驱(测试直驱面,V4-2 T10 e2e;R3 收窄):
+    /// 条目定位 → 渲染决策(render_plan,origin_device 指向)→ 执行
+    /// (execute_local_render:Local 存在性过滤装配;**RemoteWindow 恒
+    /// Err**「窗口接管」——R3 粘贴传输窗口模型,渲染面零下载零落盘,真
+    /// 件下载归窗口经 clipboard.transfer_start 直落目标目录;决策与装配
+    /// 核心窗口无关的钉死形态仍由本缝成立)。Local = 原路径表,失败携
+    /// 原因文案(条目已不在/本机文件已不在/窗口接管等,e2e 断言文案用)。
+    /// 不进 RPC 契约。
     #[doc(hidden)]
     pub async fn clipboard_render_execute(&self, entry_id: &str) -> Result<Vec<PathBuf>, String> {
         let entry = self
@@ -1095,12 +1095,8 @@ impl Daemon {
             .get(entry_id)
             .ok_or_else(|| "条目已不在".to_string())?;
         let self_device = self.state.self_device_id().unwrap_or_default();
-        let plan = crate::clipboard::render_plan(
-            &entry,
-            &self_device,
-            &self.state.home().join(crate::clipboard::CLIP_CACHE_DIRNAME),
-        );
-        crate::clipboard::render::execute_pull(&self.state, &plan).await
+        let plan = crate::clipboard::render_plan(&entry, &self_device);
+        crate::clipboard::render::execute_local_render(&plan)
     }
 
     /// 打洞失败记忆:armed 在册直读(测试直驱面,V3-6 T9 回切编舞的同步

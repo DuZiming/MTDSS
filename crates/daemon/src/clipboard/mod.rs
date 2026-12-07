@@ -34,11 +34,18 @@ pub(crate) mod cmd;
 /// 图拉取,语义见 [`capture`]。消费面已齐(T9 clipwin 的 build_*;T10
 /// note_copy 臂的 remote_thumbs/build_files_entry_with_thumbs)——豁免摘除。
 pub(crate) mod capture;
-/// 延迟渲染决策与拉取执行核心(V4-2 T10):决策纯函数 render_plan、
-/// CF_HDROP 字节装配 build_hdrop_bytes、计划执行 execute_pull(缓存快
-/// 路径 + 下载看门狗),语义见 [`render`]。消费面 = clipwin 泵臂
-/// (WM_RENDERFORMAT)与 lib.rs doc(hidden) 直驱缝(e2e)。
+/// 延迟渲染决策与本机装配核心(V4-2 T10;R3 收窄):决策纯函数
+/// render_plan、本机执行 execute_local_render(Local 过滤 / RemoteWindow
+/// 拒绝)、CF_HDROP 字节装配 build_hdrop_bytes,语义见 [`render`]。消费
+/// 面 = clipwin 泵臂(WM_RENDERFORMAT)与 lib.rs doc(hidden) 直驱缝
+/// (e2e)。R3 退役面:clip-cache 下载链(看门狗/缓存快路径)——远端
+/// 渲染归粘贴传输窗口,渲染面零下载零落盘。
 pub(crate) mod render;
+/// 粘贴目标目录探测(V4-2 R3):远端渲染唤起传输窗口前的三层探测
+/// (ShellWindows 枚举 / Explorer 标题兜底 / 桌面已知文件夹),纯缝
+/// 全平台可测、FFI 面仅 Windows,语义见 [`paste_target`]。消费面 =
+/// clipwin 泵臂。
+pub(crate) mod paste_target;
 /// 自动同步系统剪切板引擎(V4-2 R1 重裁定):newest 边沿触发 + 来源豁免
 /// (远端推送/make-newest 写,本地捕获/本机变更只入账),语义见
 /// [`autosync`]。
@@ -65,10 +72,10 @@ pub(crate) use cmd::{emit_changed, ClipCmd, CLIP_CMD_CAP};
 // 已接线(R1 api copy 臂 + autosync 引擎):写命令装配单点。
 pub(crate) use cmd::write_cmd_for;
 
-// 已接线(T10 clipwin 泵臂 + lib.rs doc(hidden) 直驱缝):延迟渲染决策/
-// 装配/缓存根名三面(execute_pull 经 render 模块路径直调——签名含
-// Arc<DaemonState>,经模块路径消歧)。
-pub(crate) use render::{render_plan, CLIP_CACHE_DIRNAME};
+// 已接线(T10 clipwin 泵臂 + lib.rs doc(hidden) 直驱缝):延迟渲染决策面
+// (R3:CLIP_CACHE_DIRNAME 随缓存拉取链退役摘除——cache 遗留清理面归
+// store 的私有常量;execute_local_render 消费面走 render 模块路径直调)。
+pub(crate) use render::render_plan;
 /// HDROP 装配的再导出:唯一消费面=clipwin 与 windows 门内 e2e(非 Windows
 /// 再导出即 unused import——CI clippy 1.100 -D warnings 实红;随门走)。
 #[cfg(windows)]

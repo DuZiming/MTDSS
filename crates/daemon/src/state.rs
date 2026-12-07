@@ -184,6 +184,14 @@ pub(crate) struct DaemonState {
     /// 二次 take 即 None)。领走前命令照常缓冲,接线瞬间不丢。
     clip_cmd_rx_slot:
         std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<crate::clipboard::ClipCmd>>>,
+    /// 粘贴传输窗口 ack 单槽(V4-2 R3):WM_RENDERFORMAT 远端臂武装
+    /// `(entry_id, oneshot::Sender)` 后有界等待,`clipboard.transfer_
+    /// window_ack` api 臂恰配 entry_id 才引爆。arm 即置换(新渲染顶掉
+    /// 旧槽——迟到的旧窗口 ack 因 entry_id 不配落空),无显式超时清扫
+    /// (泵臂超时后 rx 弃置,迟到 ack 的 send 落空无观察面;下一 arm
+    /// 重置槽)。见 [`Self::clip_transfer_ack_arm`]。
+    clip_transfer_ack:
+        std::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>>,
     /// 更新服务(M4b Task 11):update.* RPC 的执行体与后台检查循环的状态。
     /// Windows = 真服务;非 Windows 单元占位(见 [`UpdateSvc`])。配置由
     /// Daemon::start 装配(生产 env 推导 / 测试注入),此处只持句柄。
@@ -326,6 +334,7 @@ impl DaemonState {
             clipboard_old_peer_fault: AtomicBool::new(false),
             clip_cmd_tx,
             clip_cmd_rx_slot: std::sync::Mutex::new(Some(clip_cmd_rx)),
+            clip_transfer_ack: std::sync::Mutex::new(None),
             update,
             guard: RwLock::new(Arc::new(RootGuard::new(authorized_roots))),
             photo,
@@ -598,6 +607,46 @@ impl DaemonState {
         &self,
     ) -> Option<tokio::sync::mpsc::Receiver<crate::clipboard::ClipCmd>> {
         self.clip_cmd_rx_slot.lock().unwrap().take()
+    }
+
+    /// 武装粘贴传输窗口 ack 等待(V4-2 R3;消费面 = clipwin 泵臂,仅
+    /// Windows):WM_RENDERFORMAT 远端臂在唤起 ui 前调,拿接收端后
+    /// block_on 有界等待;槽是**替换式**——新渲染武装即顶掉旧槽,迟到的
+    /// 旧窗口 ack 因 entry_id 不配落空(见 [`Self::clip_transfer_ack_
+    /// resolve`])。超时臂走 [`Self::clip_transfer_ack_disarm`] 显式拆槽。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn clip_transfer_ack_arm(&self, entry_id: &str) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.clip_transfer_ack.lock().unwrap() = Some((entry_id.to_string(), tx));
+        rx
+    }
+
+    /// 解除 ack 等待(`clipboard.transfer_window_ack` api 臂):entry_id
+    /// 恰配才引爆 oneshot(真窗口的 ack);不配(陈旧窗口迟到 ack)或槽
+    /// 空即 false。调用方不区分——ack RPC 恒 `{ok:true}`,不配只是无观察
+    /// 面的空转(泵臂有自己的超时收口,迟到的 ack 没有额外语义)。
+    pub(crate) fn clip_transfer_ack_resolve(&self, entry_id: &str) -> bool {
+        let mut slot = self.clip_transfer_ack.lock().unwrap();
+        let matched = slot.as_ref().map(|(id, _)| id == entry_id).unwrap_or(false);
+        if matched {
+            let (_, tx) = slot.take().expect("恰配分支槽必在");
+            // rx 已弃置(超时臂先走)时 send Err:ack 无观察面,静默
+            let _ = tx.send(());
+        }
+        matched
+    }
+
+    /// 超时拆槽(V4-2 R3;消费面 = clipwin 泵臂):泵臂等 ack 超时后调
+    /// ——entry_id 恰配才拆(不拆新渲染的武装,并发纪律与 resolve 同一
+    /// 判配面),弃置 sender(迟到 ack 的 send 落空)。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn clip_transfer_ack_disarm(&self, entry_id: &str) -> bool {
+        let mut slot = self.clip_transfer_ack.lock().unwrap();
+        let matched = slot.as_ref().map(|(id, _)| id == entry_id).unwrap_or(false);
+        if matched {
+            *slot = None;
+        }
+        matched
     }
 
     /// 尝试获取发送互斥;占用返回 None(send RPC 据此立即回 code 2,不排队)。

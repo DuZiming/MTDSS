@@ -1,6 +1,7 @@
-//! Windows 剪切板消息窗(V4-2 T9 消息窗本体 + T10 延迟渲染真体):
-//! WM_CLIPBOARDUPDATE 自动捕获 + seq 防回声 + Alt+Shift+V 热键 +
-//! CF_HDROP 延迟渲染(WM_RENDERFORMAT 决策/拉取/HDROP 装配)。
+//! Windows 剪切板消息窗(V4-2 T9 消息窗本体 + T10 延迟渲染真体;R3
+//! 粘贴传输窗口模型):WM_CLIPBOARDUPDATE 自动捕获 + seq 防回声 +
+//! Alt+Shift+V 热键 + CF_HDROP 延迟渲染(WM_RENDERFORMAT 决策:本机
+//! 秒答装配 / 远端唤起传输窗口 + 有界 ack 等待)。
 //!
 //! ## 线程模型(tray.rs 同款形态)
 //!
@@ -8,13 +9,15 @@
 //! 父,不进屏幕布局)、挂监听与热键,再进 `MsgWaitForMultipleObjectsEx`
 //! 泵循环——有消息立即泵干,无消息 ~150ms 超时让出;空档轮询命令缝
 //! (T7 [`ClipCmd`] 接收端,`state.clip_cmd_take` 恰一次领走)。**全部
-//! 阻塞 FFI 只在本线程**(OpenClipboard 的短重试、GetClipboardData 对
-//! 他进程延迟渲染的等待),daemon 异步面零阻塞;与运行时的桥接只有
-//! [`notify_changed`](变更通知三连经 `Handle::spawn` 投回 daemon 运行时
-//! ——`broadcast_mutation` 内部 `tokio::spawn` 需上下文,泵线程没有,
-//! 见该函数注)。线程存活期 = daemon 进程存活期:泵等待有 150ms 上界,
-//! 不可能挂死收尾;无 quit 触发面(Task 9 无退出菜单挂钩),进程退出
-//! 由 OS 连带回收消息队列与热键。
+//! 阻塞 FFI 只在本线程**(OpenClipboard 的递增退避重试 ~1.1s 上界
+//! [R3 捕获加固]、GetClipboardData 对他进程延迟渲染的等待、远端渲染臂
+//! 的传输窗口 ack 有界等待 ≤5s [R3]),daemon 异步面零阻塞;与运行时
+//! 的桥接只有 [`notify_changed`](变更通知三连经 `Handle::spawn` 投回
+//! daemon 运行时——`broadcast_mutation` 内部 `tokio::spawn` 需上下文,
+//! 泵线程没有,见该函数注)与远端臂的 ack block_on(同一句柄,有界)。
+//! 线程存活期 = daemon 进程存活期:泵等待有 150ms 上界,不可能挂死收
+//! 尾;无 quit 触发面(Task 9 无退出菜单挂钩),进程退出由 OS 连带回收
+//! 消息队列与热键。
 //!
 //! ## 捕获语义(WM_CLIPBOARDUPDATE)
 //!
@@ -68,25 +71,36 @@
 //! (记事本 Ctrl+V 见文字);②SetDeferredFiles 后 Explorer Ctrl+V 触发
 //! 本窗 WM_RENDERFORMAT(断点/日志证投递面——本不变量成立的直接证据)。
 //!
-//! ## 延迟渲染壳(Task 10 已挂真渲染体)
+//! ## 延迟渲染壳(R3 粘贴传输窗口模型)
 //!
 //! SetDeferredFiles:OpenClipboard(本窗 owner,见所有权不变量节)→
 //! EmptyClipboard → `SetClipboardData(CF_HDROP, null)` = **延迟渲染声明**
 //! (本窗成剪贴板属主,不携任何字节),entry_id 收进 `pending_deferred`
 //! 单槽(重复声明整槽置换,陈旧 id 不滞留)。他进程 GetClipboardData(
 //! CF_HDROP)时系统对本窗发 WM_RENDERFORMAT → [`render_deferred_files`]:
-//! 按 entry_id 读 store 条目走 clipboard::render 决策核心——本机条目直读
-//! 路径装配,远端条目向 origin_device 经下载引擎拉到 `{home}/clip-cache/`
-//! (看门狗 10 分钟内收口,泵线程 block_on 桥接 daemon 运行时),成功装
-//! DROPFILES 宽表 GlobalAlloc 投递;失败/超时渲染空 HDROP + `notify_one`
-//! toast(条目缺席/拉取失败/超时,用户可感知)。**槽不消费**:同壳多次
-//! 渲染请求经缓存快路径幂等(重复粘贴零重拉),槽生命周期归写臂。两消
-//! 息开合纪律不同:WM_RENDERFORMAT 剪贴板已隐式打开直 Set;
-//! WM_RENDERALLFORMATS(窗销毁前补渲染)须自行 Open/Close,纪律面归
-//! [`set_hdrop_on_clipboard`]。SET 后的 seq 同样入自写表(声明式写也触发
-//! 回声事件)。写入前若是文件壳在场又被 SetText 清场(EmptyClipboard),
-//! pending 槽同步清空——壳没了 id 不滞留(渲染臂对缺席条目的空表 + toast
-//! 口径兜住幽灵 id)。
+//! 按 entry_id 读 store 条目走 clipboard::render 决策核心——
+//! - **本机条目**(origin_device = 自己):直读路径装配真 HDROP,即时
+//!   秒答;槽**保留**(同壳多次渲染幂等,重复粘贴零成本,Explorer 逐
+//!   格式查询各得真表);
+//! - **远端条目**(R3 用户钦定的粘贴传输窗口模型):**渲染面零下载
+//!   零落盘**——先 daemon 侧三层探测粘贴目标目录([`crate::clipboard::
+//!   paste_target`],watchdog 线程 800ms 硬预算;失败 = 无退路,`!error`
+//!   哨兵交窗口自退)→ 武装 ack 槽 → uilaunch 拉起 ui
+//!   `--clipboard-transfer <entry_id>`(目标目录经 `MTDSS_CLIP_TARGET`
+//!   环境变量携带)→ **有界 ≤5s 等 `clipboard.transfer_window_ack`** →
+//!   恒回**空 HDROP**(Explorer 粘贴零文件、不悬挂)。真件下载由窗口
+//!   驱动:`clipboard.transfer_start` 直落目标目录(既有下载引擎,冲突
+//!   skip/overwrite 窗口面收口),窗口关 = transfer.cancel。**槽在远端
+//!   臂消费**(一窗一「复制」;后续渲染请求/剪切板翻动不重弹——第二次
+//!   WM_RENDERFORMAT 槽空静默空表)。超时/唤起失败 = 空表 + toast
+//!   「粘贴传输窗口唤起失败」。
+//! - 两消息开合纪律不同:WM_RENDERFORMAT 剪贴板已隐式打开直 Set;
+//!   WM_RENDERALLFORMATS(窗销毁前补渲染)须自行 Open/Close,纪律面归
+//!   [`set_hdrop_on_clipboard`];远端条目遇补渲染不开窗口流程(泵收尾
+//!   路径,静默空表)。SET 后的 seq 同样入自写表(声明式写也触发回声
+//!   事件)。写入前若是文件壳在场又被 SetText 清场(EmptyClipboard),
+//!   pending 槽同步清空——壳没了 id 不滞留(渲染臂对缺席条目的空表 +
+//!   toast 口径兜住幽灵 id)。
 //!
 //! ## 启动门(与托盘同门)
 //!
@@ -114,10 +128,12 @@ use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::Receiver;
 
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Foundation::{
     GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
@@ -143,8 +159,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use crate::clipboard::capture::{build_files_entry, build_text_entry};
 use crate::clipboard::cmd::{emit_changed, ClipCmd};
-use crate::clipboard::render;
-use crate::clipboard::{build_hdrop_bytes, render_plan, ClipEntry, CLIP_CACHE_DIRNAME};
+use crate::clipboard::paste_target;
+use crate::clipboard::render::{self, RenderPlan};
+use crate::clipboard::{build_hdrop_bytes, render_plan, ClipEntry};
 use crate::state::DaemonState;
 
 /// 自写 seq 记录容量:最近 16 次写(人手速确认事件,16 深度远超任何
@@ -154,10 +171,19 @@ const SELF_WRITES_CAP: usize = 16;
 /// 热键 id(RegisterHotKey/WM_HOTKEY 的 wparam 配对面)。
 const HOTKEY_ID: i32 = 1;
 
-/// OpenClipboard 带重试次数与间隔(ipc_bridge clipboard_imp 同款节奏:
-/// 剪贴板被他进程短暂持有是常态,Excel 等渲染嗅探可挡几十毫秒)。
-const OPEN_ATTEMPTS: usize = 5;
-const OPEN_RETRY_MS: u64 = 15;
+/// OpenClipboard 带重试次数与递增退避(R3 捕获加固:原 5×15ms ≈ 60ms
+/// 对远程桌面/多进程剪切板争持不够——升级 10 次尝试 + 递增间隙共约
+/// 1.1s 总窗,抗剪贴板被他进程长持(Excel 渲染嗅探/远程会话同步)的
+/// 慢占;写路径同一入口,最坏失败耗时 ~1.1s,泵线程有界)。间隙表
+/// 线性递增,总和钉在 ~1s 量级(单测钉面)。
+const OPEN_ATTEMPTS: usize = 10;
+const OPEN_BACKOFF_MS: [u64; OPEN_ATTEMPTS - 1] =
+    [25, 50, 75, 100, 125, 150, 175, 200, 225];
+
+/// 传输窗口 ack 有界等待(R3 钉死 ≤5s):暖启 ui 的 ack ~100-300ms,
+/// 冷启 1-3s;5s 上界兜住慢盘冷启,超时 = 唤起失败口径(空 HDROP +
+/// toast),渲染面永不悬挂。
+const RENDER_ACK_WAIT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // 纯函数缝(单测直驱;无 FFI)
@@ -326,6 +352,19 @@ fn clipwin_thread(
     mut rx: Receiver<ClipCmd>,
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
+    // 泵线程一次性 COM STA(R3):消息窗线程的规范套间形态——渲染应答
+    // 的 shell 面与将来任何泵内线程 COM 需求都在 STA 一致套间内。粘贴
+    // 目标探测的重 COM 面(ShellWindows 枚举)在 paste_target 的
+    // watchdog 线程内自闭合(挂死 shell 不拖泵,见该模块注),本初始化
+    // 是泵线程套间一致性的兜底。失败(RPC_E_CHANGED_MODE 等)仅 debug
+    // 留痕不拦启动;进程存活期线程不做配对 Uninit(线程常驻到进程退场,
+    // 套间随进程回收)。
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if com_hr.is_ok() {
+        tracing::debug!("剪切板泵线程 COM STA 初始化完成");
+    } else {
+        tracing::debug!(hr = com_hr.0, "剪切板泵线程 COM 初始化未成功(不拦启动)");
+    }
     // 上下文先入 thread-local(hwnd 占位):窗创建期早期消息(WM_NCCREATE/
     // WM_CREATE)经 Some-臂走默认过程;hwnd 建成后回填。capture/热键都要
     // 到 hwnd 之后才可能发生,占位窗无拦截面。
@@ -822,24 +861,24 @@ unsafe fn claim_deferred_files(hwnd: HWND) -> ClaimOutcome {
     }
 }
 
-/// OpenClipboard 带短重试(节奏见常量注):全部失败返回 false(放弃 =
-/// 本轮无可捕获/写入失败留痕,不放大)。`owner` = 打开者窗口:**写路径
-/// 传本泵窗 hwnd、读路径传 null**(所有权不变量,模块注)——写路径
-/// EmptyClipboard 后属主 = 本窗,SetClipboardData 才有效,WM_RENDERFORMAT
-/// 等属主消息才有投递面;读路径无所有权语义,null 直通。
+/// OpenClipboard 带重试(节奏见常量注:10 次尝试 + 递增退避 ~1.1s,
+/// R3 捕获加固):全部失败返回 false(放弃 = 本轮无可捕获/写入失败
+/// 留痕,不放大)。`owner` = 打开者窗口:**写路径传本泵窗 hwnd、读路径
+/// 传 null**(所有权不变量,模块注)——写路径 EmptyClipboard 后属主 =
+/// 本窗,SetClipboardData 才有效,WM_RENDERFORMAT 等属主消息才有投递
+/// 面;读路径无所有权语义,null 直通。
 ///
 /// # Safety
 /// win32 剪贴板 FFI;仅泵线程调用。
 unsafe fn open_clipboard_with_retry(owner: HWND) -> bool {
-    for attempt in 0..OPEN_ATTEMPTS {
+    // 尝试-间隙交替(间隙表 N-1 个 ↔ 尝试数 N:末次失败不再睡眠)
+    for backoff_ms in OPEN_BACKOFF_MS {
         if OpenClipboard(owner) != 0 {
             return true;
         }
-        if attempt + 1 < OPEN_ATTEMPTS {
-            std::thread::sleep(std::time::Duration::from_millis(OPEN_RETRY_MS));
-        }
+        std::thread::sleep(Duration::from_millis(backoff_ms));
     }
-    false
+    OpenClipboard(owner) != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -896,76 +935,152 @@ fn handle_message(ctx: &mut PumpCtx, msg: u32, wparam: WPARAM) -> Option<LRESULT
     if msg == WM_RENDERALLFORMATS
         || (msg == WM_RENDERFORMAT && wparam == u32::from(CF_HDROP) as usize)
     {
-        // 延迟渲染真体(Task 10):按 pending_deferred 的 entry_id 走
-        // render.rs 决策/执行核心(本机直读 / 远端下载 + 看门狗),成功
-        // 装 HDROP 投递;失败渲染空表 + toast,恒回 0(win32 约定:处理
-        // 即回 0,成败以 SetClipboardData 是否发生为准)。两消息的剪贴板
-        // 开合纪律不同(WM_RENDERFORMAT 剪贴板已隐式打开,**不得**再
-        // OpenClipboard;WM_RENDERALLFORMATS 须自行 Open/Close),纪律面
-        // 归 [`set_hdrop_on_clipboard`] 的 open_first 参。
+        // 延迟渲染真体(R3):按 pending_deferred 的 entry_id 走 render.rs
+        // 决策核心——本机直读装配 / 远端粘贴传输窗口流程(有界 ack 等待,
+        // 恒空表);失败渲染空表 + toast,恒回 0(win32 约定:处理即回 0,
+        // 成败以 SetClipboardData 是否发生为准)。两消息的剪贴板开合纪律
+        // 不同(WM_RENDERFORMAT 剪贴板已隐式打开,**不得**再 OpenClipboard;
+        // WM_RENDERALLFORMATS 须自行 Open/Close),纪律面归
+        // [`set_hdrop_on_clipboard`] 的 open_first 参。
         return Some(render_deferred_files(ctx, msg == WM_RENDERALLFORMATS));
     }
     None
 }
 
-/// 延迟渲染体(Task 10):壳条目定位 → render.rs 决策 → 看门狗内执行 →
-/// HDROP 投递。**剪贴板线程亲和**:本函数只在泵线程被 wndproc 回调到达
-/// (渲染应答必须在属主窗线程 SetClipboardData,T9 所有权不变量的投递
-/// 面);异步拉取经 PumpCtx 的 daemon 运行时句柄 block_on 桥接(render
-/// 模块注,多线程运行时句柄可自外部线程 block_on)。
+/// 延迟渲染体(R3 粘贴传输窗口模型):壳条目定位 → render.rs 决策 →
+/// 按臂分派。**剪贴板线程亲和**:本函数只在泵线程被 wndproc 回调到达
+/// (渲染应答必须在属主窗线程 SetClipboardData);远端臂的 ack 等待经
+/// PumpCtx 的 daemon 运行时句柄 block_on(多线程运行时句柄可自外部线程
+/// block_on,T9 通知桥同句柄),本机臂纯同步零桥接(R3:下载链退役)。
 ///
-/// 失败口径(全部渲染**空 HDROP**——对端粘贴得零文件而非悬挂/坏句柄,
-/// 恒回 0):
-/// - 槽空(无可渲染壳):静默空表(T9 过渡态口径延续,无用户动作在途
-///   不 toast);
-/// - 条目已不在(store 缺失):空表 + toast「条目已不在」;
-/// - 决策 Fail / 执行失败 / 超看门狗:空表 + toast「粘贴拉取失败:<原因>」。
-///
-/// **槽不消费**:渲染成功后保留 pending_deferred——同一次壳声明可多次
-/// 触发 WM_RENDERFORMAT(Explorer 逐格式查询),重渲染经缓存快路径
-/// (render::cache_hit)幂等;槽的生命周期归写臂(SetText/SetDeferred
-/// 清场置换,Task 9 记账语义)。
+/// 口径(失败/远端全部渲染**空 HDROP**——对端粘贴得零文件而非悬挂/坏
+/// 句柄,恒回 0):
+/// - 槽空(无壳或远端臂已消费):静默空表(单窗口模型的常态重入,
+///   无用户动作在途不 toast);
+/// - 条目已不在(store 缺席):空表 + toast「条目已不在」,槽消费;
+/// - 决策 Fail(壳条目破损):空表 + toast「粘贴拉取失败:<原因>」,槽消费;
+/// - 本机条目:存在性过滤装配真表;全缺空表 + toast;槽**保留**(同壳
+///   重复渲染幂等,Explorer 逐格式查询各得真表,重复粘贴零成本);
+/// - 远端条目(R3):粘贴传输窗口流程([`remote_window_flow`]),槽
+///   **消费**(一窗一「复制」)。
 fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
     let Some(entry_id) = ctx.pending_deferred.clone() else {
         return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
     };
     let Some(entry) = ctx.state.clipboard().get(&entry_id) else {
+        // 条目已不在:槽消费(陈旧 id 不滞留)+ toast
+        ctx.pending_deferred = None;
         tracing::warn!(id = %entry_id, "延迟渲染:条目已不在,渲染空表");
         crate::notify::notify_one("超级剪切板", "粘贴拉取失败:条目已不在");
         return unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) };
     };
     let self_device = ctx.state.self_device_id().unwrap_or_default();
-    let cache_root = ctx.state.home().join(CLIP_CACHE_DIRNAME);
-    let plan = render_plan(&entry, &self_device, &cache_root);
-    // 执行(异步桥接,看门狗在 execute_pull 的 Pull 臂内收口,泵线程最坏
-    // 10 分钟解锁)。catch_unwind 吞执行面 panic(运行时收尾瞬窗 timer
-    // panic 等,notify_changed 同款纪律):泵线程不带 panic 溅 stderr,
-    // 失败照走空表 + toast。
-    let state = Arc::clone(&ctx.state);
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ctx.rt.block_on(render::execute_pull(&state, &plan))
-    }));
-    let paths = match outcome {
-        Ok(Ok(paths)) => paths,
-        Ok(Err(reason)) => {
-            tracing::warn!(id = %entry_id, reason = %reason, "延迟渲染失败,渲染空表");
+    match render_plan(&entry, &self_device) {
+        RenderPlan::Fail { reason } => {
+            ctx.pending_deferred = None;
+            tracing::warn!(id = %entry_id, reason = %reason, "延迟渲染决策失败,渲染空表");
             crate::notify::notify_one("超级剪切板", &format!("粘贴拉取失败:{reason}"));
-            Vec::new()
+            unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[])) }
+        }
+        RenderPlan::Local { paths } => {
+            // 本机条目:直读装配(存在性过滤),即时秒答(R3:零 block_on
+            // ——本机臂纯盘面)。槽保留(同壳重复渲染幂等,模块注)。
+            let plan = RenderPlan::Local { paths };
+            let paths = match render::execute_local_render(&plan) {
+                Ok(paths) => {
+                    tracing::info!(
+                        id = %entry_id,
+                        n = paths.len(),
+                        "本机条目渲染完成,真 HDROP 已投递(粘贴端从本机路径取件)"
+                    );
+                    paths
+                }
+                Err(reason) => {
+                    tracing::warn!(id = %entry_id, reason = %reason, "本机渲染失败,渲染空表");
+                    crate::notify::notify_one("超级剪切板", &format!("粘贴拉取失败:{reason}"));
+                    Vec::new()
+                }
+            };
+            unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&paths)) }
+        }
+        RenderPlan::RemoteWindow { device } => {
+            if render_all {
+                // WM_RENDERALLFORMATS(属主窗销毁前补渲染,仅泵收尾路径
+                // 可达):进程将亡,不开窗口流程,静默空表;槽状态随泵线
+                // 程消亡,无需记账。
+                tracing::debug!(id = %entry_id, "延迟渲染收尾补渲染:远端不开窗口流程,空表");
+                return unsafe {
+                    set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[]))
+                };
+            }
+            // 远端:粘贴传输窗口流程(R3 用户钦定)。槽先消费(一窗一
+            // 「复制」;后续渲染请求/剪切板翻动不重弹)。
+            ctx.pending_deferred = None;
+            remote_window_flow(ctx, &entry_id, &device)
+        }
+    }
+}
+
+/// 粘贴传输窗口流程(R3,远端渲染臂;恒回空 HDROP):目标目录三层探测
+/// (daemon 侧,渲染前)→ 武装 ack 槽 → uilaunch 唤起 ui
+/// `--clipboard-transfer <entry_id>`(目标目录经 `MTDSS_CLIP_TARGET`
+/// 环境变量)→ 有界 ≤5s 等 `clipboard.transfer_window_ack` → 收口。
+///
+/// 顺序纪律:**先武装后唤起**——warm ui 的 ack 可能快于泵臂的下一步,
+/// 先 arm 才不丢竞速 ack(resolve 恰配 entry_id 才引爆)。spawn 失败
+/// (守卫拦截/ui 缺席)即拆槽收口:没有进程会来 ack,等待是纯悬挂。
+/// 超时同口径:拆槽(迟到 ack 落空)+ toast。真件下载归窗口(经
+/// `clipboard.transfer_start` 直落目标目录),渲染面零下载零落盘。
+fn remote_window_flow(ctx: &mut PumpCtx, entry_id: &str, device: &str) -> LRESULT {
+    tracing::info!(id = %entry_id, device, "远端渲染:粘贴传输窗口流程开始(渲染面零下载)");
+    // 目标目录三层探测(watchdog 线程 800ms 硬预算;失败 = None →
+    // `!error` 哨兵,窗口显「无法确定粘贴目标」即自退,无选择器退路)
+    let target = paste_target::detect_paste_target();
+    tracing::info!(
+        id = %entry_id,
+        target = target
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| crate::uilaunch::CLIP_TARGET_ERROR.into()),
+        "目标目录探测收口"
+    );
+    // 先武装 ack 槽(顺序纪律,模块注),再唤起
+    let rx = ctx.state.clip_transfer_ack_arm(entry_id);
+    let spawned = crate::uilaunch::open_clipboard_transfer_window(entry_id, target.as_deref());
+    if !spawned {
+        // 唤起失败:拆槽收口,不等一个不可能到来的 ack
+        ctx.state.clip_transfer_ack_disarm(entry_id);
+        tracing::warn!(id = %entry_id, "传输窗口唤起失败(spawn 面)");
+        crate::notify::notify_one("超级剪切板", "粘贴传输窗口唤起失败");
+        return unsafe { set_hdrop_on_clipboard(ctx.hwnd, false, &build_hdrop_bytes(&[])) };
+    }
+    // 有界 ack 等待(≤5s;catch_unwind 吞 block_on 面运行时收尾瞬窗
+    // panic——渲染照走空表 + toast,泵线程不带 panic 溅 stderr)
+    let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.rt
+            .block_on(async { tokio::time::timeout(RENDER_ACK_WAIT, rx).await })
+    }));
+    match wait {
+        Ok(Ok(Ok(()))) => {
+            tracing::info!(id = %entry_id, "传输窗口已应答(ack),渲染空 HDROP 收口");
+        }
+        Ok(Ok(Err(_)) | Err(_)) => {
+            // 超时 / oneshot 断开(槽被旁路拆走):拆槽 + 唤起失败口径
+            ctx.state.clip_transfer_ack_disarm(entry_id);
+            tracing::warn!(id = %entry_id, "传输窗口 ack 超时/断开");
+            crate::notify::notify_one("超级剪切板", "粘贴传输窗口唤起失败");
         }
         Err(_) => {
-            tracing::warn!(id = %entry_id, "延迟渲染执行 panic(运行时收尾瞬窗?),渲染空表");
-            crate::notify::notify_one("超级剪切板", "粘贴拉取失败:渲染异常");
-            Vec::new()
+            // block_on panic(运行时收尾瞬窗):同唤起失败口径
+            ctx.state.clip_transfer_ack_disarm(entry_id);
+            tracing::warn!(id = %entry_id, "ack 等待排程 panic(运行时收尾瞬窗?)");
+            crate::notify::notify_one("超级剪切板", "粘贴传输窗口唤起失败");
         }
-    };
-    if !paths.is_empty() {
-        tracing::info!(
-            id = %entry_id,
-            n = paths.len(),
-            "延迟渲染完成,HDROP 已投递(粘贴端从本机路径取件)"
-        );
     }
-    unsafe { set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&paths)) }
+    // 渲染面恒空 HDROP(真件由窗口经 clipboard.transfer_start 直落目标
+    // 目录;Explorer 粘贴零文件、不悬挂)。WM_RENDERFORMAT 路径(render_
+    // all=false:收尾补渲染臂在调用方提前折返,不走本流程)。
+    unsafe { set_hdrop_on_clipboard(ctx.hwnd, false, &build_hdrop_bytes(&[])) }
 }
 
 /// 把 CF_HDROP 字节块挂上剪贴板(渲染应答的收口 FFI;返回值恒 0——
@@ -1017,9 +1132,30 @@ unsafe fn set_hdrop_on_clipboard(hwnd: HWND, open_first: bool, bytes: &[u8]) -> 
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{parse_hdrop_wide, should_capture, SelfWrites, SELF_WRITES_CAP};
+    use super::{parse_hdrop_wide, should_capture, SelfWrites, OPEN_ATTEMPTS, OPEN_BACKOFF_MS, SELF_WRITES_CAP};
     use std::collections::HashSet;
     use std::path::PathBuf;
+
+    /// OpenClipboard 重试节奏(R3 捕获加固钉面):间隙表长度 = 尝试数-1,
+    /// 总和钉在 ~1s 量级(900-1300ms 窗)——远程桌面争持抵抗力与写路径
+    /// 最坏失败耗时的双界。
+    #[test]
+    fn open_backoff_budget() {
+        assert_eq!(
+            OPEN_BACKOFF_MS.len(),
+            OPEN_ATTEMPTS - 1,
+            "间隙表恰配尝试数"
+        );
+        let total: u64 = OPEN_BACKOFF_MS.iter().sum();
+        assert!(
+            (900..=1300).contains(&total),
+            "退避总和 ~1s 量级,得 {total}ms"
+        );
+        // 递增性:逐项不降(升级节奏)
+        for pair in OPEN_BACKOFF_MS.windows(2) {
+            assert!(pair[0] < pair[1], "退避递增: {pair:?}");
+        }
+    }
 
     /// should_capture 四臂矩阵(brief Step 1:同 seq 丢 / 自写丢 /
     /// 开关关丢 / 新 seq 收)。

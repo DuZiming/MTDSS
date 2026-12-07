@@ -1,73 +1,45 @@
-//! 延迟渲染决策与拉取执行核心(V4-2 T10)。
+//! 渲染决策与本机装配核心(V4-2 T10;R3 粘贴传输窗口重裁定后收窄)。
 //!
-//! 模块三面,**全部与消息窗无关**(控制器钉死的可测形态:决策 + 执行不
-//! 依赖 clipwin——泵臂与 e2e 同体驱动):
-//! - [`render_plan`]:决策纯函数(条目 → 渲染计划;Review Focus 1 的决策
-//!   面),origin_device 指向不可变(spec §1#10:拉取目标 = 路径坐标系
-//!   设备,无 peer-cache 回退);
+//! R3 后模块三面,**全部与消息窗无关**(控制器钉死的可测形态:决策 +
+//! 本机装配不依赖 clipwin——泵臂与 e2e 同体驱动):
+//! - [`render_plan`]:决策纯函数(条目 → 渲染计划),origin_device 指向
+//!   不可变(spec §1#10);**远端臂 = 窗口流程**(R3:真件下载归粘贴传输
+//!   窗口的 `clipboard.transfer_start` RPC,渲染面零下载零落盘);
+//! - [`execute_local_render`]:计划执行(同步):Local 臂存在性过滤;Fail
+//!   臂携文案;RemoteWindow 臂拒绝(远端渲染不产路径表——决策面的「窗口
+//!   接管」语义在执行面显形,e2e 据此钉「渲染零下载」);
 //! - [`build_hdrop_bytes`]:CF_HDROP 字节装配纯函数(DROPFILES 头 + 双 NUL
 //!   终结宽路径表;与 clipwin 的 [`parse_hdrop_wide`] 纯缝互为往返,
-//!   roundtrip 测试钉死字节面);
-//! - [`execute_pull`]:计划执行(async):Local 臂存在性过滤 / Pull 臂缓存
-//!   快路径 + start_download + 看门狗 wait;失败臂原样上抛 reason 文案。
+//!   roundtrip 测试钉死字节面)。
 //!
-//! ## 线程桥接(clipwin 泵臂的绑定形态,控制器 pinned)
+//! ## R3 退役面(缓存拉取路径)
 //!
-//! WM_RENDERFORMAT 在**泵线程**同步处理(剪贴板线程亲和:SetClipboardData
-//! 必须在属主窗线程应答)。泵线程是纯 std 线程,异步拉取经 PumpCtx 持有的
-//! daemon 运行时句柄 `block_on` 驱动 [`execute_pull`](多线程运行时句柄可
-//! 从任意外部线程 block_on,T9 通知桥同句柄);看门狗 [`RENDER_WATCHDOG`]
-//! 在 [`execute_pull`] 的 Pull 臂内收口(`timeout` 包住 jobs wait),泵臂
-//! 最坏 10 分钟解锁——失败/超时臂渲染空 HDROP + `notify_one` toast,永不
-//! 让粘贴端悬挂。
-//!
-//! ## 幂等重贴(缓存快路径)
-//!
-//! WM_RENDERFORMAT 可对同一次壳声明多次到达(Explorer 每格式查询一次),
-//! 重渲染不得重复下载:Pull 臂先查 [`cache_hit`](dest_dir 下**全部**条目
-//! 文件名在场才命中——全量判定防半拉误判:上次下载半途而废只落了部分文
-//! 件,逐个判定会假命中,漏一即不命中照走重拉)。命中即以缓存路径直接
-//! 装配 HDROP,零网络。
-//!
-//! ## 字面量同步纪律
-//!
-//! [`CLIP_CACHE_DIRNAME`] 与 clipboard::store 的私有 `CLIP_CACHE_DIR` 是
-//! 同一目录的两处拼写(本任务文件清单钉死不改 store.rs):改一处必须同步
-//! 另一处,两处注释互指。
+//! 原「远端 → 拉到 `{home}/clip-cache/` 再 HDROP + 看门狗 10 分钟 +
+//! `cache_hit` 幂等快路径」整链退役:粘贴语义改为**唤起传输窗口**(窗口
+//! 驱动 `clipboard.transfer_start` 直落目标目录,冲突策略 skip/overwrite
+//! 在窗口面收口),渲染面**永不触盘**(远端恒回空 HDROP)。`clip-cache`
+//! 只作遗留清理(store 退役/墓碑删除照常清扫旧存量),新路径零写入。
+//! 看门狗与缓存快路径常量随臂删除——渲染秒答(本机即时 / 远端有界 ≤5s
+//! 唤起等待),不再有 10 分钟级的渲染阻塞。
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
-
-use mtdss_core::transport::intake::TransferPolicy;
+use std::path::PathBuf;
 
 use crate::clipboard::ClipEntry;
-use crate::state::DaemonState;
-
-/// clip-cache 根目录名(条目子目录 = `{home}/clip-cache/<entry_id>/`;
-/// 与 clipboard::store 私有 `CLIP_CACHE_DIR` 同一目录,字面量同步纪律见
-/// 模块注)。
-pub(crate) const CLIP_CACHE_DIRNAME: &str = "clip-cache";
-
-/// 渲染看门狗(brief 钉死 10 分钟):Pull 臂 jobs wait 的超时上界——超时
-/// 即尽力取消作业(不留僵尸下载)并携文案失败,泵臂渲染空表 + toast。
-pub(crate) const RENDER_WATCHDOG: Duration = Duration::from_secs(10 * 60);
 
 /// 渲染计划(决策纯函数产物;执行面按臂分派)。
 #[derive(Debug)]
 pub(crate) enum RenderPlan {
     /// 本机源(origin_device == 本机):条目文件路径原表。存在性**不在决策
-    /// 面复核**(决策纯函数不碰盘);执行臂过滤后装配,全缺即失败(brief
-    /// 两案取「filter + Fail」,裁定注见 [`execute_pull`] Local 臂)。
+    /// 面复核**(决策纯函数不碰盘);执行臂过滤后装配,全缺即失败。
     Local {
         paths: Vec<PathBuf>,
     },
-    /// 远端源:向 origin_device 经既有下载引擎拉到本机缓存目录
-    /// (任务卡可见进度,spec §4「拉取=download 作业」)。
-    Pull {
+    /// 远端源:R3 粘贴传输窗口流程——泵臂据臂唤起 ui
+    /// (`--clipboard-transfer`,目标目录三层探测),真件下载由窗口经
+    /// `clipboard.transfer_start` 直落目标目录;渲染面只回空 HDROP。
+    /// device 仅留痕(= origin_device,路径坐标系设备,spec §1#10)。
+    RemoteWindow {
         device: String,
-        paths: Vec<PathBuf>,
-        dest_dir: PathBuf,
     },
     /// 渲染失败(文字条目/文件表空);reason 随执行臂上抛(空表 + toast
     /// 的文案来源)。
@@ -80,10 +52,9 @@ pub(crate) enum RenderPlan {
 /// - 文字条目 / 文件表空 → Fail(无可渲染物);
 /// - origin_device == self_device → Local(全部文件路径;执行臂做存在性
 ///   过滤,plan 面不复制过滤职责);
-/// - 其余(远端)→ Pull:device = origin_device(路径坐标系,不可变),
-///   dest = cache_root/<entry.id>(cache_root = `{home}/clip-cache`,由
-///   调用方拼根,本函数只落条目子目录)。
-pub(crate) fn render_plan(entry: &ClipEntry, self_device: &str, cache_root: &Path) -> RenderPlan {
+/// - 其余(远端)→ RemoteWindow:device = origin_device(路径坐标系,
+///   不可变)——真件下载归粘贴传输窗口(R3 §4 重裁定),渲染面零拉取。
+pub(crate) fn render_plan(entry: &ClipEntry, self_device: &str) -> RenderPlan {
     // 决策面不碰盘:文字条目/空文件表在数据面即可判 Fail(理由文案随
     // 执行臂上抛,泵臂转 toast)。
     if !entry.is_files || entry.files.is_empty() {
@@ -95,29 +66,36 @@ pub(crate) fn render_plan(entry: &ClipEntry, self_device: &str, cache_root: &Pat
     if entry.origin_device == self_device {
         return RenderPlan::Local { paths };
     }
-    RenderPlan::Pull {
+    RenderPlan::RemoteWindow {
         device: entry.origin_device.clone(),
-        paths,
-        dest_dir: cache_root.join(&entry.id),
     }
 }
 
-/// 缓存快路径判定(幂等重贴,模块注):`dest_dir` 下**全部**名字都在场
-/// 且为普通文件才命中,返回按入参序拼好的落盘路径表;任一缺席/是目录/
-/// stat 失败即 None(照走重拉)。空名表恒 None(无可判定物)。
-pub(crate) fn cache_hit(dest_dir: &Path, names: &[String]) -> Option<Vec<PathBuf>> {
-    if names.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        let p = dest_dir.join(name);
-        match std::fs::metadata(&p) {
-            Ok(m) if m.is_file() => out.push(p),
-            _ => return None, // 缺席/目录/stat 失败:任一即不命中(全量判定)
+/// 计划执行(**同步**;clipwin 泵臂直调、e2e 经 lib.rs doc(hidden) 直驱
+/// 缝驱动,同体):
+/// - Fail:reason 原样上抛;
+/// - Local:存在性过滤(交出的表全指向在场文件,不产「Explorer 点开报
+///   缺失」的表项;部分缺照交在场子集,残缺可见性归 store 的文件表本身;
+///   全缺即失败文案转 toast);
+/// - RemoteWindow:恒 Err 搢「窗口接管」文案——远端渲染不产路径表(R3:
+///   真件下载归粘贴传输窗口的 `clipboard.transfer_start` 直落目标目录,
+///   本函数是「渲染面零下载零落盘」的行为证明面,e2e 据此断言)。
+pub(crate) fn execute_local_render(plan: &RenderPlan) -> Result<Vec<PathBuf>, String> {
+    match plan {
+        RenderPlan::Fail { reason } => Err(reason.clone()),
+        RenderPlan::Local { paths } => {
+            let present: Vec<PathBuf> =
+                paths.iter().filter(|p| p.is_file()).cloned().collect();
+            if present.is_empty() {
+                Err("本机文件已不在".into())
+            } else {
+                Ok(present)
+            }
+        }
+        RenderPlan::RemoteWindow { .. } => {
+            Err("远端条目由粘贴传输窗口接管(渲染面零下载)".into())
         }
     }
-    Some(out)
 }
 
 /// CF_HDROP 字节装配(DROPFILES 头 + DOUBLE_NULL_TERMINATED 宽路径表;与
@@ -127,7 +105,7 @@ pub(crate) fn cache_hit(dest_dir: &Path, names: &[String]) -> Option<Vec<PathBuf
 /// 宽表自 20 起(u16 偶对齐成立)。路径按 UTF-16 逐段 NUL 分隔,表尾双
 /// NUL 终结(末段自带的 NUL + 补一粒空段)。**空表输入 = 仅头 + 终结**
 /// (合法空 HDROP——失败臂「渲染空表」的载体:对端粘贴得零文件而非坏
-/// 句柄)。
+/// 句柄;R3 远端臂的恒定产物)。
 /// 唯一生产消费面=clipwin 延迟渲染(Windows);往返测试同门——非 Windows
 /// lib 面 dead,cfg_attr 门沿先例(移动端波实装消费时摘除)。
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -159,99 +137,11 @@ pub(crate) fn build_hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
     out
 }
 
-/// 计划执行(决策 → 落盘路径表的整链;clipwin 泵臂经 block_on 驱动、
-/// e2e 经 lib.rs doc(hidden) 直驱面驱动,同体):
-/// - Fail:reason 原样上抛;
-/// - Local:存在性过滤(brief 两案裁定:filter + 全缺 Fail——交出的
-///   HDROP 全部指向在场文件,不产「Explorer 点开报缺失」的表项;部分缺
-///   照交在场子集,残缺可见性归 store 的文件表本身);
-/// - Pull:缓存快路径(cache_hit)→ 未命中 `start_download`(默认策略
-///   空表 = 引擎按收件记录去重/续传,cut=false = 粘贴语义是复制,spec
-///   §4)→ 看门狗 [`RENDER_WATCHDOG`] 包 `jobs().wait` → done 落定后以
-///   dest_dir 下条目文件名装配路径表(全量在场复核,缺一即失败——下载
-///   引擎报 done 但文件缺席属异常,不产半表);非终态 done(failed/
-///   cancelled)携 job error 上抛;超时尽力 cancel 作业后
-///   携「拉取超时」文案上抛。
-pub(crate) async fn execute_pull(
-    state: &Arc<DaemonState>,
-    plan: &RenderPlan,
-) -> Result<Vec<PathBuf>, String> {
-    match plan {
-        RenderPlan::Fail { reason } => Err(reason.clone()),
-        RenderPlan::Local { paths } => {
-            // 存在性过滤(brief 两案裁定 filter+Fail,模块注):交出的表全
-            // 指向在场文件;部分缺照交在场子集,全缺即失败文案转 toast。
-            let present: Vec<PathBuf> =
-                paths.iter().filter(|p| p.is_file()).cloned().collect();
-            if present.is_empty() {
-                Err("本机文件已不在".into())
-            } else {
-                Ok(present)
-            }
-        }
-        RenderPlan::Pull {
-            device,
-            paths,
-            dest_dir,
-        } => {
-            // 幂等快路径(模块注):全部条目文件名在场即免重拉(重复粘贴
-            // 同壳再渲染零网络)。
-            let names: Vec<String> = paths
-                .iter()
-                .map(|p| {
-                    p.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                })
-                .collect();
-            if let Some(hit) = cache_hit(dest_dir, &names) {
-                tracing::debug!(dest = %dest_dir.display(), "延迟渲染:缓存快路径命中,免重拉");
-                return Ok(hit);
-            }
-            // 下载编排(既有引擎,任务卡可见进度):默认策略空表 = 引擎按
-            // 收件记录去重/续传(半拉重试不重传已完成段);cut=false =
-            // 粘贴语义是复制(spec §4)。
-            let policy = TransferPolicy {
-                skip: Vec::new(),
-                overwrite: Vec::new(),
-            };
-            let dir = dest_dir.to_string_lossy().into_owned();
-            let remote_paths: Vec<String> = paths
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            let job = state
-                .jobs()
-                .start_download(state, device, remote_paths, &dir, policy, false, &[])?;
-            tracing::info!(device, job = %job, dest = %dir, "延迟渲染拉取开始(下载作业已建)");
-            // 看门狗(模块注):wait 超时即尽力取消作业(不留僵尸下载与
-            // 后续快路径竞写)并携文案失败;终态非 done(failed/cancelled)
-            // 携 job error 上抛(interrupted 只是重启 load 的恢复标记,
-            // jobs.rs is_terminal_state 恒 done|failed|cancelled,活进程
-            // wait 不可达,注释不得虚指)。
-            let waited = tokio::time::timeout(RENDER_WATCHDOG, state.jobs().wait(&job)).await;
-            match waited {
-                Err(_) => {
-                    let cancelled = state.jobs().cancel(&job);
-                    tracing::warn!(job = %job, cancelled, "延迟渲染拉取超看门狗,作业已尽力取消");
-                    Err("粘贴拉取超时(10 分钟)".into())
-                }
-                Ok(Err(missing)) => Err(missing),
-                Ok(Ok(snap)) if snap.state == "done" => {
-                    cache_hit(dest_dir, &names).ok_or_else(|| {
-                        format!("下载作业报完成但缓存文件缺席: {}", dest_dir.display())
-                    })
-                }
-                Ok(Ok(snap)) => Err(snap.error.unwrap_or_else(|| format!("拉取失败({})", snap.state))),
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::clipboard::ClipFile;
+    use std::path::Path;
 
     /// 造文件条目(纯内存;path 直填,决策面无存在性语义)。
     fn file_entry(origin: &str, paths: &[&str]) -> ClipEntry {
@@ -277,13 +167,12 @@ mod tests {
         }
     }
 
-    /// ①本机条目(brief Step 1:origin==self → Local 全路径;路径顺序
-    /// 保持条目序,存在性不在决策面)。
+    /// ①本机条目(origin==self → Local 全路径;路径顺序保持条目序,存在
+    /// 性不在决策面)。
     #[test]
     fn plan_local_for_self_origin() {
         let e = file_entry("dev-a", &["C:\\a\\x.txt", "C:\\a\\y.png"]);
-        let plan = render_plan(&e, "dev-a", Path::new("/h/clip-cache"));
-        match plan {
+        match render_plan(&e, "dev-a") {
             RenderPlan::Local { paths } => {
                 assert_eq!(
                     paths,
@@ -294,69 +183,68 @@ mod tests {
         }
     }
 
-    /// ②远端条目(brief Step 1:→ Pull 且 dest = clip-cache/<entry.id>;
-    /// device = origin_device 坐标系不可变)。
+    /// ②远端条目(→ RemoteWindow 且 device = origin_device 坐标系不可变;
+    /// R3:无 dest/无缓存——决策面不再携带落盘目录)。
     #[test]
-    fn plan_pull_for_remote_origin() {
+    fn plan_remote_window_for_remote_origin() {
         let e = file_entry("dev-b", &["/src/报告.txt"]);
-        let root = Path::new("/h/clip-cache");
-        let plan = render_plan(&e, "dev-a", root);
-        match plan {
-            RenderPlan::Pull {
-                device,
-                paths,
-                dest_dir,
-            } => {
+        match render_plan(&e, "dev-a") {
+            RenderPlan::RemoteWindow { device } => {
                 assert_eq!(device, "dev-b", "device = origin_device");
-                assert_eq!(paths, vec![PathBuf::from("/src/报告.txt")]);
-                assert_eq!(dest_dir, root.join(&e.id), "dest = cache/<id>");
             }
-            other => panic!("远端条目必须 Pull,得 {other:?}"),
+            other => panic!("远端条目必须 RemoteWindow,得 {other:?}"),
         }
     }
 
-    /// ③文字条目 / 空文件表 → Fail 携文案(brief Step 1 决策面第三臂)。
+    /// ③文字条目 / 空文件表 → Fail 携文案(决策面第三臂)。
     #[test]
     fn plan_fail_for_text_or_empty_files() {
         let mut text = file_entry("dev-a", &[]);
         text.is_files = false;
-        match render_plan(&text, "dev-a", Path::new("/h")) {
+        match render_plan(&text, "dev-a") {
             RenderPlan::Fail { reason } => assert!(!reason.is_empty(), "文案在场: {reason}"),
             other => panic!("文字条目必须 Fail,得 {other:?}"),
         }
         let empty = file_entry("dev-a", &[]);
-        match render_plan(&empty, "dev-a", Path::new("/h")) {
+        match render_plan(&empty, "dev-a") {
             RenderPlan::Fail { .. } => {}
             other => panic!("空文件表必须 Fail,得 {other:?}"),
         }
     }
 
-    /// ④缓存快路径全量判定:全在场 Some(按入参序);缺一/目录条目/
-    /// 空名表恒 None(半拉不假命中,模块注)。
+    /// ④本机执行臂:存在性过滤(在场子集照交 / 全缺即失败)。
     #[test]
-    fn cache_hit_all_or_nothing() {
+    fn execute_local_filters_missing() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.txt");
-        let b = dir.path().join("b.txt");
         std::fs::write(&a, b"aa").unwrap();
-        std::fs::write(&b, b"bb").unwrap();
-        // 全在场 → Some 按入参序
-        let hit = cache_hit(
-            dir.path(),
-            &["a.txt".into(), "b.txt".into()],
-        )
-        .expect("全在场必命中");
-        assert_eq!(hit, vec![a.clone(), b.clone()]);
-        // 缺一 → None(半拉不假命中)
-        assert!(cache_hit(dir.path(), &["a.txt".into(), "缺.txt".into()]).is_none());
-        // 目录条目(同名目录)不算文件
-        std::fs::create_dir(dir.path().join("c")).unwrap();
-        assert!(cache_hit(dir.path(), &["c".into()]).is_none(), "目录不算在场");
-        // 空名表恒 None
-        assert!(cache_hit(dir.path(), &[]).is_none());
+        let ghost = dir.path().join("缺席.txt");
+        let plan = RenderPlan::Local {
+            paths: vec![a.clone(), ghost],
+        };
+        let got = execute_local_render(&plan).expect("部分在场必成功");
+        assert_eq!(got, vec![a], "缺席项被过滤,在场项按序保留");
+        let all_gone = RenderPlan::Local {
+            paths: vec![PathBuf::from("/nope/x.txt")],
+        };
+        assert!(
+            execute_local_render(&all_gone).is_err(),
+            "全缺即失败"
+        );
     }
 
-    /// ⑤HDROP 布局钉面:头恒 20 字节、pFiles=20、fWide=1、表尾双 NUL
+    /// ⑤远端执行臂恒拒绝(渲染面零下载的行为证明;e2e 同断言经 doc(hidden)
+    /// 缝)。
+    #[test]
+    fn execute_remote_window_refuses() {
+        let plan = RenderPlan::RemoteWindow {
+            device: "dev-b".into(),
+        };
+        let err = execute_local_render(&plan).expect_err("远端必须拒绝");
+        assert!(err.contains("窗口"), "拒绝文案点名窗口接管: {err}");
+    }
+
+    /// ⑥HDROP 布局钉面:头恒 20 字节、pFiles=20、fWide=1、表尾双 NUL
     /// 终结;空表 = 仅头 + 终结(合法空 HDROP)。
     #[test]
     fn hdrop_layout() {
@@ -379,7 +267,7 @@ mod tests {
         assert_eq!(&empty[20..], &0u16.to_le_bytes().repeat(2)[..], "双 NUL 终结");
     }
 
-    /// ⑥字节往返(brief 钉死:build_hdrop_bytes ↔ clipwin 纯缝
+    /// ⑦字节往返(brief 钉死:build_hdrop_bytes ↔ clipwin 纯缝
     /// parse_hdrop_wide 互为逆)。clipwin 模块整体 cfg(windows)(T9 钉死
     /// 形态),本测试同门——Windows 主机跑,Linux CI 不编译。另注:该纯缝
     /// 是 pub(crate) 不出 lib,集成测试侧无消费面,往返断言只能住在本文件
