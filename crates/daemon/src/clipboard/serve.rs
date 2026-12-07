@@ -130,6 +130,9 @@ pub(crate) async fn push_body(
         super::cmd::emit_changed(state, &applied_ids);
         // 自动同步收口(R1):远端推送应用 = 可写来源——引擎再判边沿与
         // 开关,翻 newest 且开关开时自动写系统剪切板(被动收件即刻可粘)。
+        // 跨端回声抑制记账(R4):远端应用时刻起 3s 窗,窗内本机同 id
+        // 捕获=远端桌面工具同步回声(clipwin 捕获臂查)。
+        state.clipboard_echo().note_remote_applied(&applied_ids);
         super::autosync::note_store_change(
             state,
             super::autosync::ClipChangeOrigin::RemotePush,

@@ -135,7 +135,8 @@ use tokio::sync::mpsc::Receiver;
 
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Foundation::{
-    GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+    GetLastError, GlobalFree, HANDLE, HINSTANCE, HWND, SetLastError, LPARAM, LRESULT,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -601,6 +602,14 @@ fn capture_and_notify(state: &Arc<DaemonState>, rt: &Handle) -> Option<String> {
     let device = state.self_device_id().unwrap_or_default();
     let store = state.clipboard();
     let entry = read_clipboard_entry(&store, &device, now_ms())?;
+    // 跨端回声抑制(R4,用户钦定 3s):远端条目应用后窗内同 id 捕获 =
+    // 远端桌面工具(向日葵/ToDesk)双向文字同步的转写,跳过 upsert
+    // (同 id 折叠本 no-op,跳过 = 入库不翻归属;不同内容 id 不同不受
+    // 影响)。条目 id 回传供调试面,不计入变更通知。
+    if state.clipboard_echo().is_remote_echo(&entry.id) {
+        tracing::debug!(id = %entry.id, "捕获与远端应用同窗同 id,按同步回声跳过(归属不翻)");
+        return Some(entry.id);
+    }
     let changed = store.upsert(&entry);
     if changed {
         notify_changed(rt, state, &entry.id);
@@ -852,7 +861,14 @@ unsafe fn claim_deferred_files(hwnd: HWND) -> ClaimOutcome {
         return ClaimOutcome::FailedPreEmpty;
     }
     EmptyClipboard();
-    let claimed = !SetClipboardData(CF_HDROP as u32, std::ptr::null_mut()).is_null();
+    // 延迟渲染(NULL 句柄)的返回值语义(MSDN SetClipboardData):**成功
+    // 也返回 NULL**——区分成败必须看 GetLastError(0 = 成功;现场实锚:
+    // 旧判定 `!ret.is_null()` 把每一次成功声明都当失败丢弃,剪贴板上
+    // 从无 CF_HDROP,文件粘贴链首日起来从未真正接通)。SetLastError(0)
+    // 先清零防陈错污染。
+    SetLastError(0);
+    let ret = SetClipboardData(CF_HDROP as u32, std::ptr::null_mut());
+    let claimed = !ret.is_null() || GetLastError() == 0;
     CloseClipboard();
     if claimed {
         ClaimOutcome::Claimed(GetClipboardSequenceNumber())

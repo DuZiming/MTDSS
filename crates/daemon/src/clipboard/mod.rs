@@ -51,6 +51,9 @@ pub(crate) mod paste_target;
 /// (远端推送/make-newest 写,本地捕获/本机变更只入账),语义见
 /// [`autosync`]。
 pub(crate) mod autosync;
+/// 跨端回声抑制(R4):远端应用 3s 窗内同 id 捕获=同步回声,跳过 upsert
+/// (远端桌面工具双向文字同步的归属保护;语义见 [`echo`])。
+pub(crate) mod echo;
 
 // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
 // 与存储常量。
