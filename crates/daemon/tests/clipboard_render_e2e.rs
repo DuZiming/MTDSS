@@ -1,22 +1,25 @@
-//! 延迟渲染拉取链端到端(V4-2 T10):进程内双 daemon(spawn_test_server
-//! 同 clipboard_sync_e2e 模板),A 持真件,B 经 `clipboard.note_copy` 显式
-//! 记条挂壳后**直驱渲染执行核心**(`Daemon::clipboard_render_execute`
-//! doc(hidden) 缝——与 clipwin 泵臂同体:block_on 驱动同一 render::
-//! execute_pull;不经消息窗/Explorer,「决策与拉取核心窗口无关」的钉死
-//! 形态由本文件成立)。钉面:
+//! 粘贴传输窗口链端到端(V4-2 T10;R3 粘贴传输窗口模型重写):进程内双
+//! daemon(spawn_test_server 同 clipboard_sync_e2e 模板),A 持真件,B 经
+//! `clipboard.note_copy` 显式记条挂壳后走**窗口驱动下载 RPC 面**(R3:
+//! 渲染面零下载零落盘——真件下载归传输窗口的
+//! `clipboard.transfer_start`,经既有 download 作业直落目标目录)。钉面:
 //! - ①note_copy 建条:远端源条目 origin_device = A(路径坐标系设备,
 //!   spec §1#10 不可变);非图片路径零缩略图请求(remote_thumbs 的 T8
 //!   评审携带过滤由此钉面);
-//! - ②拉取落盘:clip-cache/<id>/ 下文件名字节相等(下载引擎 rel=文件名
-//!   落盘形态);
-//! - ③源离线:幽灵设备条目 → 执行 Err 携「设备离线」文案(ctrl 离线
-//!   预检快错,不打洞不悬挂);
-//! - ④幂等重贴:二次执行走缓存快路径——文件仍字节相等,且**零新下载
-//!   作业**(transfer.list 的 clip-cache 下载卡计数不变,render::
-//!   cache_hit 全量判定的行为面);
-//! - ⑤本机源 note_copy:device == 自己 → build_files_entry 本机臂(存在
+//! - ②渲染决策拒绝:直驱决策/装配核心(`Daemon::clipboard_render_execute`
+//!   doc(hidden) 缝——与 clipwin 泵臂同体)对远端条目恒 Err「窗口接管」;
+//!   **clip-cache 目录零创建、transfer.list 零 clip-cache 落点下载卡**——
+//!   渲染面零下载零落盘的行为证明(R3 退役面);
+//! - ③claim:窗口清单面——files[{name,size}]/total_size/origin_device/
+//!   origin_name(设备目录缺席 → id 回退);文字条目/未知 id 业务错;
+//! - ④窗口驱动下载:transfer_start {target_dir} → 既有 download 作业 →
+//!   transfer.wait 终态 done → 目标目录文件名字节相等(直落目标目录);
+//!   ack 臂 `{ok:true}` 冒烟(泵臂缺席时无观察面,恒 ok);
+//! - ⑤源离线:幽灵设备条目 → transfer_start 建卡 → wait failed 携
+//!   「设备离线」(错误面归窗口轮询的作业状态,渲染面不参与);
+//! - ⑥本机源 note_copy:device == 自己 → build_files_entry 本机臂(存在
 //!   性过滤+本机缩略图),渲染 Local 臂返回原路径(零下载);
-//! - ⑥HDROP 字节装配/解析往返:归 render.rs 内联测试(crate 内缝,
+//! - ⑦HDROP 字节装配/解析往返:归 render.rs 内联测试(crate 内缝,
 //!   clipwin::parse_hdrop_wide 为 pub(crate) 不出 lib,集成测试侧无消
 //!   费面;本文件不重复该面,见该测试注)。
 //!
@@ -32,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// 常规调用超时(登录装配面)。
+/// 常规调用超时(登录装配面/作业终态轮询)。
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 同文件用例并发闸(clipboard_sync_e2e 同款:削峰防打洞预算被并行饿穿)。
@@ -49,7 +52,7 @@ async fn case_gate() -> tokio::sync::OwnedSemaphorePermit {
 }
 
 /// 临时 home + 显式 recv_dir 的启动选项(不碰真实 mtdss_home;tray 恒
-/// false——e2e 不长消息窗,渲染体经直驱缝覆盖)。
+/// false——e2e 不长消息窗,渲染决策/装配经直驱缝覆盖)。
 fn opts(home: &Path) -> DaemonOpts {
     DaemonOpts {
         recv_dir: home.join("inbox"),
@@ -69,6 +72,26 @@ async fn call(client: &IpcClient, method: &str, params: Value) -> Value {
         Ok(Err(e)) => panic!("call {method} 失败: {e:?}"),
         Err(_) => panic!("call {method} 超时({CALL_TIMEOUT:?})"),
     }
+}
+
+/// 限时 IPC 调用(容错面):业务错误原样返回(错误文案断言用)。
+async fn call_any(
+    client: &IpcClient,
+    method: &str,
+    params: Value,
+) -> Result<Value, mtdss_ipc::RpcError> {
+    tokio::time::timeout(CALL_TIMEOUT, client.call(method, params))
+        .await
+        .expect("call_any 超时")
+}
+
+/// 本机时钟(Unix 毫秒;注入时标用现实值,防 TTL/轮换误触——store 每次
+/// upsert 都过 90 天 TTL 轮换,旧时标注入即刻退役,api e2e 同款纪律)。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// IPC 完整登录(ctrl_e2e 同款)。
@@ -208,7 +231,7 @@ impl Pair {
         }
     }
 
-    /// B 的 home(clip-cache 断言面)。
+    /// B 的 home(clip-cache 零创建断言面)。
     fn home_b(&self) -> PathBuf {
         self._home_b.path().to_path_buf()
     }
@@ -223,8 +246,8 @@ impl Pair {
             .unwrap_or_else(|| panic!("B store 无 origin={origin} 的文件条目"))
     }
 
-    /// B 侧 transfer.list 上「dst 落 clip-cache 的 download 卡」计数(④
-    /// 的零新作业断言面)。
+    /// B 侧 transfer.list 上「dst 落 clip-cache 的 download 卡」计数(②
+    /// 的零下载断言面:R3 后渲染面恒零,全链计数不动)。
     async fn clip_cache_download_jobs(&self) -> usize {
         let list = call(&self.ipc_b, "transfer.list", json!({})).await;
         list["jobs"]
@@ -249,9 +272,9 @@ impl Pair {
     }
 }
 
-/// ①~⑤(同一对端顺序演进;⑥见 render.rs 内联测试)。
+/// ①~⑥(同一对端顺序演进;⑦见 render.rs 内联测试)。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn render_pull_chain_note_copy_execute_offline_idempotent() {
+async fn transfer_window_chain_note_copy_claim_start_offline_local() {
     let _gate = case_gate().await;
     tokio::time::timeout(Duration::from_secs(240), async {
         let p = Pair::new("v4p2-render@example.com").await;
@@ -291,33 +314,104 @@ async fn render_pull_chain_note_copy_execute_offline_idempotent() {
             "非图片零缩略图(T8 携带过滤): {e}"
         );
 
-        // ②拉取落盘:直驱执行核心 → clip-cache/<id>/ 文件名字节相等。
-        let dest = p.home_b().join("clip-cache").join(&id);
-        let got = p
+        // ②渲染决策拒绝(直驱缝,泵臂同体):远端条目恒 Err「窗口接管」;
+        // clip-cache 零创建 + 零 clip-cache 下载卡(渲染面零下载零落盘)。
+        let err = p
             .daemon_b
             .clipboard_render_execute(&id)
             .await
-            .expect("首次拉取应成功");
+            .expect_err("远端条目渲染必须拒绝(窗口接管)");
+        assert!(err.contains("窗口"), "拒绝文案点名窗口接管: {err}");
+        assert!(
+            !p.home_b().join("clip-cache").exists(),
+            "clip-cache 零创建(渲染面零落盘)"
+        );
+        assert_eq!(p.clip_cache_download_jobs().await, 0, "渲染零下载作业");
+
+        // ③claim:窗口清单面——files/total/origin 三面;文字条目业务错;
+        // ack 臂冒烟(恒 ok)。
+        let claim = call(
+            &p.ipc_b,
+            "clipboard.transfer_claim",
+            json!({ "entry_id": id }),
+        )
+        .await;
+        assert_eq!(
+            claim["files"],
+            json!([
+                { "name": "报告 最终.txt", "size": 0 },
+                { "name": "数据.bin", "size": 0 },
+            ]),
+            "远端源 meta 不可得 = size 恒 0(note_copy 远端臂口径): {claim}"
+        );
+        assert_eq!(claim["origin_device"], json!(p.dev_a));
+        assert_eq!(
+            claim["origin_name"],
+            json!("A"),
+            "origin_name = 设备目录显示名(Pair::new 注册名「A」;目录缺席时回退 id——离线稳态臂另钉)"
+        );
+        assert_eq!(claim["thumbs_n"], json!(0));
+        let text_id = p.daemon_b.clipboard_upsert_text("契约文字", now_ms(), &p.dev_b);
+        let err = call_any(
+            &p.ipc_b,
+            "clipboard.transfer_claim",
+            json!({ "entry_id": text_id }),
+        )
+        .await
+        .expect_err("文字条目 claim 必业务错");
+        assert!(
+            err.message.contains("不是文件类型"),
+            "错误文案点名非文件条目: {}",
+            err.message
+        );
+        let ack = call(
+            &p.ipc_b,
+            "clipboard.transfer_window_ack",
+            json!({ "entry_id": id }),
+        )
+        .await;
+        assert_eq!(ack, json!({ "ok": true }), "ack 臂恒 ok(泵臂缺席=无观察面)");
+
+        // ④窗口驱动下载:transfer_start 直落目标目录(既有 download 作业
+        // 链)→ wait 终态 done → 文件名字节相等;clip-cache 仍零创建。
+        let dest = tempfile::tempdir().unwrap();
+        let start = call(
+            &p.ipc_b,
+            "clipboard.transfer_start",
+            json!({
+                "entry_id": id,
+                "target_dir": dest.path().to_string_lossy(),
+            }),
+        )
+        .await;
+        assert!(
+            start.get("job_id").is_some(),
+            "transfer_start 应建作业: {start}"
+        );
+        let job_id = start["job_id"].as_str().unwrap().to_string();
+        let done = call(&p.ipc_b, "transfer.wait", json!({ "id": job_id })).await;
+        assert_eq!(done["state"], json!("done"), "作业须终态 done: {done}");
+        assert_eq!(done["files_done"], json!(2), "两文件全到: {done}");
         let want = [
             ("数据.bin", vec![0x5Au8, 0x6B, 0x7C, 0x11, 0x22, 0x33]),
             ("报告 最终.txt", b"alpha-content-v4p2".to_vec()),
         ];
         for (name, content) in &want {
-            let landed = dest.join(name);
-            assert!(got.contains(&landed), "返回路径表含 {name}: {got:?}");
+            let landed = dest.path().join(name);
             assert_eq!(
                 std::fs::read(&landed).unwrap_or_else(|err| panic!("读 {landed:?}: {err}")),
                 *content,
-                "{name} 字节相等"
+                "{name} 直落目标目录,字节相等"
             );
         }
-        let jobs_after_pull = p.clip_cache_download_jobs().await;
         assert!(
-            jobs_after_pull >= 1,
-            "拉取走 download 作业(任务卡可见): {jobs_after_pull}"
+            !p.home_b().join("clip-cache").exists(),
+            "下载直落目标目录,clip-cache 仍零创建"
         );
+        assert_eq!(p.clip_cache_download_jobs().await, 0, "零 clip-cache 落点作业");
 
-        // ③源离线:幽灵设备(目录快照无此条)→ 快错 Err 携「设备离线」。
+        // ⑤源离线:幽灵设备条目 → transfer_start 建卡 → wait failed 携
+        // 「设备离线」(错误面归窗口轮询的作业状态)。
         let ghost = format!("{0}-ghost", p.dev_a);
         call(
             &p.ipc_b,
@@ -326,37 +420,23 @@ async fn render_pull_chain_note_copy_execute_offline_idempotent() {
         )
         .await;
         let ghost_id = p.find_entry(&ghost)["id"].as_str().unwrap().to_string();
-        let err = p
-            .daemon_b
-            .clipboard_render_execute(&ghost_id)
-            .await
-            .expect_err("幽灵源必须失败");
-        assert!(err.contains("设备离线"), "离线快错文案: {err}");
-        // ③的幽灵拉取也建过一张 clip-cache 落点的失败卡——④的零新作业
-        // 断言以「此刻」为基线(失败卡同在计数面,比较前后不变即证)。
-        let jobs_before_repull = p.clip_cache_download_jobs().await;
+        let ghost_dest = tempfile::tempdir().unwrap();
+        let start = call(
+            &p.ipc_b,
+            "clipboard.transfer_start",
+            json!({
+                "entry_id": ghost_id,
+                "target_dir": ghost_dest.path().to_string_lossy(),
+            }),
+        )
+        .await;
+        let ghost_job = start["job_id"].as_str().unwrap().to_string();
+        let failed = call(&p.ipc_b, "transfer.wait", json!({ "id": ghost_job })).await;
+        assert_eq!(failed["state"], json!("failed"), "幽灵源作业须 failed: {failed}");
+        let err_text = failed["error"].as_str().unwrap_or_default();
+        assert!(err_text.contains("设备离线"), "离线错误文案: {failed}");
 
-        // ④幂等重贴:二次执行走缓存快路径——文件仍字节相等,零新下载卡。
-        let got2 = p
-            .daemon_b
-            .clipboard_render_execute(&id)
-            .await
-            .expect("重贴应成功(缓存快路径)");
-        assert_eq!(got2, got, "快路径返回同一路径表");
-        for (name, content) in &want {
-            assert_eq!(
-                std::fs::read(dest.join(name)).unwrap(),
-                *content,
-                "重贴后 {name} 字节仍相等"
-            );
-        }
-        let jobs_after_repull = p.clip_cache_download_jobs().await;
-        assert_eq!(
-            jobs_after_repull, jobs_before_repull,
-            "重贴零新下载作业(缓存快路径)"
-        );
-
-        // ⑤本机源 note_copy:B 记自己盘上的真件 → Local 臂渲染(零下载,
+        // ⑥本机源 note_copy:B 记自己盘上的真件 → Local 臂渲染(零下载,
         // 返回原路径);缺席路径被存在性过滤剔除。
         let local_dir = tempfile::tempdir().unwrap();
         let local1 = local_dir.path().join("本机文件.txt");

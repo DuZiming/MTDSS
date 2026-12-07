@@ -40,7 +40,10 @@
 //! (自动捕获开关,**默认开**,开关沿命令缝通知 clipwin)/sync_get|set
 //! (R1 新增:自动同步系统剪切板开关,默认关;autosync 引擎边沿触发、
 //! 本地捕获豁免)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
-//! 延迟渲染壳,origin_device=坐标设备);
+//! 延迟渲染壳,origin_device=坐标设备)/transfer_claim|transfer_start|
+//! transfer_window_ack(V4-2 R3 粘贴传输窗口面:窗口取条目清单/窗口驱动
+//! 下载直落目标目录[既有 download 作业,任务卡可见]/传输窗口到点应答——
+//! 泵臂渲染的有界等待面);
 //! 未知方法回
 //! -32601。错误码约定:-32602 参数缺失/
 //! 非法;1 业务失败(验证码错误、服务器拒绝、传输失败报告、远端浏览/操作
@@ -188,6 +191,9 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.sync_get" => Ok(clipboard_sync_get(&state)),
                 "clipboard.sync_set" => clipboard_sync_set(&state, params).await,
                 "clipboard.note_copy" => clipboard_note_copy(&state, params).await,
+                "clipboard.transfer_claim" => clipboard_transfer_claim(&state, params).await,
+                "clipboard.transfer_start" => clipboard_transfer_start(&state, params).await,
+                "clipboard.transfer_window_ack" => Ok(clipboard_transfer_window_ack(&state, params)),
                 other => Err(RpcError {
                     code: ERR_METHOD_NOT_FOUND,
                     message: format!("method not found: {other}"),
@@ -2556,6 +2562,91 @@ async fn clipboard_capture_set(
         .map_err(|e| RpcError::new(ERR_BUSINESS, format!("设置自动捕获失败: {e:#}")))?;
     state.clip_cmd_send(ClipCmd::Listen { on: enabled });
     Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.transfer_claim {entry_id}` → `{files:[{name,size}…],
+/// total_size, truncated_total?, origin_device, origin_name, thumbs_n}`
+/// (**R3 新增**,粘贴传输窗口的条目清单面):窗口据它渲染文件列表/总量/
+/// 来源名(缩略图另经既有 clipboard.thumb 取)。origin_name = 设备目录的
+/// 显示名(目录缺席回退 origin_device id 原样)。文件条目才有传输面
+/// (文字条目/未知 id = 业务错)。
+async fn clipboard_transfer_claim(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let entry_id = need_str(&params, "entry_id")?;
+    let entry = state.clipboard().get(&entry_id).ok_or_else(|| {
+        RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}"))
+    })?;
+    if !entry.is_files {
+        return Err(RpcError::new(
+            ERR_BUSINESS,
+            format!("条目不是文件类型,无粘贴传输面: {entry_id}"),
+        ));
+    }
+    let origin = &entry.origin_device;
+    let mut v = json!({
+        "files": entry
+            .files
+            .iter()
+            .map(|f| json!({ "name": f.name, "size": f.size }))
+            .collect::<Vec<_>>(),
+        "total_size": entry.total_size,
+        "origin_device": origin,
+        "origin_name": state.peer_device_name(origin).unwrap_or_else(|| origin.clone()),
+        "thumbs_n": entry.thumbs.len(),
+    });
+    if let Some(t) = entry.truncated_total {
+        v["truncated_total"] = json!(t);
+    }
+    Ok(v)
+}
+
+/// `clipboard.transfer_start {entry_id, target_dir, skip?, overwrite?}` →
+/// `{job_id}`(**R3 新增**,粘贴传输窗口的下载驱动面):从条目的
+/// origin_device/文件表建既有 download 作业直落 target_dir(粘贴语义 =
+/// 复制,cut 恒 false;策略 skip/overwrite 冲突收口在窗口面,经
+/// [`policy_from_params`] 同款校验)。作业化传输:错误(源离线/未登录/
+/// dir 非法)在作业面随 transfer.wait 呈现,窗口轮询既有
+/// transfer.list/transfer.wait/transfer.cancel(关窗即取消),本波零新
+/// 进度 RPC。
+async fn clipboard_transfer_start(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let entry_id = need_str(&params, "entry_id")?;
+    let target_dir = need_str(&params, "target_dir")?;
+    let policy = policy_from_params(&params)?;
+    let entry = state.clipboard().get(&entry_id).ok_or_else(|| {
+        RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}"))
+    })?;
+    if !entry.is_files {
+        return Err(RpcError::new(
+            ERR_BUSINESS,
+            format!("条目不是文件类型,无粘贴传输面: {entry_id}"),
+        ));
+    }
+    let paths: Vec<String> = entry
+        .files
+        .iter()
+        .map(|f| f.path.clone())
+        .collect();
+    state
+        .jobs()
+        .start_download(state, &entry.origin_device, paths, &target_dir, policy, false, &[])
+        .map(|job_id| json!({ "job_id": job_id }))
+        .map_err(|m| RpcError {
+            code: ERR_BUSINESS,
+            message: m,
+            data: None,
+        })
+}
+
+/// `clipboard.transfer_window_ack {entry_id}` → `{ok:true}`(**R3 新增**,
+/// 粘贴传输窗口到点应答):恰配在场武装槽的 entry_id 才引爆泵臂的
+/// oneshot(渲染臂的有界等待收口);不配(陈旧窗口迟到 ack)或槽空也
+/// 恒 `{ok:true}`——ack 永不报错,泵臂有自己的超时收口,迟到 ack 无
+/// 额外语义(state::clip_transfer_ack_resolve 注)。
+fn clipboard_transfer_window_ack(state: &Arc<DaemonState>, params: Value) -> Value {
+    if let Ok(entry_id) = need_str(&params, "entry_id") {
+        let matched = state.clip_transfer_ack_resolve(&entry_id);
+        tracing::debug!(id = %entry_id, matched, "传输窗口 ack 应答");
+    }
+    json!({ "ok": true })
 }
 
 // ---------- 更新面(update.*;Task 11,M4 仅 Windows) ----------

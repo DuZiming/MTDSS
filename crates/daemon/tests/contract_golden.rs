@@ -1502,6 +1502,84 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     assert_eq!(msg, "条目不存在: 不存在的 id");
     put(&mut g, "clipboard.copy.missing", req, resp);
 
+    // 粘贴传输窗口 RPC 面(R3 新增):claim 清单面(文件条目全字段;
+    // origin_name 设备目录缺席回退 id;文字条目/未知 id 业务错)/
+    // transfer_start 校验序(dir 非法先行——确定性文案且零作业副作用,
+    // 不烤 job_id 进 golden;文字条目业务错)/ack 恒 ok(槽空空转形态,
+    // 泵臂缺席时无观察面)。
+    let (req, resp) = c
+        .rpc("clipboard.transfer_claim", json!({ "entry_id": id_file }))
+        .await;
+    let r = parse_result(&resp);
+    assert_eq!(
+        r["files"],
+        json!([{ "name": CLIP_FILE_NAME, "size": CLIP_FILE_SIZE }]),
+        "清单=文件名+大小: {r}"
+    );
+    assert_eq!(r["total_size"], json!(CLIP_FILE_SIZE));
+    assert_eq!(r["origin_device"], json!(CLIP_DEV_B));
+    assert_eq!(
+        r["origin_name"],
+        json!(CLIP_DEV_B),
+        "设备目录快照缺席 → origin_name 回退 id"
+    );
+    assert_eq!(r["thumbs_n"], json!(1), "fixture 条目带一张缩略图");
+    assert_eq!(r["truncated_total"], json!(CLIP_TRUNCATED_TOTAL));
+    put(&mut g, "clipboard.transfer_claim", req, resp);
+
+    let (req, resp) = c
+        .rpc("clipboard.transfer_claim", json!({ "entry_id": id_big }))
+        .await;
+    let (code, msg) = parse_error(&resp);
+    assert_eq!(code, 1, "文字条目无传输面");
+    assert_eq!(
+        msg,
+        format!("条目不是文件类型,无粘贴传输面: {id_big}")
+    );
+    put(&mut g, "clipboard.transfer_claim.text", req, resp);
+
+    let (req, resp) = c
+        .rpc("clipboard.transfer_claim", json!({ "entry_id": "不存在的 id" }))
+        .await;
+    let (code, msg) = parse_error(&resp);
+    assert_eq!(code, 1);
+    assert_eq!(msg, "条目不存在: 不存在的 id");
+    put(&mut g, "clipboard.transfer_claim.missing", req, resp);
+
+    let (req, resp) = c
+        .rpc(
+            "clipboard.transfer_start",
+            json!({ "entry_id": id_file, "target_dir": "relative/path" }),
+        )
+        .await;
+    let (code, msg) = parse_error(&resp);
+    assert_eq!(code, 1, "dir 非法先行(start_download 校验序)");
+    assert_eq!(msg, "dir 非法(须为绝对路径,Task 1 口径): relative/path");
+    put(&mut g, "clipboard.transfer_start.dir_invalid", req, resp);
+
+    let (req, resp) = c
+        .rpc(
+            "clipboard.transfer_start",
+            json!({ "entry_id": id_big, "target_dir": "C:\\契约下载" }),
+        )
+        .await;
+    let (code, msg) = parse_error(&resp);
+    assert_eq!(code, 1, "文字条目无传输面(臂侧先判,不进作业)");
+    assert_eq!(
+        msg,
+        format!("条目不是文件类型,无粘贴传输面: {id_big}")
+    );
+    put(&mut g, "clipboard.transfer_start.text", req, resp);
+
+    let (req, resp) = c
+        .rpc(
+            "clipboard.transfer_window_ack",
+            json!({ "entry_id": id_file }),
+        )
+        .await;
+    assert_eq!(parse_result(&resp), json!({ "ok": true }));
+    put(&mut g, "clipboard.transfer_window_ack", req, resp);
+
     // make_newest(设为最新,R1 改名自 confirm)/ delete(墓碑):本波
     // 固定 {ok:true} 形态;置顶翻 last_*/广播的语义面归 api e2e(golden
     // 只钉响应与事件帧——置顶后的时间戳是现实值,列表形态不可逐字节入

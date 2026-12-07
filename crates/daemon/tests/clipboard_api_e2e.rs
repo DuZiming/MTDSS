@@ -13,7 +13,10 @@
 //!   业务错误;
 //! - delete:墓碑落库(条目消失)+ 幂等(条目不在场同样 ok);
 //! - capture_get/set:默认 ON(R1 重裁定)、set 翻面、跨重启持久;
-//! - sync_get/set(R1 新增):默认 OFF、set 翻面、跨重启持久。
+//! - sync_get/set(R1 新增):默认 OFF、set 翻面、跨重启持久;
+//! - transfer_claim/transfer_start/transfer_window_ack(R3 新增,粘贴传
+//!   输窗口面):claim 清单三面与业务错、start 校验序与未登录错、ack 恒
+//!   ok。
 
 use base64::Engine as _;
 use mtdss_daemon::{Daemon, DaemonOpts};
@@ -513,4 +516,112 @@ async fn sync_switch_defaults_off_and_persists_across_restart() {
     let r = call(&c2, "clipboard.sync_get", json!({})).await.unwrap();
     assert_eq!(r, json!({ "enabled": true }), "重启后开关持久");
     daemon2.shutdown().await.unwrap();
+}
+
+/// 粘贴传输窗口 RPC 面(R3 新增,离线稳态单 daemon):
+/// - claim:文件条目 → files[{name,size}]/total_size/origin 三面(origin
+///   name 回退 id:离线无设备目录快照);文字条目/未知 id 业务错;参数
+///   校验 -32602;
+/// - transfer_start:未登录 + 合法绝对目录 → 业务错「未登录」(校验序
+///   = dir 非法先于登录);非法目录 → 业务错「dir 非法」;文字条目 →
+///   业务错;未知 id → 业务错;参数校验 -32602;
+/// - transfer_window_ack:恒 `{ok:true}`(槽空 = 无观察面空转)。
+#[tokio::test]
+async fn transfer_window_arms_claim_start_ack() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+
+    // 注入:一条文件条目(单文件,size=3)+ 一条文字条目(现实时标防
+    // TTL 误触,api e2e 纪律)。
+    let file_id = inject_file(&daemon, "传输样本.txt", now_ms(), "dev-远", b"t");
+    let text_id = inject_text(&daemon, "契约文字", now_ms(), "dev-远");
+
+    // claim:文件条目清单面
+    let r = call(&c, "clipboard.transfer_claim", json!({ "entry_id": file_id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        r["files"],
+        json!([{ "name": "传输样本.txt", "size": 3 }]),
+        "清单=文件名+大小: {r}"
+    );
+    assert_eq!(r["total_size"], json!(3));
+    assert_eq!(r["origin_device"], json!("dev-远"));
+    assert_eq!(
+        r["origin_name"], json!("dev-远"),
+        "设备目录快照缺席 → origin_name 回退 id"
+    );
+    assert_eq!(
+        r["thumbs_n"],
+        json!(1),
+        "注入面带缩略图(inject_file 恒携一张): {r}"
+    );
+
+    // claim:文字条目 / 未知 id → 业务错;参数校验 -32602
+    let e = call(&c, "clipboard.transfer_claim", json!({ "entry_id": text_id }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(e.message.contains("不是文件类型"), "文案: {}", e.message);
+    let e = call(&c, "clipboard.transfer_claim", json!({ "entry_id": "不存在的 id" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, 1);
+    assert_eq!(e.message, "条目不存在: 不存在的 id");
+    let e = call(&c, "clipboard.transfer_claim", json!({})).await.unwrap_err();
+    assert_eq!(e.code, -32602);
+
+    // transfer_start:非法目录(校验序先行)→ dir 非法业务错
+    let e = call(
+        &c,
+        "clipboard.transfer_start",
+        json!({ "entry_id": file_id, "target_dir": "relative/path" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(e.message.contains("dir 非法"), "文案: {}", e.message);
+    // 文字条目(合法目录)→ 业务错
+    let e = call(
+        &c,
+        "clipboard.transfer_start",
+        json!({ "entry_id": text_id, "target_dir": "C:\\dest" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(e.message.contains("不是文件类型"), "文案: {}", e.message);
+    // 未知 id → 业务错
+    let e = call(
+        &c,
+        "clipboard.transfer_start",
+        json!({ "entry_id": "不存在的 id", "target_dir": "C:\\dest" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, 1);
+    // 合法目录 + 文件条目 + 未登录 → 业务错「未登录」(离线稳态)
+    let e = call(
+        &c,
+        "clipboard.transfer_start",
+        json!({ "entry_id": file_id, "target_dir": "C:\\dest" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(e.message.contains("未登录"), "文案: {}", e.message);
+    // 参数校验 -32602(entry_id/target_dir 缺失)
+    let e = call(&c, "clipboard.transfer_start", json!({ "entry_id": file_id }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, -32602);
+
+    // ack:恒 ok(槽空空转)
+    let r = call(&c, "clipboard.transfer_window_ack", json!({ "entry_id": file_id }))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({ "ok": true }));
+
+    daemon.shutdown().await.unwrap();
 }
