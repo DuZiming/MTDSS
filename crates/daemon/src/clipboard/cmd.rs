@@ -36,7 +36,7 @@ pub(crate) const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
 /// - `SetDeferredFiles`:挂延迟渲染壳(CF_HDROP owner,WM_RENDERFORMAT
 ///   时按 render plan 拉取)——消费面同上(文件条目臂);
 /// - `Listen`:自动捕获开关沿(开 = 挂 WM_CLIPBOARDUPDATE 监听,关 = 摘;
-///   clipboard.capture_set RPC 与托盘「自动捕获复制」两处发)。
+///   clipboard.capture_set RPC 与托盘「自动接收剪切板内容」两处发)。
 ///
 /// **窄豁免注**:载荷字段(SetText 文本/SetDeferredFiles id/Listen 沿)
 /// 消费面全在 clipwin 泵(`#[cfg(windows)]`),非 Windows 构建无读取点

@@ -16,8 +16,8 @@
 ///
 /// 分组(spec §5-1..4):设备名(输入 + 保存,改名下次登录生效)/ 显示
 /// 隐藏文件 / 允许删除远端文件 / 限制本机被浏览范围(开关 + 目录选择
-/// 器列表,pick_folder 添加、逐行移除)/ 超级剪切板(自动捕获复制 /
-/// 自动同步到系统剪切板)/ 检查更新… / 关于(版本)。Escape 与遮罩点击
+/// 器列表,pick_folder 添加、逐行移除)/ 超级剪切板(自动接收剪切板内容 /
+/// 自动发送剪切板内容)/ 检查更新… / 关于(版本)。Escape 与遮罩点击
 /// = 关闭(即时应用语义,无未保存态);busy 在途禁全部控件防连点。
 /// 样式沿 .dialog 面,新增 .settings-* 行族。
 import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
@@ -179,7 +179,7 @@ export default function SettingsDialog({
       .finally(() => setClipBusy(null));
   };
 
-  /// 翻转自动同步到系统剪切板(同款纪律;syncSet 落 settings 持久化,
+  /// 翻转自动发送剪切板内容(同款纪律;syncSet 落 settings 持久化,
   /// 引擎逐变更读权威值,无通知面)。
   const toggleSync = () => {
     if (syncEnabled == null || clipBusy != null) return;

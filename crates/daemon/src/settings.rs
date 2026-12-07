@@ -80,18 +80,18 @@ pub struct Settings {
     /// 剪切板自动捕获(V4-2;**R1 重裁定默认开**、无首启提示——取代
     /// T7 spec §1#12 的默认关):开 = clipwin 挂 WM_CLIPBOARDUPDATE
     /// 监听,系统复制即刻入历史;关 = 不自动入条。UI 剪切板窗口 ⚙、
-    /// clipboard.capture_set RPC 与托盘「自动捕获复制」读写同一字段
+    /// clipboard.capture_set RPC 与托盘「自动接收剪切板内容」读写同一字段
     /// (state.set_clipboard_capture)。**默认开靠字段级缺省路径**
     /// (default_clipboard_capture;容器级 default 取类型零值,见该
     /// 函数注)。
     #[serde(default = "default_clipboard_capture")]
     pub clipboard_capture: bool,
-    /// 剪切板自动同步到系统剪切板(V4-2 **R1 新增**,默认关):开 =
+    /// 剪切板自动发送剪切板内容(V4-2 **R1 新增**,默认关):开 =
     /// 历史 newest 变更时自动写入系统剪切板(文字 SetText / 文件延迟
     /// 渲染壳);**边沿触发**——仅在 newest 变更时刻写一次,绝不连续
     /// 重申;本地捕获驱动的 newest 变更豁免(内容定义上已在系统剪切
     /// 板,回写是噪声)。写入面 = clipboard/autosync 引擎(逐变更读
-    /// 本权威值);UI 设置页与托盘「自动同步到系统剪切板」读写同一
+    /// 本权威值);UI 设置页与托盘「自动发送剪切板内容」读写同一
     /// 字段(state.set_clipboard_sync_to_system)。
     #[serde(default)]
     pub clipboard_sync_to_system: bool,

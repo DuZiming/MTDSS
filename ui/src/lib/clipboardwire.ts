@@ -129,7 +129,7 @@ export async function captureSet(enabled: boolean): Promise<{ ok: boolean }> {
   return invoke<{ ok: boolean }>("clipboard_capture_set", { enabled });
 }
 
-/// `clipboard.sync_get {}` → {enabled}(R1 新增;自动同步到系统剪切板,
+/// `clipboard.sync_get {}` → {enabled}(R1 新增;自动发送剪切板内容,
 /// settings 权威,默认关)。
 export async function syncGet(): Promise<{ enabled: boolean }> {
   return invoke<{ enabled: boolean }>("clipboard_sync_get", undefined);

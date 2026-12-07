@@ -25,7 +25,7 @@
 //!   后 daemon 侧连带关安装,安装项去勾+禁用;切换沿开机自启的「成功才
 //!   落勾、失败回读」回滚模式,与 `update.prefs.set` RPC 同一
 //!   `state.set_update_check/set_update_install` 路径)、
-//!   「设置 ▸ 超级剪切板 ▸ 自动捕获复制 / 自动同步到系统剪切板」
+//!   「设置 ▸ 超级剪切板 ▸ 自动接收剪切板内容 / 自动发送剪切板内容」
 //!   (V4-2 R1 双开关:嵌套子菜单,种子取 settings 权威值;捕获项与
 //!   `clipboard.capture_set` RPC 同一 setter + Listen 开关沿,同步项同一
 //!   setter 无通知面;同回滚模式)、
@@ -285,8 +285,8 @@ fn tray_event_opens_main(event: &tray_icon::TrayIconEvent) -> bool {
 
 /// 托盘线程主体:建菜单与图标 → 消息泵循环 → 收尾 drop。
 /// 菜单(设计 §5.1 + Task 14 + V4-2 R1):打开主窗口 / 登录·登出 /
-/// 设置▸(开机自启·自动更新·自动安装·超级剪切板▸[自动捕获复制·
-/// 自动同步到系统剪切板])/ 检查更新… / 退出;
+/// 设置▸(开机自启·自动更新·自动安装·超级剪切板▸[自动接收剪切板内容·
+/// 自动发送剪切板内容])/ 检查更新… / 退出;
 /// 托盘图标双击 = 唤起主窗(fix-wave:TrayIconEvent 通道接线)。
 #[cfg(windows)]
 fn tray_thread(
@@ -321,15 +321,15 @@ fn tray_thread(
         None,
     );
     // 剪切板双开关(V4-2 R1 重裁定):嵌套「超级剪切板」子菜单,两项
-    // 勾选态种子取 settings 权威;「自动捕获复制」点击与 clipboard.capture_set
+    // 勾选态种子取 settings 权威;「自动接收剪切板内容」点击与 clipboard.capture_set
     // RPC 同一 state.set_clipboard_capture 路径 + Listen 开关沿;「自动同步
     // 到系统剪切板」同一 state.set_clipboard_sync_to_system 路径(引擎逐
     // 变更读权威值,无通知面)。
     let clip_sub = Submenu::new("超级剪切板", true);
     let clip_capture_item =
-        CheckMenuItem::new("自动捕获复制", true, state.clipboard_capture(), None);
+        CheckMenuItem::new("自动接收剪切板内容", true, state.clipboard_capture(), None);
     let clip_sync_item = CheckMenuItem::new(
-        "自动同步到系统剪切板",
+        "自动发送剪切板内容",
         true,
         state.clipboard_sync_to_system(),
         None,

@@ -2545,7 +2545,7 @@ async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<
 
 /// `clipboard.capture_set {enabled}` → `{ok:true}`(落 settings 持久化,
 /// 开关沿命令缝通知 clipwin 挂/摘 WM_CLIPBOARDUPDATE 监听——持久化失败
-/// 即不发,开关与监听不劈叉;托盘「自动捕获复制」同一接线)。
+/// 即不发,开关与监听不劈叉;托盘「自动接收剪切板内容」同一接线)。
 async fn clipboard_capture_set(
     state: &Arc<DaemonState>,
     params: Value,
