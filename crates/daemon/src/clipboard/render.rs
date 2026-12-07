@@ -39,6 +39,10 @@ pub(crate) enum RenderPlan {
     /// `clipboard.transfer_start` 直落目标目录;渲染面只回空 HDROP。
     /// device 仅留痕(= origin_device,路径坐标系设备,spec §1#10)。
     RemoteWindow {
+        /// 仅留痕(= origin_device,spec §1#10);读面在 Windows 泵臂——
+        /// 非 Windows 无消费者,CI clippy 1.100 -D 实红,沿 build_hdrop_bytes
+        /// cfg_attr 门先例。
+        #[cfg_attr(not(windows), allow(dead_code))]
         device: String,
     },
     /// 渲染失败(文字条目/文件表空);reason 随执行臂上抛(空表 + toast
