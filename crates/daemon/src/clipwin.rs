@@ -366,7 +366,8 @@ fn kbd_on_paste() {
                         tracing::info!(device = %dev, dir = %dir, "键盘钩子触发的下载已启动");
                     });
                 }));
-                crate::notify::notify_one("超级剪切板", &format!("开始拉取 {} 个文件到 {}", paths.len(), target.display()));
+                // 静默下载(用户钦定 R4g:与拖拽/下载同款基础功能,无弹窗;
+                // 进度可见面=既有任务卡)
             }
             DeferredShell::Entry(_) => {
                 // 条目壳(超级剪切板复制按钮):本机直写已在 dispatch 处理;
