@@ -146,6 +146,16 @@ const timeStyle: CSSProperties = {
   flexShrink: 0,
 };
 
+/// 最新卡 NEW 小字(R4p 用户选型 G):accent 色紧跟设备名,与放大圆点
+/// 连读成「这条是新的」。
+const newWordStyle: CSSProperties = {
+  fontSize: 10,
+  fontWeight: 700,
+  letterSpacing: 1,
+  color: "var(--accent)",
+  flexShrink: 0,
+};
+
 const chipStyle: CSSProperties = {
   alignSelf: "flex-start",
   fontSize: 11,
@@ -377,6 +387,7 @@ export default function EntryCard({
   now,
   deviceName,
   dotColor,
+  isNewest = false,
   canMakeNewest = true,
   actionBusy = false,
   onCopy,
@@ -388,6 +399,8 @@ export default function EntryCard({
   now: number;
   /// 设备显示名(devices 快照投影;未知设备回退 id,CurrentPage 装配)。
   deviceName: string;
+  /// R4p G 方案:最新卡标记(圆点换 accent 放大 + NEW 跟随)。
+  isNewest?: boolean;
   /// 设备徽章点色(64 色板 deviceColorMap;未知设备回退 --muted)。
   dotColor: string;
   /// 设为最新钮显隐(当前页叠卡顶卡=最新,false 隐藏;R2)。
@@ -403,8 +416,17 @@ export default function EntryCard({
     <div style={cardStyle}>
       <div style={bodyStyle}>
         <div style={headRowStyle}>
-          <span style={{ ...dotStyle, background: dotColor }} aria-hidden="true" />
+          <span
+            style={{
+              ...dotStyle,
+              background: isNewest ? "var(--accent)" : dotColor,
+              width: isNewest ? 9 : dotStyle.width,
+              height: isNewest ? 9 : dotStyle.height,
+            }}
+            aria-hidden="true"
+          />
           <span style={deviceNameStyle}>{deviceName}</span>
+          {isNewest && <span style={newWordStyle}>NEW</span>}
           <span style={timeStyle}>{time}</span>
         </div>
         <span style={chipStyle}>{entrySubtitle(entry)}</span>

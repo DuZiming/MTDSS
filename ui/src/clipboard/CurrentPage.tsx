@@ -87,23 +87,6 @@ const cardSlotStyle: CSSProperties = {
   transition: "transform 200ms ease-out, opacity 200ms ease-out",
 };
 
-/// 顶卡 NEW 角标(R4n#2):左缘标签页形(accent 底白字),骑卡缘。
-const newBadgeStyle: CSSProperties = {
-  position: "absolute",
-  top: -11,
-  left: 14,
-  zIndex: 10,
-  background: "var(--accent)",
-  color: "#fff",
-  fontSize: 10,
-  fontWeight: 700,
-  letterSpacing: 1,
-  lineHeight: "18px",
-  padding: "1px 10px",
-  borderRadius: 999,
-  boxShadow: "0 1px 4px rgba(31,31,38,0.18)",
-  pointerEvents: "none",
-};
 
 /// 下层 ghost 卡面(R4n):纯表面(白卡 + 发丝边),无内容零取数。
 const ghostFaceStyle: CSSProperties = {
@@ -452,21 +435,17 @@ export default function CurrentPage({
               onClick={isTop ? undefined : () => setFlip(j)}
             >
               {isTop ? (
-                <>
-                  {/* R4n#2 用户钦定:顶卡(最新)NEW 角标——左缘标签页形,
-                      不与头部行/右下按钮争位。 */}
-                  <span style={newBadgeStyle}>NEW</span>
-                  <EntryCard
-                    entry={e}
-                    now={now}
-                    deviceName={badge.name}
-                    dotColor={badge.color}
-                    canMakeNewest={j > 0}
-                    actionBusy={actBusy}
-                    onCopy={onCopyEntry}
-                    onMakeNewest={onMakeNewest}
-                  />
-                </>
+                <EntryCard
+                  entry={e}
+                  now={now}
+                  deviceName={badge.name}
+                  dotColor={badge.color}
+                  canMakeNewest={j > 0}
+                  actionBusy={actBusy}
+                  onCopy={onCopyEntry}
+                  onMakeNewest={onMakeNewest}
+                  isNewest={j === 0}
+                />
               ) : (
                 // R4n 用户钦定(mockup 同形):下层=纯卡面轮廓(无内容无
                 // 按钮,不取缩略图零成本),点击轮廓翻到该卡。
