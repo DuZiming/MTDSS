@@ -369,9 +369,30 @@ fn kbd_on_paste() {
                 // 静默下载(用户钦定 R4g:与拖拽/下载同款基础功能,无弹窗;
                 // 进度可见面=既有任务卡)
             }
-            DeferredShell::Entry(_) => {
-                // 条目壳(超级剪切板复制按钮):本机直写已在 dispatch 处理;
-                // 远端走延迟渲染 + WM_RENDERFORMAT(既有路径)
+            DeferredShell::Entry(entry_id) => {
+                // 条目壳(超级剪切板复制按钮,R4h 统一):远端条目也走
+                // 键盘钩子 + 直接下载(与 Direct 臂同一路径);本机条目
+                // 已在 dispatch 臂直写真实 HDROP,键盘钩子不触发。
+                let self_dev = ctx.state.self_device_id().unwrap_or_default();
+                if let Some(entry) = ctx.state.clipboard().get(&entry_id) {
+                    if entry.origin_device != self_dev && entry.is_files {
+                        tracing::info!(id = %entry_id, "键盘钩子:Ctrl+V + 远端条目壳 → 直接下载");
+                        ctx.pending_deferred = None;
+                        let state = Arc::clone(&ctx.state);
+                        let dev = entry.origin_device.clone();
+                        let pbs: Vec<String> = entry.files.iter().map(|f| f.path.clone()).collect();
+                        let dir = target.to_string_lossy().into_owned();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            ctx.rt.spawn(async move {
+                                let policy = mtdss_core::transport::intake::TransferPolicy::default();
+                                let _ = state.jobs().start_download(
+                                    &state, &dev, pbs, &dir, policy, false, &[],
+                                );
+                                tracing::info!(device = %dev, dir = %dir, "键盘钩子触发的下载已启动(条目路径)");
+                            });
+                        }));
+                    }
+                }
             }
         }
     });
@@ -739,11 +760,32 @@ fn dispatch_cmd(cmd: ClipCmd) {
                         }
                     }
                 }
+                // **远端条目也改空真 HDROP + 键盘钩子(R4h 用户钦定统一)**:
+                // 与 ArmShellDirect 远端臂同一路径(延迟渲染退役,WM_RENDERFORMAT
+                // 的 COM 竞态不再适用)。pending 保留 Entry 形态(键盘钩子查到
+                // Entry 时也走下载,源信息从 store 取)。
+                if let Some(entry) = ctx.state.clipboard().get(&entry_id) {
+                    let self_dev2 = ctx.state.self_device_id().unwrap_or_default();
+                    if entry.origin_device != self_dev2 && entry.is_files {
+                        let bytes = build_hdrop_bytes(&[]);
+                        match unsafe { write_real_hdrop(ctx.hwnd, &bytes) } {
+                            RealHdropOutcome::Written(seq) => {
+                                tracing::debug!(id = %entry_id, "远端条目空真 HDROP 已写入(统一键盘钩子路径)");
+                                ctx.pending_deferred = Some(DeferredShell::Entry(entry_id));
+                                ctx.self_writes.remember(seq);
+                                return;
+                            }
+                            RealHdropOutcome::Failed(msg) => {
+                                tracing::warn!(id = %entry_id, msg, "远端条目空真 HDROP 写入失败");
+                                ctx.pending_deferred = None;
+                                return;
+                            }
+                        }
+                    }
+                }
                 match unsafe { claim_deferred_files(ctx.hwnd) } {
                     ClaimOutcome::Claimed(seq) => {
                         tracing::debug!(id = %entry_id, "剪切板确认:文件延迟渲染壳已挂");
-                        // 壳声明成功:整槽置换(陈旧 id 不滞留,重确认
-                        // 同/异条目都落新 id)
                         ctx.pending_deferred = Some(DeferredShell::Entry(entry_id));
                         ctx.self_writes.remember(seq);
                     }

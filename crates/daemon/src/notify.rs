@@ -64,7 +64,7 @@ fn notify_channel() -> &'static std::sync::mpsc::Sender<NoteMsg> {
 #[cfg(not(test))]
 fn deliver_note(title: &str, body: &str) {
     let mut n = notify_rust::Notification::new();
-    n.appname("Synshu").summary(title).body(body);
+    n.app_id("com.mtdss.ui").summary(title).body(body);
     if let Some(icon) = find_app_icon() {
         n.icon(icon.to_string_lossy().as_ref());
     }
