@@ -30,7 +30,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { fetchThumb } from "../clipboard/EntryCard";
 import { IcFileTyped, type IconTintKey } from "../components/icons";
-import { fmtMtime, fmtSize, type FsEntry } from "../lib/browse";
+import { fmtSize, type FsEntry } from "../lib/browse";
 import {
   CLIP_TARGET_ERROR,
   pasteComplete,
@@ -49,17 +49,8 @@ import {
   daemonTransferResume,
   listenTransfer,
 } from "../lib/daemon";
-import { fileTypeName, fileTypeTintKey } from "../lib/filetype";
-import {
-  applyAllDecisions,
-  groupConflicts,
-  policyFromDecisions,
-  scanConflicts,
-  undecidedCount,
-  type Conflict,
-  type ConflictDecision,
-  type DecisionMap,
-} from "../lib/conflict";
+import { scanConflicts, type Conflict } from "../lib/conflict";
+import { fileTypeTintKey } from "../lib/filetype";
 import { fmtSpeed, isTerminalState, progressRatio, type TransferFrame } from "../lib/transfer";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
@@ -144,6 +135,14 @@ const metaStyle: CSSProperties = {
 /// 内部滚动)。46px/行(36 缩略格 + 2×4 行距 + 2 间隙)+ 上下 8px 内衬。
 const CLIP_XFER_MAX_ROWS = 10;
 const CLIP_XFER_LIST_MAX_H = CLIP_XFER_MAX_ROWS * 46 + 16;
+
+/// 目标缺失错误态的居中标题(targetError 相位;R4l 随对话面板退役新立,
+/// 词面同款)。
+const centerTitleStyle: CSSProperties = {
+  fontSize: 14,
+  fontWeight: 600,
+  color: "var(--text)",
+};
 
 const listStyle: CSSProperties = {
   flex: "1 1 auto",
@@ -291,75 +290,7 @@ const centerStyle: CSSProperties = {
 
 /// 重名对话叠层(mask + 面板;App.css .dialog-mask/.dialog 面的内联镜像
 /// ——本窗独立页不进主窗样式包)。
-const maskStyle: CSSProperties = {
-  position: "fixed",
-  inset: 0,
-  zIndex: 60,
-  background: "var(--mask)",
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-};
 
-const panelStyle: CSSProperties = {
-  width: 360,
-  maxWidth: "calc(100vw - 32px)",
-  background: "var(--surface)",
-  borderRadius: 8,
-  boxShadow: "var(--shadow-card)",
-  padding: "16px 18px",
-};
-
-const panelTitleStyle: CSSProperties = {
-  margin: "0 0 8px",
-  fontSize: 14,
-  fontWeight: 600,
-  color: "var(--text)",
-};
-
-const panelBodyStyle: CSSProperties = {
-  margin: "0 0 12px",
-  fontSize: 12.5,
-  color: "var(--muted)",
-  lineHeight: 1.7,
-};
-
-const conflictRowStyle: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: 8,
-  padding: "6px 0",
-  borderTop: "1px solid var(--rowhair)",
-};
-
-const conflictNameStyle: CSSProperties = {
-  fontSize: 12.5,
-  fontWeight: 600,
-  color: "var(--text)",
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-  whiteSpace: "nowrap",
-  minWidth: 0,
-  flex: "1 1 auto",
-};
-
-const conflictMetaStyle: CSSProperties = {
-  fontSize: 11,
-  color: "var(--muted)",
-  flexShrink: 0,
-};
-
-const decidedStyle: CSSProperties = {
-  fontSize: 11.5,
-  color: "var(--muted)",
-  flexShrink: 0,
-};
-
-const actionsStyle: CSSProperties = {
-  display: "flex",
-  justifyContent: "flex-end",
-  gap: 8,
-};
 
 // ---------- 子件 ----------
 
@@ -426,123 +357,6 @@ function MiniThumb({ id, index, name }: { id: string; index: number; name: strin
 }
 
 /// 冲突问询行单侧描述:类型 + 大小(文件)+ 修改时间(目标侧且非 0)。
-/// 主窗 ConflictDialog sideText 逐字镜像(类型词与三视图同源
-/// fileTypeName,spec §8;空名取词表的「文件夹」/「文件」两词)。
-function sideText(isDir: boolean, size: number, mtime?: number): string {
-  const type = fileTypeName("", isDir);
-  if (isDir) return type;
-  const sizePart = `${type},${fmtSize(size, false)}`;
-  return mtime != null && mtime !== 0 ? `${sizePart},${fmtMtime(mtime)}` : sizePart;
-}
-
-/// 重名对话(R3b):逻辑面与主窗 ConflictDialog 同源(lib/conflict 全套
-/// 纯函数 + conflict.* 同词面),样式以内联镜像(独立页无 App.css)。
-/// 四键:跳过/覆盖逐条 + 批量 全部跳过/全部覆盖(只作用剩余未决项);
-/// 全部决完自动放行。取消(Esc 经窗级收口/遮罩点击)= 放弃本次(关窗,
-/// 作业尚未起)。
-function TransferConflictDialog({
-  conflicts,
-  onResolve,
-  onCancel,
-}: {
-  conflicts: Conflict[];
-  onResolve(policy: TransferPolicy): void;
-  onCancel(): void;
-}) {
-  const { t } = useTranslation();
-  const [decisions, setDecisions] = useState<DecisionMap>({});
-  // 冲突集翻批即清决策(同一会话内预扫结果变化属异常路径,重置最诚实)。
-  useEffect(() => {
-    setDecisions({});
-  }, [conflicts]);
-
-  const { single, rows } = groupConflicts(conflicts);
-  const undecided = undecidedCount(rows, decisions);
-
-  // 单行决策:决策表在 setState 外计算(StrictMode 双调 updater 防御,
-  // 主窗 ConflictDialog 同款纪律),最后一条未决即刻落定放行。
-  const decide = (rel: string, d: ConflictDecision) => {
-    const next = { ...decisions, [rel]: d };
-    setDecisions(next);
-    if (undecidedCount(rows, next) === 0) {
-      onResolve(policyFromDecisions(rows, next));
-    }
-  };
-  const decideAll = (d: ConflictDecision) => {
-    const next = applyAllDecisions(decisions, rows, d);
-    setDecisions(next);
-    onResolve(policyFromDecisions(rows, next));
-  };
-
-  return (
-    <div style={maskStyle} role="presentation" onClick={onCancel}>
-      <div
-        style={panelStyle}
-        role="alertdialog"
-        aria-modal="true"
-        aria-label={t("conflict.title")}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <p style={panelTitleStyle}>{t("conflict.title")}</p>
-        <p style={panelBodyStyle}>
-          {single
-            ? t("conflict.singleBody", { name: rows[0]?.rel ?? "" })
-            : t("conflict.batchBody", { count: rows.length })}
-        </p>
-        <div style={{ marginBottom: 14, maxHeight: 240, overflowY: "auto" }}>
-          {rows.map((c) => (
-            <div key={c.rel} style={conflictRowStyle}>
-              <div style={{ minWidth: 0, flex: "1 1 auto" }}>
-                <div style={conflictNameStyle} title={c.rel}>
-                  {c.rel}
-                </div>
-                <div style={conflictMetaStyle}>
-                  {t("conflict.src")} {sideText(c.src_is_dir, c.src_size)}
-                  {" · "}
-                  {t("conflict.dst")} {sideText(c.dst_is_dir, c.dst_size, c.dst_mtime_ms)}
-                </div>
-              </div>
-              {decisions[c.rel] == null ? (
-                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                  <button type="button" style={btnStyle} onClick={() => decide(c.rel, "skip")}>
-                    {t("conflict.skip")}
-                  </button>
-                  <button
-                    type="button"
-                    style={btnStyle}
-                    onClick={() => decide(c.rel, "overwrite")}
-                  >
-                    {t("conflict.overwrite")}
-                  </button>
-                </div>
-              ) : (
-                <span style={decidedStyle}>
-                  {decisions[c.rel] === "skip"
-                    ? t("conflict.willSkip")
-                    : t("conflict.willOverwrite")}
-                </span>
-              )}
-            </div>
-          ))}
-        </div>
-        <div style={actionsStyle}>
-          <Btn onClick={onCancel}>{t("common.cancel")}</Btn>
-          {!single && (
-            <>
-              <Btn onClick={() => decideAll("skip")}>
-                {t("conflict.skipAll", { count: undecided })}
-              </Btn>
-              <Btn primary onClick={() => decideAll("overwrite")}>
-                {t("conflict.overwriteAll", { count: undecided })}
-              </Btn>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 // ---------- 主件 ----------
 
 export default function TransferWindow() {
@@ -606,7 +420,7 @@ export default function TransferWindow() {
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [claim, phase]);
+  }, [claim, phase, conflicts]);
 
   /// 同参重试面(failed 相位):重发 transfer_start(引擎侧续传),沿用
   /// 上次冲突裁决。
@@ -897,6 +711,22 @@ export default function TransferWindow() {
     preScan(id, tgt, c);
   }, [preScan]);
 
+  /// R4l 重名内联问询:全部跳过/全部覆盖两键(批量裁决,无逐条面——
+  /// 清单里的同名行肉眼可辨,Explorer 同款两键语义)。
+  const resolveConflicts = useCallback(
+    (d: "skip" | "overwrite") => {
+      const id = entryIdRef.current;
+      const tgt = targetRef.current;
+      const cs = conflicts ?? [];
+      if (id === "" || tgt === "" || cs.length === 0) return;
+      const names = cs.map((c) => c.rel);
+      const policy: TransferPolicy =
+        d === "skip" ? { skip: names, overwrite: [] } : { skip: [], overwrite: names };
+      startTransfer(id, tgt, policy);
+    },
+    [conflicts, startTransfer],
+  );
+
   const retryStart = useCallback(() => {
     const run = lastRunRef.current;
     if (run == null) return;
@@ -925,7 +755,7 @@ export default function TransferWindow() {
     return (
       <div style={rootStyle}>
         <div style={centerStyle}>
-          <div style={{ ...panelTitleStyle, margin: 0, fontSize: 15 }}>
+          <div style={{ ...centerTitleStyle, margin: 0, fontSize: 15 }}>
             {t("clipxfer.noTarget")}
           </div>
           <div style={mutedStyle}>{t("clipxfer.noTargetHint")}</div>
@@ -981,6 +811,20 @@ export default function TransferWindow() {
       <div ref={footElRef} style={footStyle}>
         {(phase === "loading" || (phase === "ready" && conflicts == null)) && (
           <span style={mutedStyle}>{t("clipxfer.prepare")}</span>
+        )}
+
+        {/* R4l 用户钦定:重名不再叠二层弹窗——footer 内联问询(Explorer
+            粘贴语义:全部覆盖/全部跳过,两键放行;清单行可见同名项)。 */}
+        {phase === "ready" && conflicts != null && (
+          <>
+            <span style={mutedStyle}>
+              {t("clipxfer.conflictLine", { count: conflicts.length })}
+            </span>
+            <Btn onClick={() => resolveConflicts("skip")}>{t("clipxfer.conflictSkipAll")}</Btn>
+            <Btn primary onClick={() => resolveConflicts("overwrite")}>
+              {t("clipxfer.conflictOverwriteAll")}
+            </Btn>
+          </>
         )}
 
         {phase === "scanError" && (
@@ -1049,19 +893,6 @@ export default function TransferWindow() {
         )}
       </div>
 
-      {/* 重名对话叠层(ready 基底之上;放行 = 按裁决起作业,取消 = 关窗) */}
-      {conflicts != null && (
-        <TransferConflictDialog
-          conflicts={conflicts}
-          onResolve={(policy) => {
-            const id = entryIdRef.current;
-            const tgt = targetRef.current;
-            if (id === "" || tgt === "") return;
-            startTransfer(id, tgt, policy);
-          }}
-          onCancel={closeWindow}
-        />
-      )}
     </div>
   );
 }
