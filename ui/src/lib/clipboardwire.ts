@@ -34,6 +34,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export interface WireEntryFile {
   name: string;
   size: number;
+  /// R4m 图标统一面(仅 transfer claim 响应携带;list 面的条目文件
+  /// 不带):path 供 EntryThumb 缩略图取数,is_dir 供文件夹图标。
+  path?: string;
+  is_dir?: boolean;
 }
 
 /// 剪切板条目(见模块注:字段与 daemon 投影逐字对齐,text/truncated_total
@@ -230,7 +234,10 @@ export interface TransferPolicy {
 /// `clipboard.arm_shell {device, files}` -> {ok}(R4d:Synshu Ctrl+C **只挂壳
 /// 不记条**——用户钦定 Synshu 复制不进超级剪切板;R4i 载荷携 name/size
 /// 存 direct claim,传输窗口 claim 面取料)。
-export async function armShell(device: string, files: { path: string; name: string; size: number }[]): Promise<{ ok: boolean }> {
+export async function armShell(
+  device: string,
+  files: { path: string; name: string; size: number; is_dir: boolean }[],
+): Promise<{ ok: boolean }> {
   return invoke<{ ok: boolean }>("clipboard_arm_shell", { device, files });
 }
 

@@ -23,7 +23,7 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
-import { IcCopy, IcFileTyped, IcToTop, type IconTintKey } from "../components/icons";
+import { IcCopy, IcFileTyped, IcFolder, IcToTop, type IconTintKey } from "../components/icons";
 import { entrySubtitle, humanSize, kindText, relTime } from "../lib/clipboardui";
 import { getThumb, type WireEntry } from "../lib/clipboardwire";
 import { fileTypeTintKey, type FileTypeTintKey } from "../lib/filetype";
@@ -270,6 +270,15 @@ const peekStyle: CSSProperties = {
 /// 占位方块(缩略图缺位/缺图):对应文件类型淡染底 + 角标页形。
 /// export 仅面扩(HistoryPage 展开行懒缩略格复用,零行为改动)。
 export function TintedTile({ name }: { name: string }) {
+  // R4m 图标统一面:目录行(尾分隔符,V3-3 波 4 目录行形态)= 文件夹
+  // 图标,与主页面平铺/列表同语义。
+  if (name.endsWith("/") || name.endsWith("\\")) {
+    return (
+      <span style={{ ...tileBaseStyle, background: "var(--rowhair)" }} title={name}>
+        <IcFolder size={22} />
+      </span>
+    );
+  }
   const tint = fileTypeTintKey(name, false);
   return (
     <span

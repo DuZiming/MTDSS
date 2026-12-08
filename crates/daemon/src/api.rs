@@ -2589,7 +2589,8 @@ async fn clipboard_arm_shell(state: &Arc<DaemonState>, params: Value) -> Result<
                 .unwrap_or_default();
         }
         let size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
-        files.push(crate::clipboard::cmd::ClipShellFile { path, name, size });
+        let is_dir = v.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
+        files.push(crate::clipboard::cmd::ClipShellFile { path, name, size, is_dir });
     }
     if files.is_empty() {
         return Err(RpcError { code: ERR_INVALID_PARAMS, message: "files 不得为空".into(), data: None });
@@ -2635,7 +2636,14 @@ async fn clipboard_transfer_claim(state: &Arc<DaemonState>, params: Value) -> Re
             "files": entry
                 .files
                 .iter()
-                .map(|f| json!({ "name": f.name, "size": f.size }))
+                .map(|f| json!({
+                    "name": f.name,
+                    "size": f.size,
+                    // R4m 图标统一面:path 供 EntryThumb 取缩略图,is_dir
+                    // 由尾分隔符推得(V3-3 波 4 目录行=尾斜杠零文件清单条目)。
+                    "path": f.path,
+                    "is_dir": f.path.ends_with('/') || f.path.ends_with('\\'),
+                }))
                 .collect::<Vec<_>>(),
             "total_size": entry.total_size,
             "origin_device": origin,
@@ -2653,7 +2661,7 @@ async fn clipboard_transfer_claim(state: &Arc<DaemonState>, params: Value) -> Re
             "files": claim
                 .files
                 .iter()
-                .map(|f| json!({ "name": f.name, "size": f.size }))
+                .map(|f| json!({ "name": f.name, "size": f.size, "path": f.path, "is_dir": f.is_dir }))
                 .collect::<Vec<_>>(),
             "total_size": total,
             "origin_device": claim.device,
@@ -2750,6 +2758,7 @@ async fn clipboard_paste_complete(state: &Arc<DaemonState>, params: Value) -> Re
             path: dir.join(&name).to_string_lossy().into_owned(),
             name,
             size: 0,
+            is_dir: false,
         })
         .collect();
     // 恰配守卫在泵臂(与壳同线程串行,check+write 原子);此处只透传

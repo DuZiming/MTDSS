@@ -69,6 +69,9 @@ pub(crate) struct ClipShellFile {
     pub path: String,
     pub name: String,
     pub size: u64,
+    /// R4m 图标统一面:UI 侧 FsEntry 有 is_dir,携入供弹窗行渲染文件夹
+    /// 图标(与主页面平铺同语义)。
+    pub is_dir: bool,
 }
 
 /// 远端直接壳的 claim 载荷(R4i):DaemonState 单槽持有,传输窗口经

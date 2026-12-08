@@ -34,11 +34,18 @@ import { daemonDevices } from "../lib/daemon";
 import type { DeviceInfo } from "../lib/derived";
 import { deviceColorMap } from "../lib/favorites";
 
-/// 叠卡几何:后卡露 12px 底边(spec §5),最多可视 4 层(更深的盖在层下,
-/// 淡出防重复边),叠位区底部留 4 层储备。
-const PEEK_STEP = 12;
+/// 叠卡几何(R4m 用户钦定 C 方案「微旋牌堆」):正方形同尺寸卡居中,
+/// 顶卡完整可见,下层微旋错位露轮廓(±1.5° 随手感,深层定格在第二档
+/// 几何防糊成一团),最多可视 4 层(更深的淡出防重复边)。叠位区底部
+/// 留 28px 储备(第二档 y 偏移 20 + 边缘余量)。
 const MAX_PEEK = 4;
-const PEEK_RESERVE = PEEK_STEP * MAX_PEEK;
+const PEEK_RESERVE = 28;
+/// 深度 → (旋转角, x 偏移, y 偏移):C 方案两档几何(深于 2 定格)。
+const peekGeom = (d: number): { rot: number; dx: number; dy: number } => {
+  if (d <= 0) return { rot: 0, dx: 0, dy: 0 };
+  if (d === 1) return { rot: 1.6, dx: 6, dy: 10 };
+  return { rot: -2, dx: -4, dy: 20 };
+};
 
 /// 滚轮翻面语义(单手势单档,评审 F2):
 /// - 静默间隔 >QUIET_WHEEL_MS 无滚轮事件 = 新手势(重置累计与单翻闩);
@@ -70,10 +77,12 @@ const stackStyle: CSSProperties = {
   margin: "12px 12px 0",
 };
 
+/// 卡槽(R4m C 方案):居中正方形(边长 side 由 ResizeObserver 量叠位
+/// 区取 min(宽, 高-储备),JS 定边避开 aspect-ratio 在 abs 盒上的拉伸
+/// 歧义);transform 留给逐深度微旋几何。
 const cardSlotStyle: CSSProperties = {
   position: "absolute",
-  inset: 0,
-  bottom: PEEK_RESERVE,
+  top: 0,
   transition: "transform 150ms ease",
 };
 
@@ -184,6 +193,8 @@ export default function CurrentPage({
   const accRef = useRef(0);
   const latchRef = useRef(false);
   const lastWheelRef = useRef(0);
+  /// 正方形卡边长(R4m C 方案):量叠位区 min(宽, 高-储备),下限 220。
+  const [side, setSide] = useState(340);
 
   const cards = useMemo(() => (entries != null ? currentCards(entries) : null), [entries]);
   /// 翻面索引渲染期钳制(卡组缩水/重拉后不悬空)。
@@ -262,6 +273,21 @@ export default function CurrentPage({
   useEffect(() => {
     countRef.current = cards?.length ?? 0;
   }, [cards]);
+
+  /// 正方形边长(R4m C 方案):ResizeObserver 量叠位区(空态回填/装载
+  /// 上屏后 ref 在场,同 wheel 监听的 stackMounted 键)。
+  useEffect(() => {
+    if (!stackMounted) return;
+    const el = stackRef.current;
+    if (el == null) return;
+    const ro = new ResizeObserver(() => {
+      const r = el.getBoundingClientRect();
+      const v = Math.floor(Math.min(r.width, r.height - PEEK_RESERVE));
+      if (v >= 220) setSide(v);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [stackMounted]);
 
   /// 滚轮翻面(原生非 passive;React 根面 wheel 监听 passive 化,
   /// preventDefault 会失效——翻面绝不滚动壳页)。单手势单档(见
@@ -372,17 +398,22 @@ export default function CurrentPage({
         {cards.map((e, j) => {
           if (j < idx) return null; // 已翻过的新卡:全遮无交互,不进 DOM(评审 M②)
           const isTop = j === idx;
-          const step = Math.min(Math.max(j - idx, 0), MAX_PEEK);
+          const depth = Math.min(Math.max(j - idx, 0), MAX_PEEK);
+          const g = peekGeom(Math.min(depth, 2));
           const badge = badgeOf(e.last_device);
           return (
             <div
               key={e.id}
               style={{
                 ...cardSlotStyle,
-                transform: `translateY(${step * PEEK_STEP}px)`,
+                width: side,
+                height: side,
+                left: "50%",
+                marginLeft: -side / 2,
+                transform: `rotate(${g.rot}deg) translate(${g.dx}px, ${g.dy}px)`,
                 zIndex: isTop ? cards.length + 1 : cards.length - j,
                 pointerEvents: isTop ? "auto" : "none",
-                opacity: j - idx > MAX_PEEK ? 0 : 1,
+                opacity: depth > MAX_PEEK ? 0 : 1,
               }}
             >
               <EntryCard

@@ -2061,7 +2061,7 @@ export default function App() {
       // 粘贴接线,fire-and-forget——内部剪贴板语义不动,失败仅丢壳不拦
       // 内部粘贴)。
       // R4i:携 name/size(远端臂存 direct claim,传输窗口 claim 面取料)
-      const files = entries.map((e) => ({ path: e.path, name: e.name, size: e.size }));
+      const files = entries.map((e) => ({ path: e.path, name: e.name, size: e.size, is_dir: e.is_dir }));
       armShell(cur.device, files).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
     },
     [nav.current, selection, rows],
@@ -2404,7 +2404,7 @@ export default function App() {
       }
       setClip({ device: groups[0].device, entries: groups[0].entries, cut });
       // R4c:快捷目录面同接线
-      const ffiles = groups[0].entries.map((e: FsEntry) => ({ path: e.path, name: e.name, size: e.size }));
+      const ffiles = groups[0].entries.map((e: FsEntry) => ({ path: e.path, name: e.name, size: e.size, is_dir: e.is_dir }));
       armShell(groups[0].device, ffiles).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
     },
     [nav.current, pushToast, t],

@@ -28,7 +28,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Reac
 import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-import { fetchThumb } from "../clipboard/EntryCard";
+import EntryThumb from "../components/EntryThumb";
 import { IcFileTyped, type IconTintKey } from "../components/icons";
 import { fmtSize, type FsEntry } from "../lib/browse";
 import {
@@ -312,6 +312,9 @@ function Btn({
 }
 
 /// 类型淡染占位格(缩略图缺位;EntryCard TintedTile 的 36px 缩配)。
+/// 行图标(R4m 图标统一面):平铺同款 EntryThumb——目录=文件夹图标、
+/// 图/视频=preview_open 真缩略图(懒取,回环口)、其余=类型图标。
+/// 条目路径缺席(旧 daemon)回退 MiniTint 淡染方块(向后兼容)。
 function MiniTint({ name }: { name: string }) {
   const tint = fileTypeTintKey(name, false);
   const tintVar =
@@ -328,32 +331,24 @@ function MiniTint({ name }: { name: string }) {
   );
 }
 
-/// 单格缩略图:得图出图,缺图落类型淡染占位(懒取复用 EntryCard 的会话
-/// 级缓存 fetchThumb——同一 (id,index) 双窗共享,失败不毒化格位)。
-function MiniThumb({ id, index, name }: { id: string; index: number; name: string }) {
-  const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    void fetchThumb(id, index).then((u) => {
-      if (live) setUrl(u);
-    });
-    return () => {
-      live = false;
-    };
-  }, [id, index]);
-  if (url != null) {
-    return (
-      <span style={{ ...tileStyle, background: "var(--rowhair)" }} title={name}>
-        <img
-          src={url}
-          alt=""
-          draggable={false}
-          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-        />
-      </span>
-    );
-  }
-  return <MiniTint name={name} />;
+function RowIcon({ f, device }: { f: TransferClaim["files"][number]; device: string }) {
+  if (f.path == null) return <MiniTint name={f.name} />;
+  return (
+    <span style={{ ...tileStyle, background: "var(--rowhair)" }} title={f.name}>
+      <EntryThumb
+        entry={{
+          name: f.name,
+          path: f.path,
+          size: f.size,
+          mtime_ms: 0,
+          is_dir: f.is_dir ?? false,
+        }}
+        device={device}
+        w={72}
+        iconSize={f.is_dir ? 20 : 18}
+      />
+    </span>
+  );
 }
 
 /// 冲突问询行单侧描述:类型 + 大小(文件)+ 修改时间(目标侧且非 0)。
@@ -362,7 +357,7 @@ function MiniThumb({ id, index, name }: { id: string; index: number; name: strin
 export default function TransferWindow() {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>("boot");
-  const [entryId, setEntryId] = useState<string>("");
+  const [, setEntryId] = useState<string>("");
   const [target, setTarget] = useState<string>("");
   const [claim, setClaim] = useState<TransferClaim | null>(null);
   const [conflicts, setConflicts] = useState<Conflict[] | null>(null);
@@ -792,13 +787,9 @@ export default function TransferWindow() {
 
       {/* 文件清单(缩略格懒取;EntryCard 会话缓存共享;>10 行内滚) */}
       <div ref={listElRef} style={listStyle}>
-        {claim?.files.map((f, i) => (
-          <div key={`${i}:${f.name}`} style={rowStyle}>
-            {i < claim.thumbs_n && entryId !== "" ? (
-              <MiniThumb id={entryId} index={i} name={f.name} />
-            ) : (
-              <MiniTint name={f.name} />
-            )}
+        {claim?.files.map((f) => (
+          <div key={`${f.path ?? ""}:${f.name}`} style={rowStyle}>
+            <RowIcon f={f} device={claim.origin_device} />
             <span style={rowNameStyle} title={f.name}>
               {f.name}
             </span>
@@ -820,10 +811,12 @@ export default function TransferWindow() {
             <span style={mutedStyle}>
               {t("clipxfer.conflictLine", { count: conflicts.length })}
             </span>
-            <Btn onClick={() => resolveConflicts("skip")}>{t("clipxfer.conflictSkipAll")}</Btn>
-            <Btn primary onClick={() => resolveConflicts("overwrite")}>
-              {t("clipxfer.conflictOverwriteAll")}
-            </Btn>
+            <span style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+              <Btn onClick={() => resolveConflicts("skip")}>{t("clipxfer.conflictSkipAll")}</Btn>
+              <Btn primary onClick={() => resolveConflicts("overwrite")}>
+                {t("clipxfer.conflictOverwriteAll")}
+              </Btn>
+            </span>
           </>
         )}
 
