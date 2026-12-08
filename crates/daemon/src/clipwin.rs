@@ -150,6 +150,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyWindow, HWND_MESSAGE,
     MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PM_REMOVE, QS_ALLINPUT, RegisterClassW, TranslateMessage,
@@ -305,6 +306,76 @@ thread_local! {
 // ---------------------------------------------------------------------------
 
 /// 启动剪切板消息窗(仅 Windows;`Daemon::start_inner` 托盘同门处调用):
+/// WH_KEYBOARD_LL 钩子 ID(R4f:远端文件粘贴意图检测)。
+static KBD_HOOK: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+
+/// 键盘钩子回调(R4f):拦截 Ctrl+V → 查 pending 远端壳 → 前台探测 →
+/// 触发传输窗口。**不消费按键**(始终 CallNextHookEx 放行——Explorer
+/// 的空 HDROP 粘贴无害)。
+unsafe extern "system" fn kbd_hook_proc(
+    code: i32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if code >= 0 && wparam == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN as usize {
+        let kb = &*(lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT);
+        let vk = kb.vkCode;
+        if vk == 0x56 {
+            // V 键:检查 Ctrl 按下(GetAsyncKeyState(VK_CONTROL) 高位)
+            let ctrl = (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x11) as i32) < 0;
+            if ctrl {
+                kbd_on_paste();
+            }
+        }
+    }
+    windows_sys::Win32::UI::WindowsAndMessaging::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+/// Ctrl+V 检测面:前台探测 + pending 远端壳 → 传输窗口流。
+fn kbd_on_paste() {
+    // 仅在前台是 Explorer/桌面时触发(粘贴意图过滤,同 R4b 语义)
+    let target = crate::clipboard::paste_target::detect_paste_target();
+    let Some(target) = target else { return };
+    // 有 pending 远端壳才触发:查 pump 线程的 pending 槽
+    PUMP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(ctx) = slot.as_mut() else { return };
+        let Some(shell) = ctx.pending_deferred.clone() else { return };
+        match shell {
+            DeferredShell::Direct { device, paths } => {
+                let self_dev = ctx.state.self_device_id().unwrap_or_default();
+                if device == self_dev { return; }
+                // 远端 → 直接启动下载(经运行时投递,不在钩子回调 await)
+                tracing::info!(
+                    device = %device,
+                    n = paths.len(),
+                    target = %target.display(),
+                    "键盘钩子:Ctrl+V + 远端壳 → 直接下载到目标目录"
+                );
+                ctx.pending_deferred = None;
+                let state = Arc::clone(&ctx.state);
+                let dev = device;
+                let pbs: Vec<String> = paths.clone();
+                let dir = target.to_string_lossy().into_owned();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ctx.rt.spawn(async move {
+                        let policy = mtdss_core::transport::intake::TransferPolicy::default();
+                        let _ = state.jobs().start_download(
+                            &state, &dev, pbs, &dir, policy, false, &[],
+                        );
+                        tracing::info!(device = %dev, dir = %dir, "键盘钩子触发的下载已启动");
+                    });
+                }));
+                crate::notify::notify_one("超级剪切板", &format!("开始拉取 {} 个文件到 {}", paths.len(), target.display()));
+            }
+            DeferredShell::Entry(_) => {
+                // 条目壳(超级剪切板复制按钮):本机直写已在 dispatch 处理;
+                // 远端走延迟渲染 + WM_RENDERFORMAT(既有路径)
+            }
+        }
+    });
+}
+
 /// 恰一次领取命令缝接收端(`state.clip_cmd_take` 单槽,二次调用即
 /// false),捕获 daemon 运行时句柄,起专属泵线程。返回是否完成领取
 /// (false = 接收端已被领走/线程起不来——前者意味着已有窗在场)。
@@ -404,6 +475,18 @@ fn clipwin_thread(
     } != 0;
     if !hotkey_ok {
         tracing::warn!("Alt+Shift+V 热键注册失败(组合键可能被其他程序占用)");
+    }
+
+    // R4f:WH_KEYBOARD_LL 钩子(远端文件粘贴意图检测)——在泵线程安装
+    // (钩子回调投递到安装线程;泵有消息循环 = 正确宿主)。失败仅 warn。
+    let kbd_hook = unsafe {
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), std::ptr::null_mut(), 0)
+    };
+    if !kbd_hook.is_null() {
+        let _ = KBD_HOOK.set(kbd_hook as isize);
+        tracing::info!("WH_KEYBOARD_LL 键盘钩子已安装(R4f 远端粘贴检测)");
+    } else {
+        tracing::warn!("WH_KEYBOARD_LL 键盘钩子安装失败(远端粘贴检测退化到 WM_RENDERFORMAT)");
     }
 
     // 泵循环(tray 同款):空档轮询命令缝;有消息立即泵干,无消息
@@ -578,7 +661,30 @@ fn dispatch_cmd(cmd: ClipCmd) {
                     }
                     return;
                 }
-                // 远端:延迟渲染 + 传输小窗(文件不在本机)
+                // 远端(R4f 键盘钩子方案,替代延迟渲染):写真**空** HDROP
+                // (真实数据在剪贴板上,向日葵/剪贴板管理器读取得到空表,
+                // 不会清板——延迟壳在管理器环境下的固有权衡彻底旁路)。
+                // pending 槽保留远端信息;粘贴意图由 WH_KEYBOARD_LL 拦截
+                // Ctrl+V + 前台探测触发传输窗口(WM_RENDERFORMAT 路径
+                // 全部退役)。
+                let bytes = build_hdrop_bytes(&[]);
+                match unsafe { write_real_hdrop(ctx.hwnd, &bytes) } {
+                    RealHdropOutcome::Written(seq) => {
+                        tracing::debug!(
+                            device = %device,
+                            n = paths.len(),
+                            "远端空真 HDROP 已写入(粘贴意图由键盘钩子检测)"
+                        );
+                        ctx.pending_deferred =
+                            Some(DeferredShell::Direct { device, paths });
+                        ctx.self_writes.remember(seq);
+                    }
+                    RealHdropOutcome::Failed(msg) => {
+                        ctx.pending_deferred = None;
+                        tracing::warn!(msg, "远端空真 HDROP 写入失败");
+                    }
+                }
+                /* 延迟渲染退役(注释保历史):
                 match unsafe { claim_deferred_files(ctx.hwnd) } {
                     ClaimOutcome::Claimed(seq) => {
                         tracing::debug!(
@@ -598,6 +704,7 @@ fn dispatch_cmd(cmd: ClipCmd) {
                         tracing::warn!("直接文件壳挂载失败(剪切板未动)");
                     }
                 }
+                延迟渲染退役 */
             }
             ClipCmd::SetDeferredFiles { entry_id } => {
                 // **本机条目旁路(R4e)**:origin==self 的条目,文件路径在

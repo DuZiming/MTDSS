@@ -2059,7 +2059,7 @@ export default function App() {
       // 粘贴接线,fire-and-forget——内部剪贴板语义不动,失败仅丢壳不拦
       // 内部粘贴)。
       const paths = entries.map((e) => e.path);
-      void armShell(cur.device, paths).catch(() => {});
+      armShell(cur.device, paths).then((r) => pushToast({ title: "armShell ok", body: String(r.ok), tone: "info" })).catch((e) => pushToast({ title: "armShell failed", body: String(e), tone: "error" }));
     },
     [nav.current, selection, rows],
   );
@@ -2402,7 +2402,7 @@ export default function App() {
       setClip({ device: groups[0].device, entries: groups[0].entries, cut });
       // R4c:快捷目录面同接线
       const fpaths = groups[0].entries.map((e: FsEntry) => e.path);
-      void armShell(groups[0].device, fpaths).catch(() => {});
+      armShell(groups[0].device, fpaths).then((r) => pushToast({ title: "armShell ok", body: String(r.ok), tone: "info" })).catch((e) => pushToast({ title: "armShell failed", body: String(e), tone: "error" }));
     },
     [nav.current, pushToast, t],
   );
