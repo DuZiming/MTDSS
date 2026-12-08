@@ -667,6 +667,8 @@ export default function HistoryPage({
   const [qInput, setQInput] = useState("");
   const [q, setQ] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  /// R4n 日期组折叠面:key=组 label;收起的组只显组头(点击复原)。
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   /// 行悬停态(✕ 显隐;本窗无 App.css,:hover 走 JS 态,见模块注)。
   const [hoverId, setHoverId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -1001,8 +1003,37 @@ export default function HistoryPage({
         <div style={rowsWrapStyle}>
           {groups.map((g) => (
             <div key={g.label}>
-              <div style={dayHeadStyle}>{g.label}</div>
-              {g.entries.map((e) => (
+              <div
+                style={{ ...dayHeadStyle, cursor: "pointer", userSelect: "none" }}
+                role="button"
+                tabIndex={0}
+                aria-expanded={!collapsed.has(g.label)}
+                onClick={() =>
+                  setCollapsed((prev) => {
+                    const n = new Set(prev);
+                    if (n.has(g.label)) n.delete(g.label);
+                    else n.add(g.label);
+                    return n;
+                  })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.currentTarget.click();
+                  }
+                }}
+              >
+                <span style={{ marginRight: 6, fontSize: 10, color: "var(--muted)" }}>
+                  {collapsed.has(g.label) ? "▸" : "▾"}
+                </span>
+                {g.label}
+                {collapsed.has(g.label) && (
+                  <span style={{ marginLeft: 8, fontSize: 11, color: "var(--muted)" }}>
+                    {g.entries.length}
+                  </span>
+                )}
+              </div>
+              {!collapsed.has(g.label) && g.entries.map((e) => (
                 <HistoryRow
                   key={e.id}
                   entry={e}

@@ -79,11 +79,21 @@ const stackStyle: CSSProperties = {
 
 /// 卡槽(R4m C 方案):居中正方形(边长 side 由 ResizeObserver 量叠位
 /// 区取 min(宽, 高-储备),JS 定边避开 aspect-ratio 在 abs 盒上的拉伸
-/// 歧义);transform 留给逐深度微旋几何。
+/// 歧义);transform 留给逐深度微旋几何。R4n:transition 提到 200ms
+/// ease-out(翻面/循环滚动手感)。
 const cardSlotStyle: CSSProperties = {
   position: "absolute",
   top: 0,
-  transition: "transform 150ms ease",
+  transition: "transform 200ms ease-out, opacity 200ms ease-out",
+};
+
+/// 下层 ghost 卡面(R4n):纯表面(白卡 + 发丝边),无内容零取数。
+const ghostFaceStyle: CSSProperties = {
+  width: "100%",
+  height: "100%",
+  borderRadius: 10,
+  background: "var(--surface)",
+  border: "1px solid var(--hair)",
 };
 
 const barStyle: CSSProperties = {
@@ -315,7 +325,8 @@ export default function CurrentPage({
       if (latchRef.current || Math.abs(accRef.current) < WHEEL_STEP) return;
       latchRef.current = true; // 本手势已翻:吞后续动量
       accRef.current = 0;
-      setFlip((i) => Math.min(n - 1, Math.max(0, i + (d > 0 ? 1 : -1))));
+      // R4n 用户钦定:循环滚动(上滚下翻都 wrap,首尾相接)。
+      setFlip((i) => (i + (d > 0 ? 1 : -1) + n) % n);
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
@@ -412,31 +423,42 @@ export default function CurrentPage({
                 marginLeft: -side / 2,
                 transform: `rotate(${g.rot}deg) translate(${g.dx}px, ${g.dy}px)`,
                 zIndex: isTop ? cards.length + 1 : cards.length - j,
-                pointerEvents: isTop ? "auto" : "none",
+                pointerEvents: "auto",
                 opacity: depth > MAX_PEEK ? 0 : 1,
+                boxShadow: isTop
+                  ? "0 2px 6px rgba(31,31,38,0.10), 0 10px 28px rgba(31,31,38,0.12)"
+                  : "0 1px 3px rgba(31,31,38,0.08)",
+                borderRadius: 10,
+                cursor: isTop ? "default" : "pointer",
               }}
+              onClick={isTop ? undefined : () => setFlip(j)}
             >
-              <EntryCard
-                entry={e}
-                now={now}
-                deviceName={badge.name}
-                dotColor={badge.color}
-                canMakeNewest={j > 0}
-                actionBusy={actBusy}
-                onCopy={onCopyEntry}
-                onMakeNewest={onMakeNewest}
-              />
+              {isTop ? (
+                <EntryCard
+                  entry={e}
+                  now={now}
+                  deviceName={badge.name}
+                  dotColor={badge.color}
+                  canMakeNewest={j > 0}
+                  actionBusy={actBusy}
+                  onCopy={onCopyEntry}
+                  onMakeNewest={onMakeNewest}
+                />
+              ) : (
+                // R4n 用户钦定(mockup 同形):下层=纯卡面轮廓(无内容无
+                // 按钮,不取缩略图零成本),点击轮廓翻到该卡。
+                <div style={ghostFaceStyle} />
+              )}
             </div>
           );
         })}
       </div>
-      <div style={barStyle}>
-        {errLine != null ? (
+      {/* R4n 用户钦定:底栏提示行撤(无用且丑);仅错误行在场时渲染。 */}
+      {errLine != null && (
+        <div style={barStyle}>
           <span style={errStyle} role="alert">{errLine}</span>
-        ) : (
-          <span style={hintStyle}>{t("clipcur.cardHint", { count: cards.length })}</span>
-        )}
-      </div>
+        </div>
+      )}
       {toast != null && (
         <div role="status" style={toastStyle}>
           {toast}

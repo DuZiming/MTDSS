@@ -46,6 +46,7 @@ export default function EntryThumb({
   w,
   iconSize,
   ioCtor,
+  variant,
 }: {
   entry: FsEntry;
   /// 条目所属设备(preview_open device_id;null = 不尝试缩略图)。
@@ -57,6 +58,10 @@ export default function EntryThumb({
   iconSize?: number;
   /// IntersectionObserver 构造器缝(缺省全局;测试注入假观察器)。
   ioCtor?: typeof IntersectionObserver;
+  /// 填充形态(R4n):"cover" = 宿主 span 块级满格 + img cover 裁切填充
+  /// ——无 App.css 的独立页(剪切板窗/传输小窗)用;缺省 = 原样(主窗
+  /// .tile-thumb 类样式接管)。
+  variant?: "cover";
 }) {
   const wanted = thumbWanted(entry, device);
   /// 装载成功面(blob objectURL;null = 未得/回退)。
@@ -141,13 +146,23 @@ export default function EntryThumb({
     };
   }, [wanted, device, entry.path, entry.mtime_ms, entry.size, w, ioCtor]);
 
+  const cover = variant === "cover";
   return (
-    <span className="tile-thumb" ref={hostRef}>
+    <span
+      className="tile-thumb"
+      ref={hostRef}
+      style={cover ? { display: "block", width: "100%", height: "100%" } : undefined}
+    >
       {url != null && !failed ? (
         <img
           src={url}
           alt=""
           draggable={false}
+          style={
+            cover
+              ? { width: "100%", height: "100%", objectFit: "cover", display: "block" }
+              : undefined
+          }
           // 加载失败(句柄竞窗等;CSP 回环面已 T20 放行):退图标
           onError={() => setFailed(true)}
         />

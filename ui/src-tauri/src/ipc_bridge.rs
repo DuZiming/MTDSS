@@ -973,6 +973,23 @@ fn transfer_page_url() -> String {
     format!("transfer.html?v={n}")
 }
 
+/// 置前闪(R4n):topmost 置顶(z 序不受前台激活权限制)+ 聚焦,800ms
+/// 后摘顶——后台进程派生的窗口没有 SetForegroundWindow 权,纯 set_focus
+/// 会被 Windows 压在 Explorer 后(topmost 是唯一可靠置前面)。
+fn bring_to_front(app: &tauri::AppHandle, w: &tauri::WebviewWindow) {
+    let _ = w.show();
+    let _ = w.set_always_on_top(true);
+    let _ = w.set_focus();
+    let wh = app.app_handle().clone();
+    let wl = w.label().to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        if let Some(w2) = wh.get_webview_window(&wl) {
+            let _ = w2.set_always_on_top(false);
+        }
+    });
+}
+
 /// `open_clipboard_transfer_window {entry_id}`(R3b):粘贴传输小窗——
 /// 单例复用:窗在场即 unminimize+show+set_focus 置前(新单由小窗自身的
 /// `daemon://open-clipboard-transfer` 自听接手:空闲态换单、忙态仅聚焦,
@@ -995,8 +1012,7 @@ pub async fn open_clipboard_transfer_window(
     let label = format!("{CLIP_TRANSFER_WINDOW_LABEL_PREFIX}{entry_id}");
     if let Some(w) = app.get_webview_window(&label) {
         let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+        bring_to_front(&app, &w);
         return Ok(());
     }
     let boot_js = format!(
@@ -1014,7 +1030,13 @@ pub async fn open_clipboard_transfer_window(
         .visible(true)
         .initialization_script(boot_js)
         .build()
-    .map_err(|e| format!("创建粘贴传输窗口失败: {e}"))?;
+        .map_err(|e| format!("创建粘贴传输窗口失败: {e}"))?;
+    // R4n 用户钦定:粘贴窗必须到最前(此前后台 daemon 派生的进程无前台
+    // 权,SetForegroundWindow 被系统拒 → 弹在 Explorer 背后)。topmost
+    // 闪置(置顶不受前台权限制)+ 聚焦,800ms 后摘顶恢复正常层级行为。
+    if let Some(w) = app.get_webview_window(&label) {
+        bring_to_front(&app, &w);
+    }
     Ok(())
 }
 

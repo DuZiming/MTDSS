@@ -23,8 +23,9 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import EntryThumb from "../components/EntryThumb";
 import { IcCopy, IcFileTyped, IcFolder, IcToTop, type IconTintKey } from "../components/icons";
-import { entrySubtitle, humanSize, kindText, relTime } from "../lib/clipboardui";
+import { entrySubtitle, humanSize, relTime } from "../lib/clipboardui";
 import { getThumb, type WireEntry } from "../lib/clipboardwire";
 import { fileTypeTintKey, type FileTypeTintKey } from "../lib/filetype";
 
@@ -250,20 +251,6 @@ const actionRowStyle: CSSProperties = {
   margin: "0 -4px -2px",
 };
 
-/// 叠缝条(卡底 12px):后面卡只露这条,一行小字「设备 · 时间 · kind」。
-const peekStyle: CSSProperties = {
-  flexShrink: 0,
-  height: 12,
-  lineHeight: "12px",
-  padding: "0 10px",
-  fontSize: 10,
-  color: "var(--muted)",
-  background: "var(--chrome)",
-  borderTop: "1px solid var(--rowhair)",
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-  whiteSpace: "nowrap",
-};
 
 // ---------- 子件 ----------
 
@@ -387,7 +374,6 @@ export default function EntryCard({
   onMakeNewest(id: string): void;
 }) {
   const time = relTime(entry.last_copied_ms, now);
-  const peek = `${deviceName} · ${time} · ${kindText(entry.kind)}`;
 
   return (
     <div style={cardStyle}>
@@ -414,8 +400,35 @@ export default function EntryCard({
           onMakeNewest={onMakeNewest}
         />
       </div>
-      <div style={peekStyle}>{peek}</div>
     </div>
+  );
+}
+
+/// 卡片缩略格(R4n 图标统一面):tileBaseStyle 盒 + EntryThumb cover
+/// 形态——与弹窗行/主页面平铺同一取数链(preview_open 回环)。
+function EntryThumbTile({
+  file,
+  device,
+}: {
+  file: { name: string; size: number; path?: string; is_dir?: boolean };
+  device: string;
+}) {
+  return (
+    <span style={{ ...tileBaseStyle, background: "var(--rowhair)" }} title={file.name}>
+      <EntryThumb
+        entry={{
+          name: file.name,
+          path: file.path ?? "",
+          size: file.size,
+          mtime_ms: 0,
+          is_dir: file.is_dir ?? false,
+        }}
+        device={device}
+        w={96}
+        iconSize={20}
+        variant="cover"
+      />
+    </span>
   );
 }
 
@@ -426,10 +439,14 @@ function FileCardBody({ entry }: { entry: WireEntry }) {
   /// 收录文件生成;防御双卫:越界格按占位处理,不取不炸)。
   const shown = Math.min(THUMB_MAX, entry.files.length);
   for (let i = 0; i < shown; i += 1) {
-    const name = entry.files[i]?.name ?? "";
+    const f = entry.files[i];
+    const name = f?.name ?? "";
+    // R4n 图标统一面:与弹窗/平铺同款 EntryThumb(目录=文件夹/图视频=
+    // preview_open 真缩略图/其余=类型图标);path 缺席(旧 daemon 投影)
+    // 回退 TintedTile 淡染方块。
     tiles.push(
-      i < entry.thumbs_n ? (
-        <ThumbTile key={i} id={entry.id} index={i} name={name} />
+      f?.path != null ? (
+        <EntryThumbTile key={i} file={f} device={entry.origin_device} />
       ) : (
         <TintedTile key={i} name={name} />
       ),

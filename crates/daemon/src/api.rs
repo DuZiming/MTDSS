@@ -2231,7 +2231,14 @@ fn clipboard_entry_json(e: &ClipEntry) -> Value {
         "files": e
             .files
             .iter()
-            .map(|f| json!({ "name": f.name, "size": f.size }))
+            .map(|f| json!({
+                "name": f.name,
+                "size": f.size,
+                // R4n 图标统一面(list/claim 同口径):path 供 EntryThumb
+                // 取缩略图,is_dir 由尾分隔符推得(目录行形态)。
+                "path": f.path,
+                "is_dir": f.path.ends_with('/') || f.path.ends_with('\\'),
+            }))
             .collect::<Vec<_>>(),
         "total_size": e.total_size,
         "origin_device": e.origin_device,
