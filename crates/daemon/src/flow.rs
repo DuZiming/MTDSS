@@ -2373,20 +2373,21 @@ async fn recv_round_task(
             if !landed.paths.is_empty() {
                 let peer = peer_display_name(&state, &from_device);
                 let body = format!(
-                    "«{peer}» 向 {} 写入 {} 个文件",
+                    "{} — {} 个文件已保存",
                     ctx.out_dir.display(),
                     landed.paths.len()
                 );
+                let notify_title = "Synshu 传输成功";
                 // 系统通知(android/ios 剔除,设计 §4.1 桌面专属模块
                 // cfg 门,P5 iOS 收敛同款:notify-rust 走 DBus,mobile
                 // 无总线);下方的 event.notify 帧照发,Kotlin/Swift
                 // UI 消费同一文案
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                crate::notify::notify_one(NOTIFY_TITLE, &body);
+                crate::notify::notify_one(&notify_title, &body);
                 let _ = state.events().send(mtdss_ipc::EventFrame {
                     method: EV_NOTIFY.into(),
                     params: serde_json::json!({
-                        "title": NOTIFY_TITLE,
+                        "title": notify_title,
                         "body": body,
                     }),
                 });

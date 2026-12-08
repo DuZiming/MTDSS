@@ -218,7 +218,9 @@ import {
   listenDeviceEvicted,
   listenDevices,
   listenLogin,
-  listenNotify,
+  // listenNotify 不再消费(R4g 撤窗内 toast;事件面保留给移动端)
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  listenNotify as _listenNotify,
   listenOnline,
   listenOpenUpdate,
   listenTransfer,
@@ -919,9 +921,9 @@ export default function App() {
       // 传输作业事件(Task 13):reducer 收敛(乱序/重复/终态粘滞全在
       // lib/transfer 收口),卡片与状态栏速率随之渲染。
       listenTransfer((evt) => setJobs((prev) => applyTransferEvents(prev, evt))),
-      // 接收完成通知(Task 13):daemon 已自发 OS 系统通知,此处仅窗内
-      // toast 回显同文案(5s 自隐,队列上限 3)。
-      listenNotify((n) => pushToast({ title: n.title, body: n.body, tone: "info" })),
+      // 接收完成通知(Task 13):**R4g 用户钦定撤窗内 toast**——OS 右下角
+      // 通知已足够,窗内回显冗余。listenNotify 保留(事件面不动,移动端
+      // 仍消费 event.notify 帧),桌面不再弹 toast。
       // 更新状态机事件(Task 15):reducer 收敛(乱序旧帧/终态粘滞/failed
       // 保错全在 lib/update 收口),available 翻转由收口面 toast。
       listenUpdate((frame) => applyUpdateFrame(frame)),
@@ -2059,7 +2061,7 @@ export default function App() {
       // 粘贴接线,fire-and-forget——内部剪贴板语义不动,失败仅丢壳不拦
       // 内部粘贴)。
       const paths = entries.map((e) => e.path);
-      armShell(cur.device, paths).then((r) => pushToast({ title: "armShell ok", body: String(r.ok), tone: "info" })).catch((e) => pushToast({ title: "armShell failed", body: String(e), tone: "error" }));
+      armShell(cur.device, paths).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
     },
     [nav.current, selection, rows],
   );
@@ -2402,7 +2404,7 @@ export default function App() {
       setClip({ device: groups[0].device, entries: groups[0].entries, cut });
       // R4c:快捷目录面同接线
       const fpaths = groups[0].entries.map((e: FsEntry) => e.path);
-      armShell(groups[0].device, fpaths).then((r) => pushToast({ title: "armShell ok", body: String(r.ok), tone: "info" })).catch((e) => pushToast({ title: "armShell failed", body: String(e), tone: "error" }));
+      armShell(groups[0].device, fpaths).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
     },
     [nav.current, pushToast, t],
   );

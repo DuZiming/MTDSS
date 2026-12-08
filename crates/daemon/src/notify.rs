@@ -57,16 +57,45 @@ fn notify_channel() -> &'static std::sync::mpsc::Sender<NoteMsg> {
 }
 
 /// 通知投递(单例线程内串行;生产 = notify-rust 一发即忘,失败仅 warn;
-/// 测试 = 记录臂,不触平台通知后端)。
+/// 测试 = 记录臂,不触平台通知后端)。R4g 用户钦定改进:
+/// - `app_name("Synshu")` — 通知卡以 Synshu 为来源(非 Rust 默认)
+/// - 自动从 exe 同目录探测 .ico(安装布局 brand/exported 命名),
+///   在场即 `.icon()`(Windows toast app logo;缺席仅跳过不拦)
 #[cfg(not(test))]
 fn deliver_note(title: &str, body: &str) {
-    if let Err(e) = notify_rust::Notification::new()
-        .summary(title)
-        .body(body)
-        .show()
-    {
+    let mut n = notify_rust::Notification::new();
+    n.appname("Synshu").summary(title).body(body);
+    if let Some(icon) = find_app_icon() {
+        n.icon(icon.to_string_lossy().as_ref());
+    }
+    if let Err(e) = n.show() {
         tracing::warn!(%e, "系统通知发送失败(headless/无总线为预期路径)");
     }
+}
+
+/// 探测应用图标(R4g):从当前 exe 出发按安装/开发两种布局找 .ico。
+#[cfg(not(test))]
+fn find_app_icon() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    // 安装布局:与 exe 同目录的任意 .ico
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        if entry.path().extension().map(|e| e.eq_ignore_ascii_case("ico")).unwrap_or(false) {
+            return Some(entry.path());
+        }
+    }
+    // 开发布局:向上找 brand/exported/*.ico
+    for ancestor in dir.ancestors().skip(1) {
+        let brand = ancestor.join("brand").join("exported");
+        if let Ok(entries) = std::fs::read_dir(&brand) {
+            for entry in entries.flatten() {
+                if entry.path().extension().map(|e| e.eq_ignore_ascii_case("ico")).unwrap_or(false) {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 测试投递臂(记录面;worker 机制单测的数据源)。
