@@ -15,7 +15,8 @@
       {
         "title": "Synshu",
         "width": 960,
-        "height": 640
+        "height": 640,
+        "visible": false
       },
       {
         "label": "preview-popout",
@@ -38,6 +39,7 @@
       "../../target/release/mtdss.exe": "mtdss.exe",
       "../../target/release/mtdssd.exe": "mtdssd.exe",
       "vendor-dll/heif.dll": "heif.dll",
+      "icons/icon.ico": "synshu.ico",
       "vendor-dll/libde265.dll": "libde265.dll",
       "vendor-dll/libx265.dll": "libx265.dll"
     },

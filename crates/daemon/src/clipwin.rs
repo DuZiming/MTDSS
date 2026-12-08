@@ -331,8 +331,9 @@ unsafe extern "system" fn kbd_hook_proc(
     windows_sys::Win32::UI::WindowsAndMessaging::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-/// 传输小窗拉起去抖(R4i):pending 壳在场时连续 Ctrl+V 不重复拉进程
-/// (UI 单实例面本就「忙态仅聚焦」,去抖只省进程 churn)。1500ms 窗口。
+/// 传输小窗拉起去抖(R4i 起;R4j 收窄 1500→400ms):按源 id 一窗后,
+/// 连续粘贴=新单要开新窗,去抖只防同一次按键的重复触发(系统按键重发
+/// 与钩子重入),不得拦住真实的连续粘贴意图。
 static KBD_SPAWN_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Ctrl+V 检测面:pending 远端壳 → 前台探测 → 传输小窗(R4i 用户钦定
@@ -380,7 +381,7 @@ fn kbd_on_paste() {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let last = KBD_SPAWN_LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if now.saturating_sub(last) < 1500 {
+    if now.saturating_sub(last) < 400 {
         return;
     }
     KBD_SPAWN_LAST_MS.store(now, std::sync::atomic::Ordering::Relaxed);

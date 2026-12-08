@@ -27,14 +27,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { openPath } from "@tauri-apps/plugin-opener";
 
 import { fetchThumb } from "../clipboard/EntryCard";
 import { IcFileTyped, type IconTintKey } from "../components/icons";
 import { fmtMtime, fmtSize, type FsEntry } from "../lib/browse";
 import {
   CLIP_TARGET_ERROR,
-  onClipboardTransferRequested,
   pasteComplete,
   takeClipboardTransferRequest,
   takeClipboardTransferTarget,
@@ -44,7 +42,13 @@ import {
   type TransferClaim,
   type TransferPolicy,
 } from "../lib/clipboardwire";
-import { daemonList, daemonTransferCancel, listenTransfer } from "../lib/daemon";
+import {
+  daemonList,
+  daemonTransferCancel,
+  daemonTransferPause,
+  daemonTransferResume,
+  listenTransfer,
+} from "../lib/daemon";
 import { fileTypeName, fileTypeTintKey } from "../lib/filetype";
 import {
   applyAllDecisions,
@@ -57,6 +61,7 @@ import {
   type DecisionMap,
 } from "../lib/conflict";
 import { fmtSpeed, isTerminalState, progressRatio, type TransferFrame } from "../lib/transfer";
+import { LogicalSize } from "@tauri-apps/api/dpi";
 import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
 
 /// 窗口生命周期相位(base 渲染面 = target 在场后的全部相位;footer 随
@@ -72,18 +77,6 @@ type Phase =
   | "done" // 完成:打开文件夹
   | "failed" // 作业失败:重试(同参重发)/关闭
   | "startError"; // transfer_start 业务错(源离线等):原因+关闭
-
-/// 自听换单的接单资格:只从「收口态」接新单(忙 = boot/loading/ready/
-/// starting/downloading 不接,open 命令面仅聚焦——daemon ≤5s 超时兜底)。
-function isAdoptable(p: Phase): boolean {
-  return (
-    p === "done" ||
-    p === "failed" ||
-    p === "startError" ||
-    p === "scanError" ||
-    p === "targetError"
-  );
-}
 
 /// boot 载荷(open_clipboard_transfer_window initialization_script 注入;
 /// popout.rs boot 缝同款,webview 每次加载先于页面脚本执行)。
@@ -147,10 +140,16 @@ const metaStyle: CSSProperties = {
 };
 
 /// 文件清单(flex 1 滚动):行 = 缩略格 + 名 + 大小。
+/// 列表区行数帽(R4j 用户钦定:≤10 行全显随内容自适应,>10 定 10 行
+/// 内部滚动)。46px/行(36 缩略格 + 2×4 行距 + 2 间隙)+ 上下 8px 内衬。
+const CLIP_XFER_MAX_ROWS = 10;
+const CLIP_XFER_LIST_MAX_H = CLIP_XFER_MAX_ROWS * 46 + 16;
+
 const listStyle: CSSProperties = {
   flex: "1 1 auto",
   minHeight: 0,
   overflowY: "auto",
+  maxHeight: CLIP_XFER_LIST_MAX_H,
   padding: "8px 14px",
   display: "flex",
   flexDirection: "column",
@@ -568,6 +567,11 @@ export default function TransferWindow() {
   const jobIdRef = useRef<string | null>(null);
   const jobStateRef = useRef<string | null>(null);
   const startPromiseRef = useRef<Promise<void> | null>(null);
+  /// 高度自适应量高锚(R4j):head/list/foot 三段实测高,claim 到手后
+  /// 按文件数(≤10 全显,>10 列表内滚)一次性 set_size。
+  const headElRef = useRef<HTMLDivElement | null>(null);
+  const listElRef = useRef<HTMLDivElement | null>(null);
+  const footElRef = useRef<HTMLDivElement | null>(null);
   /// 最近一次发班的冲突裁决(R4i 回写面:done 时按 skip 名单扣除落盘
   /// 文件表;直接读 state 在 [t] 依赖的事件流闭包里会拿到陈旧值,走 ref)。
   const lastPolicyRef = useRef<TransferPolicy>({ skip: [], overwrite: [] });
@@ -576,11 +580,26 @@ export default function TransferWindow() {
   /// 本轮回写守卫 id(R4i:发班时记 id,done 回写恰配 daemon 在场 pending
   /// 壳;传输期间剪贴板被翻动则 daemon 侧整笔跳过,不覆写用户内容)。
   const runIdRef = useRef<string | null>(null);
-  const beginRef = useRef<(id: string) => void>(() => {});
-
   useEffect(() => {
     phaseRef.current = phase;
   }, [phase]);
+
+  /// R4j 高度自适应:claim 渲染后按实测三段高一次性 set_size(≤10 行
+  /// 全显,>10 由列表 maxHeight 收口内滚);下限 220(单文件也留呼吸
+  /// 感)、上限 720。StrictMode 双调幂等(同值 set_size)。
+  useEffect(() => {
+    if (claim == null) return;
+    const raf = requestAnimationFrame(() => {
+      const head = headElRef.current?.offsetHeight ?? 88;
+      const list = listElRef.current?.offsetHeight ?? 0;
+      const foot = footElRef.current?.offsetHeight ?? 56;
+      const h = Math.min(720, Math.max(220, head + list + foot + 1));
+      void getCurrentWindow()
+        .setSize(new LogicalSize(440, h))
+        .catch(() => {});
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [claim]);
 
   /// 同参重试面(failed 相位):重发 transfer_start(引擎侧续传),沿用
   /// 上次冲突裁决。
@@ -608,7 +627,22 @@ export default function TransferWindow() {
           if (!live()) return;
           jobIdRef.current = job_id;
           jobStateRef.current = null;
-          setJob(null);
+          // R4j 进度种子:download 作业的 bytes_total 在源端 manifest 到达
+          // 前为 0(活动帧 1s 节流窗内条恒空)——claim 的精确大小表起班
+          // 即种子,活动帧到达后接管刷新(首帧起就是真实比例)。
+          const c = claimRef.current;
+          setJob({
+            id: job_id,
+            kind: "download",
+            state: "running",
+            files_done: 0,
+            files_total: c?.files.length ?? 0,
+            bytes_done: 0,
+            bytes_total: c?.total_size ?? 0,
+            speed_bps: 0,
+            transferring: false,
+            error: null,
+          });
           setPhase("downloading");
         } catch (e) {
           if (!live()) return;
@@ -713,10 +747,6 @@ export default function TransferWindow() {
     [preScan, t],
   );
 
-  useEffect(() => {
-    beginRef.current = begin;
-  }, [begin]);
-
   /// 挂载:boot 载荷优先(运行时创建),缺席落冷启动标记取走口(防御
   /// 面——正常路径标记由主窗消费)。StrictMode 双调防御:boot 消费只跑
   /// 一次(ack 幂等无害,但取走口消费必须单次)。
@@ -747,6 +777,11 @@ export default function TransferWindow() {
       setJob(frame);
       if (frame.state === "done") {
         setPhase("done");
+        // R4j 用户钦定:完成即自动收窗(~1s 给 ✓ 一个可见瞬间;done 相位
+        // 无交互面,关窗对终态作业是纯销毁)。
+        window.setTimeout(() => {
+          void getCurrentWindow().close().catch(() => {});
+        }, 1000);
         // R4i 多次粘贴收口:done 即把落盘文件名表(扣除 skip 裁决)交回
         // daemon,daemon 直写真实本地 HDROP → 后续 Ctrl+V = 原生本地
         // 粘贴。fire-and-forget(失败静默:壳滞留 = 下次 Ctrl+V 重开窗口
@@ -829,18 +864,6 @@ export default function TransferWindow() {
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
-  /// 自听换单(daemon://open-clipboard-transfer 也达本窗):空闲态接新
-  /// 单重走全流程;忙态不接(open 命令面此刻只置前,daemon 超时兜底)。
-  useEffect(() => {
-    const un = onClipboardTransferRequested((id) => {
-      if (!isAdoptable(phaseRef.current)) return;
-      beginRef.current(id);
-    });
-    return () => {
-      void un.then((u) => u());
-    };
-  }, []);
-
   /// 主题跟随(尽力面,ClipboardWindow 同款):storage 事件到达即重落
   /// data-theme;窗重开时入口 main.tsx 必取最新持久化主题。
   useEffect(() => {
@@ -873,10 +896,16 @@ export default function TransferWindow() {
     startTransfer(run.id, run.tgt, lastPolicy);
   }, [lastPolicy, startTransfer]);
 
-  const openFolder = useCallback(() => {
-    const tgt = targetRef.current;
-    if (tgt === "") return;
-    void openPath(tgt).catch(() => {});
+  /// R4j:暂停/继续(transfer.pause/resume 透传;状态翻转由活动帧回报,
+  /// 按钮随 job.state 自换)。
+  const togglePause = useCallback(() => {
+    const jid = jobIdRef.current;
+    if (jid == null) return;
+    if (jobStateRef.current === "paused") {
+      void daemonTransferResume(jid).catch(() => {});
+    } else {
+      void daemonTransferPause(jid).catch(() => {});
+    }
   }, []);
 
   // ---- 渲染 ----
@@ -903,11 +932,12 @@ export default function TransferWindow() {
   const pct = ratio != null ? Math.round(ratio * 100) : null;
   const preparing =
     job == null || job.state !== "running" || job.transferring === false;
+  const paused = job?.state === "paused";
 
   return (
     <div style={rootStyle}>
       {/* 目标块(只读路径 + 来源/项数/总量) */}
-      <div style={headStyle}>
+      <div ref={headElRef} style={headStyle}>
         <div style={targetLabelStyle}>{t("clipxfer.targetLabel")}</div>
         <div style={targetPathStyle} title={target}>
           {target}
@@ -923,8 +953,8 @@ export default function TransferWindow() {
         )}
       </div>
 
-      {/* 文件清单(缩略格懒取;EntryCard 会话缓存共享) */}
-      <div style={listStyle}>
+      {/* 文件清单(缩略格懒取;EntryCard 会话缓存共享;>10 行内滚) */}
+      <div ref={listElRef} style={listStyle}>
         {claim?.files.map((f, i) => (
           <div key={`${i}:${f.name}`} style={rowStyle}>
             {i < claim.thumbs_n && entryId !== "" ? (
@@ -941,7 +971,7 @@ export default function TransferWindow() {
       </div>
 
       {/* footer 随相位换装 */}
-      <div style={footStyle}>
+      <div ref={footElRef} style={footStyle}>
         {(phase === "loading" || (phase === "ready" && conflicts == null)) && (
           <span style={mutedStyle}>{t("clipxfer.prepare")}</span>
         )}
@@ -967,7 +997,11 @@ export default function TransferWindow() {
               <div style={statStyle}>
                 {pct != null ? `${pct}%` : "…"}
                 {" · "}
-                {preparing ? t("clipxfer.prepare") : fmtSpeed(job?.speed_bps ?? 0)}
+                {paused
+                  ? t("transfer.state.paused")
+                  : preparing
+                    ? t("clipxfer.prepare")
+                    : fmtSpeed(job?.speed_bps ?? 0)}
                 {" · "}
                 {t("transfer.filesProgress", {
                   done: job?.files_done ?? 0,
@@ -975,27 +1009,26 @@ export default function TransferWindow() {
                 })}
               </div>
             </div>
+            {/* R4j:暂停/继续(任务卡同款 RPC;暂停态随活动帧 state 翻转) */}
+            <Btn onClick={togglePause}>
+              {paused ? t("transfer.resume") : t("transfer.pause")}
+            </Btn>
             <Btn onClick={closeWindow}>{t("transfer.cancelBtn")}</Btn>
           </>
         )}
 
         {phase === "done" && (
-          <>
-            <span style={okStyle}>{`✓ ${t("clipxfer.done")}`}</span>
-            <Btn primary onClick={openFolder}>
-              {t("clipxfer.openFolder")}
-            </Btn>
-            <Btn onClick={closeWindow}>{t("clipxfer.close")}</Btn>
-          </>
+          // R4j 用户钦定:完成即自动收窗,无按钮面(✓ 短暂可见后自毁)。
+          <span style={okStyle}>{`✓ ${t("clipxfer.done")}`}</span>
         )}
 
         {phase === "failed" && (
+          // R4j 用户钦定:失败只留重试(X/Esc 关窗语义不变,关闭钮撤)。
           <>
             <span style={errStyle} title={errText}>
               {errText !== "" ? errText : t("clipxfer.failedLabel")}
             </span>
             <Btn onClick={retryStart}>{t("common.retry")}</Btn>
-            <Btn onClick={closeWindow}>{t("clipxfer.close")}</Btn>
           </>
         )}
 

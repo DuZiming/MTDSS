@@ -952,9 +952,10 @@ pub async fn close_clipboard_window(app: AppHandle) -> Result<(), String> {
 
 // ---------- 粘贴传输小窗(V4-2 R3b;daemon WM_RENDERFORMAT 远端臂唤起) ----------
 
-/// 粘贴传输小窗 label(WebviewWindow 唯一标签;单例复用判定键;capabilities
-/// default.json windows 数组同步点名,event.listen/窗口权限才可达)。
-const CLIP_TRANSFER_WINDOW_LABEL: &str = "clipboard-transfer";
+/// 粘贴传输小窗 label 前缀(R4j 用户钦定:按源 id 一窗、无上限、任务
+/// 并行——同 id 再粘贴=聚焦既有窗(天然去重),新 id=新窗;capabilities
+/// default.json 以通配前缀点名)。
+const CLIP_TRANSFER_WINDOW_LABEL_PREFIX: &str = "clipboard-transfer-";
 
 /// 粘贴传输小窗入口页 URL(进程 nonce 防陈缓存,clipboard_page_url 同款
 /// 防线:WebView2 对入口 html 的启发式缓存,升级后旧 html+旧 hash JS 可
@@ -989,7 +990,10 @@ pub async fn open_clipboard_transfer_window(
     if !crate::clip_entry_id_valid(&entry_id) {
         return Err(format!("entry_id 形不合法: {entry_id}"));
     }
-    if let Some(w) = app.get_webview_window(CLIP_TRANSFER_WINDOW_LABEL) {
+    // R4j:label 按源 id 一窗(同 id 聚焦去重;新 id 新窗并行,无上限;
+    // capabilities 按前缀通配覆盖,见 CLIP_TRANSFER_WINDOW_LABEL_PREFIX)。
+    let label = format!("{CLIP_TRANSFER_WINDOW_LABEL_PREFIX}{entry_id}");
+    if let Some(w) = app.get_webview_window(&label) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -1001,16 +1005,15 @@ pub async fn open_clipboard_transfer_window(
     );
     use tauri::webview::WebviewWindowBuilder;
     use tauri::WebviewUrl;
-    WebviewWindowBuilder::new(
-        &app,
-        CLIP_TRANSFER_WINDOW_LABEL,
-        WebviewUrl::App(transfer_page_url().into()),
-    )
-    .title("粘贴传输")
-    .inner_size(440.0, 520.0)
-    .visible(true)
-    .initialization_script(boot_js)
-    .build()
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(transfer_page_url().into()))
+        // R4j 用户钦定:窗口名「从 Synshu 复制」(弃「粘贴传输」)。
+        .title("从 Synshu 复制")
+        // R4j:起步给紧凑高度,前端拿到 claim 后按文件数自适应调高
+        // (≤10 行全显,>10 定 10 行列表内滚;见 TransferWindow 量高面)。
+        .inner_size(440.0, 260.0)
+        .visible(true)
+        .initialization_script(boot_js)
+        .build()
     .map_err(|e| format!("创建粘贴传输窗口失败: {e}"))?;
     Ok(())
 }

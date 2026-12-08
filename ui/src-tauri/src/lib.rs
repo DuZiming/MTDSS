@@ -187,7 +187,8 @@ pub fn run() {
             {
                 tracing::warn!(%err, "单实例路由:剪切板窗打开事件发送失败");
             }
-            if let Some(id) = clip_transfer_entry_from_args(&args)
+            let xfer_id = clip_transfer_entry_from_args(&args);
+            if let Some(id) = xfer_id.clone()
                 && let Err(err) = app.emit(
                     "daemon://open-clipboard-transfer",
                     serde_json::json!({ "entry_id": id }),
@@ -195,7 +196,14 @@ pub fn run() {
             {
                 tracing::warn!(%err, "单实例路由:粘贴传输窗打开事件发送失败");
             }
-            if let Some(win) = app.get_webview_window("main") {
+            // R4j 用户钦定:粘贴/剪切板页唤起 = 独立小窗的事,主窗不再
+            // 跟着唤起(此前无条件 show+focus = 「弹小窗主页面也唤起」
+            // 根因之一)。纯唤起(无路由参数)才恢复+显示+聚焦主窗;
+            // --update-page 是主窗内覆盖层,仍随唤起。
+            let clip_page_launch = args.iter().any(|a| a == "--clipboard-page");
+            if xfer_id.is_none() && !clip_page_launch
+                && let Some(win) = app.get_webview_window("main")
+            {
                 if let Err(err) = win.unminimize() {
                     tracing::warn!(%err, "单实例唤起:恢复最小化主窗失败");
                 }
@@ -240,6 +248,26 @@ pub fn run() {
                         }
                     }
                 });
+            }
+            // R4j 用户钦定:主窗默认 visible:false(见 tauri.conf),由本
+            // 门统一显窗——带粘贴传输/剪切板页参数的会话只开对应小窗,
+            // 主窗保持隐藏(托盘常驻语义);其余一切正常启动路径(含
+            // --update-page 覆盖层)显主窗。标记在装配前已置位(见 run
+            // 头注),此处只读不消费(取走口归前端)。
+            {
+                use tauri::Manager as _;
+                let transfer_only = CLIP_TRANSFER_ENTRY
+                    .lock()
+                    .map(|s| s.is_some())
+                    .unwrap_or(false);
+                let clip_page_only = OPEN_CLIPBOARD_REQUESTED.load(Ordering::Acquire);
+                if !transfer_only
+                    && !clip_page_only
+                    && let Some(w) = app.get_webview_window("main")
+                    && let Err(err) = w.show()
+                {
+                    tracing::warn!(%err, "启动显主窗失败");
+                }
             }
             Ok(())
         })

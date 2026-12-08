@@ -142,22 +142,15 @@ pub(crate) fn note_store_change(
         // 写装配与确认/copy 面同一 write_cmd_for(防回声闭环见模块注);
         // 无 clipwin 在场时命令缓冲/满弃(best-effort,引擎不自建错误面)。
         if let Some(entry) = newest_entry {
-            // **文件条目跳过(R4b 用户钦定:收文件推送零剪贴板动作)**:
-            // 文件的写面=延迟渲染壳,壳=「粘贴时拉路径传输」的触发器——
-            // 自动发送替远端条目挂壳 = 无人粘贴也有壳,向日葵/任何剪贴板
-            // 触碰者即刻触发渲染流程(现场实锚:116ms 后假渲染+唤起失败
-            // toast,壳被消费,真粘贴无反应)。文字直写无此面;文件必须
-            // 经「复制」按钮显式挂壳(spec §4 语义)。
-            if entry.is_files {
-                tracing::info!(
-                    id = %entry.id,
-                    origin = ?origin,
-                    "自动同步:文件条目跳过(粘贴传输须「复制」显式挂壳,接收面零剪贴板动作)"
-                );
-                return;
-            }
+            // **R4j 撤 R4b 文件跳过(用户钦定:「A 复制,B 直接 Ctrl+V」
+            // 必须可用)**:R4b 跳过的理由(延迟渲染壳被剪贴板管理器触碰
+            // 即消费,116ms 假渲染实锚)已随 R4f/R4h 空真 HDROP + 键盘
+            // 钩子机制退役——挂壳=零字节标记+粘贴触发器,任何触碰者读到
+            // 空表无副作用,真正的拉取只在 Ctrl+V 那一刻(不预取)。
+            // 文件与文字同臂:write_cmd_for 按 kind 分派(文件=
+            // SetDeferredFiles 远端臂空壳+pending;本机条目=真实 HDROP)。
             let cmd: ClipCmd = write_cmd_for(&entry);
-            tracing::info!(id = %entry.id, origin = ?origin, "自动同步:历史最新条目写入系统剪切板");
+            tracing::info!(id = %entry.id, origin = ?origin, files = entry.is_files, "自动同步:最新条目写入系统剪切板");
             state.clip_cmd_send(cmd);
         }
     }
@@ -327,8 +320,8 @@ mod tests {
         assert!(rx.try_recv().is_err(), "无多余命令");
     }
 
-    /// 文件条目 → SetDeferredFiles(R1 裁定:文件臂挂延迟渲染壳,同确认
-    /// 面装配;真实 HDROP 不经引擎重写)。
+    /// 文件条目 → SetDeferredFiles(R1 裁定装配;R4b 曾钦定 autosync 跳
+    /// 过文件,R4j 撤销——同臂直写,见引擎注)。
     #[test]
     fn engine_files_newest_writes_deferred_shell() {
         use crate::clipboard::{files_entry_id, ClipEntry, ClipFile};
@@ -385,10 +378,14 @@ mod tests {
             ..Default::default()
         };
         state.clipboard().upsert(&entry);
-        note_store_change(&state, ClipChangeOrigin::RemotePush, &[id]);
-        // R4b 新语义:文件 newest → 零命令(跳过);补一条文字 newest 验
-        // 引擎未死(开关还开着,文字臂照写)。
-        assert!(rx.try_recv().is_err(), "文件 newest 必须零命令(钦定跳过)");
+        note_store_change(&state, ClipChangeOrigin::RemotePush, std::slice::from_ref(&id));
+        // R4j 撤 R4b 跳过:文件 newest → SetDeferredFiles(远端空壳+pending,
+        // Ctrl+V 才拉取——「A 复制,B 直接粘贴」的用户钦定语义)。
+        let cmd = rx.try_recv().expect("文件 newest 必产写命令(R4j 撤跳过)");
+        assert!(
+            matches!(cmd, ClipCmd::SetDeferredFiles { ref entry_id } if entry_id == &id),
+            "文件 newest 写延迟壳: {cmd:?}"
+        );
         let tid = crate::clipboard::text_entry_id("after-file-text");
         let tentry = crate::clipboard::ClipEntry {
             id: tid.clone(),

@@ -934,9 +934,9 @@ export default function App() {
       // ui.exe --clipboard-page → 单实例回调转发本事件 → 开剪切板独立窗
       // (单例置前;窗已开即聚焦)。
       clipboardPageRequested(() => void openClipboardWindow().catch(() => {})),
-      // 粘贴传输小窗打开路由(V4-2 R3b):daemon 粘贴渲染臂拉起 ui.exe
-      // --clipboard-transfer <id> → 单实例回调转发本事件(entry_id 载荷)
-      // → 开粘贴传输小窗(单例置前;窗已开由小窗自听接单)。
+      // 粘贴传输小窗打开路由(V4-2 R3b;R4j 按源 id 一窗):daemon 键盘
+      // 钩子拉起 ui.exe --clipboard-transfer <id> → 单实例回调转发本事件
+      // → 同 id 聚焦 / 新 id 开新窗(并行,无上限)。
       onClipboardTransferRequested((id) => void openTransferWindow(id).catch(() => {})),
     ];
     return () => {
