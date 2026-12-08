@@ -29,7 +29,7 @@ import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import EntryThumb from "../components/EntryThumb";
-import { IcFileTyped, type IconTintKey } from "../components/icons";
+import { IcFileTyped, IcFolder, type IconTintKey } from "../components/icons";
 import { fmtSize, type FsEntry } from "../lib/browse";
 import {
   CLIP_TARGET_ERROR,
@@ -180,12 +180,12 @@ const rowSizeStyle: CSSProperties = {
   flexShrink: 0,
 };
 
+/// 裸图标格(R4n#3):无底色无边框,图标裸立(缩略图满格裁切)。
 const tileSize = 36;
-const tileStyle: CSSProperties = {
+const bareIconStyle: CSSProperties = {
   width: tileSize,
   height: tileSize,
   borderRadius: 6,
-  border: "1px solid var(--hair)",
   overflow: "hidden",
   display: "inline-flex",
   alignItems: "center",
@@ -316,17 +316,15 @@ function Btn({
 /// 图/视频=preview_open 真缩略图(懒取,回环口)、其余=类型图标。
 /// 条目路径缺席(旧 daemon)回退 MiniTint 淡染方块(向后兼容)。
 function MiniTint({ name }: { name: string }) {
-  const tint = fileTypeTintKey(name, false);
-  const tintVar =
-    tint === "generic" || tint === "folder"
-      ? "var(--icon-file-edge)"
-      : `var(--icon-tint-${tint})`;
+  // R4n#3 用户钦定:裸格大图标(无底色,与平铺同观感);目录=文件夹。
+  const isDir = name.endsWith("/") || name.endsWith("\\");
   return (
-    <span
-      style={{ ...tileStyle, background: `color-mix(in srgb, ${tintVar} 10%, var(--rowhair))` }}
-      title={name}
-    >
-      <IcFileTyped tintKey={tint as IconTintKey} size={18} />
+    <span style={bareIconStyle} title={name}>
+      {isDir ? (
+        <IcFolder size={24} />
+      ) : (
+        <IcFileTyped tintKey={fileTypeTintKey(name, false) as IconTintKey} size={22} />
+      )}
     </span>
   );
 }
@@ -334,7 +332,8 @@ function MiniTint({ name }: { name: string }) {
 function RowIcon({ f, device }: { f: TransferClaim["files"][number]; device: string }) {
   if (f.path == null) return <MiniTint name={f.name} />;
   return (
-    <span style={{ ...tileStyle, background: "var(--rowhair)" }} title={f.name}>
+    // R4n#3:裸格大图标(去底色),缩略图自占满格。
+    <span style={bareIconStyle} title={f.name}>
       <EntryThumb
         entry={{
           name: f.name,
@@ -345,7 +344,7 @@ function RowIcon({ f, device }: { f: TransferClaim["files"][number]; device: str
         }}
         device={device}
         w={72}
-        iconSize={f.is_dir ? 20 : 18}
+        iconSize={f.is_dir ? 24 : 22}
       />
     </span>
   );

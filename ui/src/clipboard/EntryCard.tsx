@@ -196,6 +196,19 @@ const tileBaseStyle: CSSProperties = {
   flexShrink: 0,
 };
 
+/// 裸格(R4n#3):无底色无边框(缩略图自带圆角裁切;图标裸立,与
+/// 主页面平铺同观感)。
+const bareTileStyle: CSSProperties = {
+  width: tileSize,
+  height: tileSize,
+  borderRadius: 8,
+  overflow: "hidden",
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  flexShrink: 0,
+};
+
 const moreTileStyle: CSSProperties = {
   ...tileBaseStyle,
   background: "var(--rowhair)",
@@ -248,7 +261,9 @@ const actionRowStyle: CSSProperties = {
   justifyContent: "flex-end",
   gap: 4,
   flexShrink: 0,
-  margin: "0 -4px -2px",
+  // R4n#1 根修:margin-top auto 把按钮行钉到卡底——文件卡内容无
+  // flex-1 撑开(文字卡有),此前按钮悬在内容下方,方卡下尤显错位。
+  margin: "auto -4px -2px",
 };
 
 
@@ -256,10 +271,19 @@ const actionRowStyle: CSSProperties = {
 
 /// 占位方块(缩略图缺位/缺图):对应文件类型淡染底 + 角标页形。
 /// export 仅面扩(HistoryPage 展开行懒缩略格复用,零行为改动)。
-export function TintedTile({ name }: { name: string }) {
+export function TintedTile({ name, bare }: { name: string; bare?: boolean }) {
   // R4m 图标统一面:目录行(尾分隔符,V3-3 波 4 目录行形态)= 文件夹
-  // 图标,与主页面平铺/列表同语义。
-  if (name.endsWith("/") || name.endsWith("\\")) {
+  // 图标,与主页面平铺/列表同语义。R4n#3:bare 档=裸格大图标(卡片/
+  // 弹窗回退格);缺省档(历史页)旧观感不动。
+  const isDir = name.endsWith("/") || name.endsWith("\\");
+  if (bare) {
+    return (
+      <span style={bareTileStyle} title={name}>
+        {isDir ? <IcFolder size={34} /> : <IcFileTyped tintKey={fileTypeTintKey(name, false) as IconTintKey} size={30} />}
+      </span>
+    );
+  }
+  if (isDir) {
     return (
       <span style={{ ...tileBaseStyle, background: "var(--rowhair)" }} title={name}>
         <IcFolder size={22} />
@@ -414,7 +438,8 @@ function EntryThumbTile({
   device: string;
 }) {
   return (
-    <span style={{ ...tileBaseStyle, background: "var(--rowhair)" }} title={file.name}>
+    // R4n#3 用户钦定:裸格(无底色无边框,与平铺一致)+ 图标加大。
+    <span style={bareTileStyle} title={file.name}>
       <EntryThumb
         entry={{
           name: file.name,
@@ -425,7 +450,7 @@ function EntryThumbTile({
         }}
         device={device}
         w={96}
-        iconSize={20}
+        iconSize={file.is_dir ? 34 : 30}
         variant="cover"
       />
     </span>
@@ -448,7 +473,7 @@ function FileCardBody({ entry }: { entry: WireEntry }) {
       f?.path != null ? (
         <EntryThumbTile key={i} file={f} device={entry.origin_device} />
       ) : (
-        <TintedTile key={i} name={name} />
+        <TintedTile key={i} name={name} bare />
       ),
     );
   }
