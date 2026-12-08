@@ -2711,20 +2711,19 @@ async fn clipboard_transfer_start(state: &Arc<DaemonState>, params: Value) -> Re
 
 /// `clipboard.paste_complete {target_dir, names:[..]}` → `{ok:true}`
 /// (**R4i 新增**,多次粘贴面的收口):粘贴传输作业完成后,传输窗口把
-/// 落盘文件名表(扣除 skip 裁决)交回,daemon 以 self device 的
-/// ArmShellDirect 直写**真实本地 HDROP**——此后 Ctrl+V = 原生本地
-/// 粘贴(与 Explorer 内 Ctrl+C 同语义,可重复粘贴);泵的 pending 壳
-/// 由该臂顺带清空。写臂自带存在性过滤(skip/缺席文件自然落选),全缺
-/// 仅 warn(壳滞留 = 下次 Ctrl+V 重开窗口重试,可接受降级)。
+/// 落盘文件名表(扣除 skip 裁决)与源 id 交回,daemon 泵臂恰配在场
+/// pending 壳才直写**真实本地 HDROP** 并清壳——此后 Ctrl+V = 原生本地
+/// 粘贴(与 Explorer 内 Ctrl+C 同语义,可重复粘贴);传输期间用户复制
+/// 了别的内容(壳已翻动)则整笔回写跳过,不覆写用户现行剪贴板。写臂
+/// 自带存在性过滤(skip/缺席文件自然落选),全缺仅 warn(壳滞留 = 下次
+/// Ctrl+V 重开窗口重试,可接受降级)。
 async fn clipboard_paste_complete(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let target_dir = need_str(&params, "target_dir")?;
     let names = need_str_array(&params, "names")?;
+    let id = need_str(&params, "id")?;
     if names.is_empty() {
         return Ok(json!({ "ok": true }));
     }
-    let Some(self_id) = state.self_device_id() else {
-        return Err(RpcError::new(ERR_BUSINESS, "未登录,无本机设备面".to_string()));
-    };
     let dir = std::path::PathBuf::from(&target_dir);
     let files: Vec<crate::clipboard::cmd::ClipShellFile> = names
         .into_iter()
@@ -2734,7 +2733,9 @@ async fn clipboard_paste_complete(state: &Arc<DaemonState>, params: Value) -> Re
             size: 0,
         })
         .collect();
-    state.clip_cmd_send(ClipCmd::ArmShellDirect { device: self_id, files });
+    // 恰配守卫在泵臂(与壳同线程串行,check+write 原子);此处只透传
+    // expected_id。names 空 = 全 skip,直接 ok(壳留在场=再粘重开窗口)。
+    state.clip_cmd_send(ClipCmd::PasteBack { expected_id: id, files });
     Ok(json!({ "ok": true }))
 }
 

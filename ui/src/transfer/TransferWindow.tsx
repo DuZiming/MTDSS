@@ -573,6 +573,9 @@ export default function TransferWindow() {
   const lastPolicyRef = useRef<TransferPolicy>({ skip: [], overwrite: [] });
   /// 回写一次性闸(R4i:done 帧只回写一次;换单/重试时重置)。
   const pasteBackRef = useRef(false);
+  /// 本轮回写守卫 id(R4i:发班时记 id,done 回写恰配 daemon 在场 pending
+  /// 壳;传输期间剪贴板被翻动则 daemon 侧整笔跳过,不覆写用户内容)。
+  const runIdRef = useRef<string | null>(null);
   const beginRef = useRef<(id: string) => void>(() => {});
 
   useEffect(() => {
@@ -593,6 +596,7 @@ export default function TransferWindow() {
       setLastPolicy(policy);
       lastPolicyRef.current = policy;
       pasteBackRef.current = false;
+      runIdRef.current = id;
       setPhase("starting");
       const p = (async () => {
         try {
@@ -669,6 +673,7 @@ export default function TransferWindow() {
       jobStateRef.current = null;
       startPromiseRef.current = null;
       pasteBackRef.current = false;
+      runIdRef.current = null;
       setPhase("loading");
       (async () => {
         // ② 目标目录:daemon 拉起的带参进程落盘转交,本窗读走即焚;哨兵/
@@ -746,14 +751,15 @@ export default function TransferWindow() {
         // daemon,daemon 直写真实本地 HDROP → 后续 Ctrl+V = 原生本地
         // 粘贴。fire-and-forget(失败静默:壳滞留 = 下次 Ctrl+V 重开窗口
         // 重试,可接受降级);一次性闸防重复帧。
-        if (!pasteBackRef.current && claimRef.current != null && targetRef.current !== "") {
+        const runId = runIdRef.current;
+        if (!pasteBackRef.current && runId != null && claimRef.current != null && targetRef.current !== "") {
           pasteBackRef.current = true;
           const skip = lastPolicyRef.current.skip;
           const names = claimRef.current.files
             .map((f) => f.name)
             .filter((n) => !skip.includes(n));
           if (names.length > 0) {
-            void pasteComplete(targetRef.current, names).catch(() => {});
+            void pasteComplete(targetRef.current, names, runId).catch(() => {});
           }
         }
       } else if (frame.state === "cancelled") {

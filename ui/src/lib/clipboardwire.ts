@@ -238,8 +238,8 @@ export async function armShell(device: string, files: { path: string; name: stri
 /// 收口:传输完成后把落盘文件名表交回 daemon,daemon 直写真实本地
 /// HDROP——此后 Ctrl+V = 原生本地粘贴)。fire-and-forget 语义,失败静默
 /// (壳滞留 = 下次 Ctrl+V 重开窗口重试,可接受降级)。
-export async function pasteComplete(targetDir: string, names: string[]): Promise<{ ok: boolean }> {
-  return invoke<{ ok: boolean }>("clipboard_paste_complete", { targetDir, names });
+export async function pasteComplete(targetDir: string, names: string[], id: string): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_paste_complete", { targetDir, names, id });
 }
 
 export async function noteCopy(device: string, paths: string[]): Promise<{ ok: boolean }> {

@@ -1138,11 +1138,12 @@ pub async fn clipboard_paste_complete(
     state: State<'_, DaemonBridge>,
     target_dir: String,
     names: Vec<String>,
+    id: String,
 ) -> Result<Value, String> {
     rpc(
         &state,
         "clipboard.paste_complete",
-        json!({ "target_dir": target_dir, "names": names }),
+        json!({ "target_dir": target_dir, "names": names, "id": id }),
         RPC_TIMEOUT,
     )
     .await

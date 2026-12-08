@@ -53,6 +53,11 @@ pub(crate) enum ClipCmd {
     /// path,size 忽略)。
     ArmShellDirect { device: String, files: Vec<ClipShellFile> },
     Listen { on: bool },
+    /// R4i 多次粘贴回写:粘贴传输 done 后,窗口经 clipboard.paste_complete
+    /// 交回落盘文件表,泵臂**恰配在场 pending 壳**(Entry/Direct 同 id 域)
+    /// 才直写真实本地 HDROP 并清壳——传输期间用户复制了别的内容(壳已被
+    /// 翻动/清除)则跳过,不覆写用户现行剪贴板。
+    PasteBack { expected_id: String, files: Vec<ClipShellFile> },
 }
 
 /// 直接挂壳的文件描述(R4i):`path` = origin 设备上的绝对路径;

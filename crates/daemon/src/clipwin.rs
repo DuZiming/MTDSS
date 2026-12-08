@@ -732,6 +732,47 @@ fn dispatch_cmd(cmd: ClipCmd) {
                 }
                 延迟渲染退役 */
             }
+            ClipCmd::PasteBack { expected_id, files } => {
+                // R4i 多次粘贴回写:恰配在场 pending 壳才写(Entry/Direct
+                // 同 id 域;check+write 与壳同线程串行=原子);不配 =
+                // 传输期间剪贴板已被翻动,用户现行内容优先,整笔跳过。
+                let matches = match &ctx.pending_deferred {
+                    Some(DeferredShell::Entry(id)) => *id == expected_id,
+                    Some(DeferredShell::Direct { claim_id, .. }) => *claim_id == expected_id,
+                    None => false,
+                };
+                if !matches {
+                    tracing::info!(
+                        id = %expected_id,
+                        "粘贴回写跳过:pending 壳已不在/已翻动,不覆写现行剪贴板"
+                    );
+                    return;
+                }
+                let pb: Vec<PathBuf> =
+                    files.iter().map(|f| PathBuf::from(&f.path)).collect();
+                let existing: Vec<PathBuf> = pb.iter()
+                    .filter(|p| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
+                    .cloned().collect();
+                if existing.is_empty() {
+                    tracing::warn!(id = %expected_id, "粘贴回写:路径全部缺席,壳留场(再粘=重开窗口)");
+                    return;
+                }
+                let bytes = build_hdrop_bytes(&existing);
+                match unsafe { write_real_hdrop(ctx.hwnd, &bytes) } {
+                    RealHdropOutcome::Written(seq) => {
+                        tracing::info!(
+                            id = %expected_id,
+                            n = existing.len(),
+                            "粘贴回写:真实本地 HDROP 已写入(后续 Ctrl+V=原生粘贴)"
+                        );
+                        ctx.pending_deferred = None;
+                        ctx.self_writes.remember(seq);
+                    }
+                    RealHdropOutcome::Failed(msg) => {
+                        tracing::warn!(id = %expected_id, msg, "粘贴回写失败,壳留场(再粘=重试)");
+                    }
+                }
+            }
             ClipCmd::SetDeferredFiles { entry_id } => {
                 // **本机条目旁路(R4e)**:origin==self 的条目,文件路径在
                 // 本机盘上——直写真实 HDROP(同 ArmShellDirect 旁路;
