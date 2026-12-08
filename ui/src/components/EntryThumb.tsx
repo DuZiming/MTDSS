@@ -151,7 +151,17 @@ export default function EntryThumb({
     <span
       className="tile-thumb"
       ref={hostRef}
-      style={cover ? { display: "block", width: "100%", height: "100%" } : undefined}
+      style={
+        cover
+          ? {
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: "100%",
+              height: "100%",
+            }
+          : undefined
+      }
     >
       {url != null && !failed ? (
         <img

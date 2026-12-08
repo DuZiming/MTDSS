@@ -321,9 +321,9 @@ function MiniTint({ name }: { name: string }) {
   return (
     <span style={bareIconStyle} title={name}>
       {isDir ? (
-        <IcFolder size={24} />
+        <IcFolder size={28} />
       ) : (
-        <IcFileTyped tintKey={fileTypeTintKey(name, false) as IconTintKey} size={22} />
+        <IcFileTyped tintKey={fileTypeTintKey(name, false) as IconTintKey} size={26} />
       )}
     </span>
   );
@@ -344,7 +344,7 @@ function RowIcon({ f, device }: { f: TransferClaim["files"][number]; device: str
         }}
         device={device}
         w={72}
-        iconSize={f.is_dir ? 24 : 22}
+        iconSize={f.is_dir ? 28 : 26}
       />
     </span>
   );

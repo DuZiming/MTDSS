@@ -279,7 +279,7 @@ export function TintedTile({ name, bare }: { name: string; bare?: boolean }) {
   if (bare) {
     return (
       <span style={bareTileStyle} title={name}>
-        {isDir ? <IcFolder size={34} /> : <IcFileTyped tintKey={fileTypeTintKey(name, false) as IconTintKey} size={30} />}
+        {isDir ? <IcFolder size={42} /> : <IcFileTyped tintKey={fileTypeTintKey(name, false) as IconTintKey} size={38} />}
       </span>
     );
   }

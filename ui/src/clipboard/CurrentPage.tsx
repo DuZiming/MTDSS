@@ -90,17 +90,17 @@ const cardSlotStyle: CSSProperties = {
 /// 顶卡 NEW 角标(R4n#2):左缘标签页形(accent 底白字),骑卡缘。
 const newBadgeStyle: CSSProperties = {
   position: "absolute",
-  top: 14,
-  left: 0,
+  top: -11,
+  left: 14,
   zIndex: 10,
   background: "var(--accent)",
   color: "#fff",
   fontSize: 10,
   fontWeight: 700,
   letterSpacing: 1,
-  lineHeight: "16px",
-  padding: "1px 10px 1px 8px",
-  borderRadius: "0 999px 999px 0",
+  lineHeight: "18px",
+  padding: "1px 10px",
+  borderRadius: 999,
   boxShadow: "0 1px 4px rgba(31,31,38,0.18)",
   pointerEvents: "none",
 };
