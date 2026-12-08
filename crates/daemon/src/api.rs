@@ -2698,15 +2698,34 @@ async fn clipboard_transfer_start(state: &Arc<DaemonState>, params: Value) -> Re
     } else {
         return Err(RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}")));
     };
-    state
+    // R4k 进度条根修:download 起卡 meta.bytes_total 恒 0(路径发起无尺
+    // 寸)→ 快照/帧分母恒 0 → 条恒空。claim 面的精确总量回填 total_floor
+    // (条目/直接双源各自求和;条目面 truncated_total 不进——截断的
+    // 32MiB 熔断面上显示 100% 封顶比假分母好)。
+    let known_total: u64 = if let Some(entry) = state.clipboard().get(&entry_id) {
+        entry.total_size
+    } else {
+        state
+            .clip_direct_claim_get(&entry_id)
+            .map(|c| c.files.iter().map(|f| f.size).sum())
+            .unwrap_or(0)
+    };
+    match state
         .jobs()
         .start_download(state, &device, paths, &target_dir, policy, false, &[])
-        .map(|job_id| json!({ "job_id": job_id }))
-        .map_err(|m| RpcError {
+    {
+        Ok(job_id) => {
+            if known_total > 0 {
+                state.jobs().seed_total_floor(&job_id, known_total);
+            }
+            Ok(json!({ "job_id": job_id }))
+        }
+        Err(m) => Err(RpcError {
             code: ERR_BUSINESS,
             message: m,
             data: None,
-        })
+        }),
+    }
 }
 
 /// `clipboard.paste_complete {target_dir, names:[..]}` → `{ok:true}`

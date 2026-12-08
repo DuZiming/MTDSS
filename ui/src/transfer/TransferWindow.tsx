@@ -584,22 +584,29 @@ export default function TransferWindow() {
     phaseRef.current = phase;
   }, [phase]);
 
-  /// R4j 高度自适应:claim 渲染后按实测三段高一次性 set_size(≤10 行
-  /// 全显,>10 由列表 maxHeight 收口内滚);下限 220(单文件也留呼吸
-  /// 感)、上限 720。StrictMode 双调幂等(同值 set_size)。
+  /// R4k 高度自适应修正:列表是 flex:1 在定高根里被压过,offsetHeight
+  /// 量到的是「窗口剩多少」不是「内容要多少」(R4j 恒 260 的根因)——
+  /// 改量 scrollHeight(真实内容高,maxHeight 收口前),按 [claim,phase]
+  /// 复量(下载相位的 footer 更高),只增不减(高度基准 ref,防相位回
+  /// 落闪跳)。下限 220、上限 720。
+  const heightRef = useRef(220);
   useEffect(() => {
     if (claim == null) return;
     const raf = requestAnimationFrame(() => {
       const head = headElRef.current?.offsetHeight ?? 88;
-      const list = listElRef.current?.offsetHeight ?? 0;
+      const listContent = listElRef.current?.scrollHeight ?? 0;
+      const list = Math.min(listContent, CLIP_XFER_LIST_MAX_H);
       const foot = footElRef.current?.offsetHeight ?? 56;
-      const h = Math.min(720, Math.max(220, head + list + foot + 1));
-      void getCurrentWindow()
-        .setSize(new LogicalSize(440, h))
-        .catch(() => {});
+      const h = Math.min(720, Math.max(220, head + list + foot + 2));
+      if (h > heightRef.current) {
+        heightRef.current = h;
+        void getCurrentWindow()
+          .setSize(new LogicalSize(440, h))
+          .catch(() => {});
+      }
     });
     return () => cancelAnimationFrame(raf);
-  }, [claim]);
+  }, [claim, phase]);
 
   /// 同参重试面(failed 相位):重发 transfer_start(引擎侧续传),沿用
   /// 上次冲突裁决。
