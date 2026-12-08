@@ -671,6 +671,7 @@ impl DaemonState {
             .filter(|c| c.id == id)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))] // 消费面 = clipwin 渲染臂(仅 Windows)
     pub(crate) fn clip_transfer_ack_arm(&self, entry_id: &str) -> tokio::sync::oneshot::Receiver<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         *self.clip_transfer_ack.lock().unwrap() = Some((entry_id.to_string(), tx));

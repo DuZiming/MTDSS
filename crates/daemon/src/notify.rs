@@ -64,7 +64,14 @@ fn notify_channel() -> &'static std::sync::mpsc::Sender<NoteMsg> {
 #[cfg(not(test))]
 fn deliver_note(title: &str, body: &str) {
     let mut n = notify_rust::Notification::new();
-    n.app_id(TOAST_AUMID).summary(title).body(body);
+    // app_id(AUMID)是 notify-rust 的 Windows 专属方法(Linux 无此面,
+    // R4g 引入时未过 Linux 编译——本行平台门控;Linux 归属由桌面通知
+    // summary 自带,无 PowerShell 回退面)
+    #[cfg(windows)]
+    {
+        n.app_id(TOAST_AUMID);
+    }
+    n.summary(title).body(body);
     if let Some(icon) = find_app_icon() {
         n.icon(icon.to_string_lossy().as_ref());
     }
@@ -75,7 +82,7 @@ fn deliver_note(title: &str, body: &str) {
 
 /// toast 归属 AUMID(R4g app_id 直通 CreateToastNotifierWithId;R4i 起
 /// 启动时幂等注册到 HKCU,卡片 DisplayName/IconUri 由此解析)。
-#[cfg_attr(test, allow(dead_code))] // 测试臂 deliver_note 不消费;生产 lib.rs 启动面消费
+#[cfg_attr(any(test, not(windows)), allow(dead_code))] // 测试臂/非 Windows 无消费面;Windows 生产 lib.rs 启动臂消费
 pub(crate) const TOAST_AUMID: &str = "com.mtdss.ui";
 
 /// AUMID 注册(R4i,通知卡归属面):app_id 只是把 AUMID 递给 toast
