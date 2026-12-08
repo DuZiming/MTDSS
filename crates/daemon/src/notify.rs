@@ -64,7 +64,7 @@ fn notify_channel() -> &'static std::sync::mpsc::Sender<NoteMsg> {
 #[cfg(not(test))]
 fn deliver_note(title: &str, body: &str) {
     let mut n = notify_rust::Notification::new();
-    n.app_id("com.mtdss.ui").summary(title).body(body);
+    n.app_id(TOAST_AUMID).summary(title).body(body);
     if let Some(icon) = find_app_icon() {
         n.icon(icon.to_string_lossy().as_ref());
     }
@@ -72,6 +72,70 @@ fn deliver_note(title: &str, body: &str) {
         tracing::warn!(%e, "系统通知发送失败(headless/无总线为预期路径)");
     }
 }
+
+/// toast 归属 AUMID(R4g app_id 直通 CreateToastNotifierWithId;R4i 起
+/// 启动时幂等注册到 HKCU,卡片 DisplayName/IconUri 由此解析)。
+#[cfg_attr(test, allow(dead_code))] // 测试臂 deliver_note 不消费;生产 lib.rs 启动面消费
+pub(crate) const TOAST_AUMID: &str = "com.mtdss.ui";
+
+/// AUMID 注册(R4i,通知卡归属面):app_id 只是把 AUMID 递给 toast
+/// 平台;**未注册**的 AUMID 无 DisplayName/IconUri,卡片归属回退
+/// (现场实测显示 Windows PowerShell)。daemon 启动时幂等写
+/// `HKCU\Software\Classes\AppUserModelId\com.mtdss.ui`(DisplayName
+/// = Synshu;IconUri = exe 同目录 .ico 探测命中即带,URI 形态、空格
+/// 百分号编码)——Win32 未打包应用拥有 toast 归属的标准路径。失败仅
+/// warn(通知可发,归属面降级),绝不反噬启动。
+#[cfg(all(windows, not(test)))]
+pub(crate) fn ensure_aumid_registered() {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY_CURRENT_USER, REG_SZ,
+    };
+    fn set_sz(hkey: windows_sys::Win32::System::Registry::HKEY, name: &str, val: &str) -> bool {
+        let wn: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let wv: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+        let hr = unsafe {
+            RegSetValueExW(
+                hkey,
+                wn.as_ptr(),
+                0,
+                REG_SZ,
+                wv.as_ptr().cast::<u8>(),
+                (wv.len() * 2) as u32,
+            )
+        };
+        if hr != ERROR_SUCCESS {
+            tracing::warn!(name, code = hr, "AUMID 注册值写入失败(通知归属降级)");
+            return false;
+        }
+        true
+    }
+    let subkey = format!("Software\\Classes\\AppUserModelId\\{TOAST_AUMID}");
+    let wsub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = std::ptr::null_mut();
+    let hr = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, wsub.as_ptr(), &mut hkey) };
+    if hr != ERROR_SUCCESS {
+        tracing::warn!(code = hr, "AUMID 注册键创建失败(通知归属降级)");
+        return;
+    }
+    let mut ok = set_sz(hkey, "DisplayName", "Synshu");
+    if let Some(icon) = find_app_icon() {
+        let uri = format!(
+            "file:///{}",
+            icon.to_string_lossy().replace('\\', "/").replace(' ', "%20")
+        );
+        ok &= set_sz(hkey, "IconUri", &uri);
+    }
+    unsafe { RegCloseKey(hkey) };
+    if ok {
+        tracing::info!(aumid = TOAST_AUMID, "toast AUMID 已注册(DisplayName=Synshu)");
+    }
+}
+
+/// 非 Windows / 测试构建空体(通知归属面仅生产 Windows)。
+#[cfg(any(not(windows), test))]
+#[allow(dead_code)] // 消费面 = lib.rs 启动臂(cfg(not(test)));测试构建空体无读取点
+pub(crate) fn ensure_aumid_registered() {}
 
 /// 探测应用图标(R4g):从当前 exe 出发按安装/开发两种布局找 .ico。
 #[cfg(not(test))]

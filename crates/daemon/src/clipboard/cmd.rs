@@ -48,9 +48,32 @@ pub(crate) enum ClipCmd {
     SetDeferredFiles { entry_id: String },
     /// R4d:Synshu 内部 Ctrl=C 直接挂壳(不创建 store 条目——用户钦定
     /// Synshu 复制不进超级剪切板;文件信息直存 pending 槽,渲染/传输
-    /// 窗口从槽取料不经 store)。
-    ArmShellDirect { device: String, paths: Vec<String> },
+    /// 窗口从槽取料不经 store)。R4i:载荷 paths → files(远端臂要存
+    /// direct claim 供传输窗口 claim 面取文件名/大小;本机写臂只用
+    /// path,size 忽略)。
+    ArmShellDirect { device: String, files: Vec<ClipShellFile> },
     Listen { on: bool },
+}
+
+/// 直接挂壳的文件描述(R4i):`path` = origin 设备上的绝对路径;
+/// `name`/`size` = 传输窗口 claim 面(文件清单渲染/重名预扫)的原料。
+/// 本机写臂只消费 path;is_dir 不入面(paste 写臂 is_file 过滤 = R4e
+/// 既有语义,目录不进 HDROP)。
+#[derive(Debug, Clone)]
+pub(crate) struct ClipShellFile {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// 远端直接壳的 claim 载荷(R4i):DaemonState 单槽持有,传输窗口经
+/// clipboard.transfer_claim/transfer_start 以 id 取料(direct 形态,
+/// 不经 store;字段语义同条目面)。
+#[derive(Debug, Clone)]
+pub(crate) struct ClipDirectClaim {
+    pub id: String,
+    pub device: String,
+    pub files: Vec<ClipShellFile>,
 }
 
 /// 条目 → 写系统剪切板命令(R1 装配单点,按 kind:文字

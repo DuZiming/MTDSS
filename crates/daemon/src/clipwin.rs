@@ -150,7 +150,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    SetWindowsHookExW, WH_KEYBOARD_LL,
     CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyWindow, HWND_MESSAGE,
     MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PM_REMOVE, QS_ALLINPUT, RegisterClassW, TranslateMessage,
@@ -331,71 +331,65 @@ unsafe extern "system" fn kbd_hook_proc(
     windows_sys::Win32::UI::WindowsAndMessaging::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-/// Ctrl+V 检测面:前台探测 + pending 远端壳 → 传输窗口流。
+/// 传输小窗拉起去抖(R4i):pending 壳在场时连续 Ctrl+V 不重复拉进程
+/// (UI 单实例面本就「忙态仅聚焦」,去抖只省进程 churn)。1500ms 窗口。
+static KBD_SPAWN_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Ctrl+V 检测面:pending 远端壳 → 前台探测 → 传输小窗(R4i 用户钦定
+/// 回归:静默下载的进度面在 Explorer 语境下不可见——粘贴已脱离 Synshu
+/// 主窗,任务卡看不到;小窗携进度/重名对话/取消,贴着 Explorer 呈现)。
+/// pending **不清**:传输成功后 `clipboard.paste_complete` 以本地落盘
+/// 路径直写真实 HDROP 并清壳,此后 Ctrl+V = 原生本地粘贴(多次粘贴
+/// 面);窗口关闭(=取消)后壳仍在,再次 Ctrl+V 重开窗口即重试。
 fn kbd_on_paste() {
-    // 仅在前台是 Explorer/桌面时触发(粘贴意图过滤,同 R4b 语义)
-    let target = crate::clipboard::paste_target::detect_paste_target();
-    let Some(target) = target else { return };
-    // 有 pending 远端壳才触发:查 pump 线程的 pending 槽
-    PUMP.with(|cell| {
+    // ① 有 pending 远端壳才继续(每一次系统级 Ctrl+V 都进本钩子,无壳
+    // 时先于此零 COM 成本直返)。短借用:取 id 即放,COM 探测不在
+    // PUMP 借用内做。
+    let id = PUMP.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let Some(ctx) = slot.as_mut() else { return };
-        let Some(shell) = ctx.pending_deferred.clone() else { return };
+        let ctx = slot.as_mut()?;
+        let shell = ctx.pending_deferred.clone()?;
+        let self_dev = ctx.state.self_device_id().unwrap_or_default();
         match shell {
-            DeferredShell::Direct { device, paths } => {
-                let self_dev = ctx.state.self_device_id().unwrap_or_default();
-                if device == self_dev { return; }
-                // 远端 → 直接启动下载(经运行时投递,不在钩子回调 await)
-                tracing::info!(
-                    device = %device,
-                    n = paths.len(),
-                    target = %target.display(),
-                    "键盘钩子:Ctrl+V + 远端壳 → 直接下载到目标目录"
-                );
-                ctx.pending_deferred = None;
-                let state = Arc::clone(&ctx.state);
-                let dev = device;
-                let pbs: Vec<String> = paths.clone();
-                let dir = target.to_string_lossy().into_owned();
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ctx.rt.spawn(async move {
-                        let policy = mtdss_core::transport::intake::TransferPolicy::default();
-                        let _ = state.jobs().start_download(
-                            &state, &dev, pbs, &dir, policy, false, &[],
-                        );
-                        tracing::info!(device = %dev, dir = %dir, "键盘钩子触发的下载已启动");
-                    });
-                }));
-                // 静默下载(用户钦定 R4g:与拖拽/下载同款基础功能,无弹窗;
-                // 进度可见面=既有任务卡)
-            }
+            // 条目壳(超级剪切板复制按钮,R4h 统一):本机条目已在
+            // dispatch 臂直写真实 HDROP(pending 不设),钩子查到的
+            // Entry 恒为远端;窗口从 store 取料。
             DeferredShell::Entry(entry_id) => {
-                // 条目壳(超级剪切板复制按钮,R4h 统一):远端条目也走
-                // 键盘钩子 + 直接下载(与 Direct 臂同一路径);本机条目
-                // 已在 dispatch 臂直写真实 HDROP,键盘钩子不触发。
-                let self_dev = ctx.state.self_device_id().unwrap_or_default();
-                if let Some(entry) = ctx.state.clipboard().get(&entry_id) {
-                    if entry.origin_device != self_dev && entry.is_files {
-                        tracing::info!(id = %entry_id, "键盘钩子:Ctrl+V + 远端条目壳 → 直接下载");
-                        ctx.pending_deferred = None;
-                        let state = Arc::clone(&ctx.state);
-                        let dev = entry.origin_device.clone();
-                        let pbs: Vec<String> = entry.files.iter().map(|f| f.path.clone()).collect();
-                        let dir = target.to_string_lossy().into_owned();
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            ctx.rt.spawn(async move {
-                                let policy = mtdss_core::transport::intake::TransferPolicy::default();
-                                let _ = state.jobs().start_download(
-                                    &state, &dev, pbs, &dir, policy, false, &[],
-                                );
-                                tracing::info!(device = %dev, dir = %dir, "键盘钩子触发的下载已启动(条目路径)");
-                            });
-                        }));
-                    }
-                }
+                let remote = ctx
+                    .state
+                    .clipboard()
+                    .get(&entry_id)
+                    .map(|e| e.origin_device != self_dev && e.is_files)
+                    .unwrap_or(false);
+                remote.then_some(entry_id)
+            }
+            // 直接壳(Synshu Ctrl=C):文件清单在 direct claim 单槽,窗口
+            // 以 claim id 取料(同一条 transfer_claim/start 缝)。
+            DeferredShell::Direct { claim_id, device } => {
+                (device != self_dev).then_some(claim_id)
             }
         }
     });
+    let Some(id) = id else { return };
+    // ② 前台是 Explorer/桌面才触发(粘贴意图过滤,同 R4b 语义)
+    let target = crate::clipboard::paste_target::detect_paste_target();
+    let Some(target) = target else { return };
+    // ③ 去抖(见 KBD_SPAWN_LAST_MS 注)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = KBD_SPAWN_LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < 1500 {
+        return;
+    }
+    KBD_SPAWN_LAST_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    // ④ 拉起传输小窗(pending 不清;失败仅留痕——壳仍在,再次 Ctrl+V
+    // 即重试)
+    tracing::info!(id = %id, target = %target.display(), "键盘钩子:Ctrl+V + 远端壳 → 弹传输小窗");
+    if !crate::uilaunch::open_clipboard_transfer_window(&id, Some(&target)) {
+        tracing::warn!(id = %id, "传输小窗拉起失败(ui 缺席/更新守卫拦截)");
+    }
 }
 
 /// 恰一次领取命令缝接收端(`state.clip_cmd_take` 单槽,二次调用即
@@ -645,7 +639,7 @@ fn dispatch_cmd(cmd: ClipCmd) {
                     tracing::warn!(msg, "剪切板确认写文字失败(剪切板未动)");
                 }
             },
-            ClipCmd::ArmShellDirect { device, paths } => {
+            ClipCmd::ArmShellDirect { device, files } => {
                 // R4d:Synshu Ctrl=C 直接挂壳(零 store 条目)。
                 // **本机文件绕过延迟渲染(R4e 现场修)**:路径就在本机盘上,
                 // 无需延迟——直写真实 HDROP(EmptyClipboard → SetClipboardData
@@ -657,8 +651,12 @@ fn dispatch_cmd(cmd: ClipCmd) {
                 // 远端文件保留延迟渲染(文件不在本机,无法直写;走传输小窗)。
                 let self_dev = ctx.state.self_device_id().unwrap_or_default();
                 if device == self_dev {
-                    // 本机:直写真实 HDROP(存在性过滤 → 空=toast)
-                    let pb: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                    // 本机:直写真实 HDROP(存在性过滤 → 空=toast)。
+                    // R4i 复用面:传输完成回写(clipboard.paste_complete)
+                    // 也走本臂——落盘后的本地路径表以 self device 直写
+                    // 真实 HDROP,后续 Ctrl+V = 原生本地粘贴(多次粘贴面)。
+                    let pb: Vec<PathBuf> =
+                        files.iter().map(|f| PathBuf::from(&f.path)).collect();
                     let existing: Vec<PathBuf> = pb.iter()
                         .filter(|p| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
                         .cloned().collect();
@@ -692,13 +690,19 @@ fn dispatch_cmd(cmd: ClipCmd) {
                 let bytes = build_hdrop_bytes(&[]);
                 match unsafe { write_real_hdrop(ctx.hwnd, &bytes) } {
                     RealHdropOutcome::Written(seq) => {
+                        // R4i:文件清单存 direct claim 单槽(传输窗口
+                        // claim/start 取料面),pending 只携 claim id。
+                        let claim_id =
+                            ctx.state.clip_direct_claim_set(device.clone(), files);
                         tracing::debug!(
                             device = %device,
-                            n = paths.len(),
+                            claim = %claim_id,
                             "远端空真 HDROP 已写入(粘贴意图由键盘钩子检测)"
                         );
-                        ctx.pending_deferred =
-                            Some(DeferredShell::Direct { device, paths });
+                        ctx.pending_deferred = Some(DeferredShell::Direct {
+                            claim_id,
+                            device,
+                        });
                         ctx.self_writes.remember(seq);
                     }
                     RealHdropOutcome::Failed(msg) => {
@@ -806,12 +810,14 @@ fn dispatch_cmd(cmd: ClipCmd) {
 /// - [`DeferredShell::Entry`]:超级剪切板「复制」按钮 → 条目 id(渲染时
 ///   查 store;现有路径不动);
 /// - [`DeferredShell::Direct`]:Synshu 内部 Ctrl=C → 直接文件信息(不经
-///   store——用户钦定 Synshu 复制不进超级剪切板;渲染/传输窗口从本
-///   载料,Entry 路径的 store 依赖在此形态下全部旁路)。
+///   store——用户钦定 Synshu 复制不进超级剪切板)。R4i:文件清单与
+///   device 存 DaemonState 的 direct claim 单槽,pending 只携 claim id
+///   与 device(键盘钩子据此拉起传输窗口,窗口 claim/start 从槽取料,
+///   Entry 路径的 store 依赖在此形态下全部旁路)。
 #[derive(Debug, Clone)]
 enum DeferredShell {
     Entry(String),
-    Direct { device: String, paths: Vec<String> },
+    Direct { claim_id: String, device: String },
 }
 
 /// 监听挂/摘(幂等:同沿重复命令跳过,不重复 Add/Remove)。失败仅
@@ -1288,23 +1294,29 @@ fn render_deferred_files(ctx: &mut PumpCtx, render_all: bool) -> LRESULT {
             };
             (entry, format!("entry:{entry_id}"))
         }
-        DeferredShell::Direct { device, paths } => {
-            // 直接形态:构造临时 ClipEntry(不进 store,仅本渲染用)
-            let files: Vec<crate::clipboard::ClipFile> = paths.iter().map(|p| {
-                let pb = std::path::PathBuf::from(p);
-                let meta = std::fs::metadata(&pb).ok();
-                crate::clipboard::ClipFile {
-                    path: p.clone(),
-                    name: pb.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                    mtime: meta.and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0),
-                }
-            }).collect();
+        DeferredShell::Direct { claim_id, device } => {
+            // 直接形态(R4i):文件清单从 direct claim 单槽取(本渲染路径
+            // 已随空真 HDROP 壳退役,保编译齐整;远端文件本机 fs 不可得,
+            // name/size 用 claim 面)。claim 陈旧(槽被新 arm 顶掉)按
+            // 条目缺席同口径收口。
+            let Some(claim) = ctx.state.clip_direct_claim_get(&claim_id) else {
+                ctx.pending_deferred = None;
+                tracing::warn!(id = %claim_id, "延迟渲染:direct claim 已不在,渲染空表");
+                crate::notify::notify_one("超级剪切板", "粘贴拉取失败:条目已不在");
+                return unsafe {
+                    set_hdrop_on_clipboard(ctx.hwnd, render_all, &build_hdrop_bytes(&[]))
+                };
+            };
+            let files: Vec<crate::clipboard::ClipFile> = claim
+                .files
+                .iter()
+                .map(|f| crate::clipboard::ClipFile {
+                    path: f.path.clone(),
+                    name: f.name.clone(),
+                    size: f.size,
+                    mtime: 0,
+                })
+                .collect();
             let entry = crate::clipboard::ClipEntry {
                 id: crate::clipboard::files_entry_id(&device, &files),
                 is_files: true,

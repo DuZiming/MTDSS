@@ -194,6 +194,14 @@ pub(crate) struct DaemonState {
     /// 重置槽)。见 [`Self::clip_transfer_ack_arm`]。
     clip_transfer_ack:
         std::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>>,
+    /// 远端直接壳的 claim 单槽(R4i):ArmShellDirect 远端臂在泵里存入
+    /// (id + device + 文件清单),键盘钩子 Ctrl+V 用 id 拉起传输窗口,
+    /// clipboard.transfer_claim/transfer_start 的 direct 形态从此槽取料
+    /// (不经 store)。单槽 = 最新一次远端 arm 胜出;pending 槽被清后
+    /// 旧 claim 不可达(钩子不再触发),留在槽内无害。见
+    /// [`Self::clip_direct_claim_set`]。
+    clip_direct_claim:
+        std::sync::Mutex<Option<crate::clipboard::cmd::ClipDirectClaim>>,
     /// 更新服务(M4b Task 11):update.* RPC 的执行体与后台检查循环的状态。
     /// Windows = 真服务;非 Windows 单元占位(见 [`UpdateSvc`])。配置由
     /// Daemon::start 装配(生产 env 推导 / 测试注入),此处只持句柄。
@@ -339,6 +347,7 @@ impl DaemonState {
             clip_cmd_tx,
             clip_cmd_rx_slot: std::sync::Mutex::new(Some(clip_cmd_rx)),
             clip_transfer_ack: std::sync::Mutex::new(None),
+            clip_direct_claim: std::sync::Mutex::new(None),
             update,
             guard: RwLock::new(Arc::new(RootGuard::new(authorized_roots))),
             photo,
@@ -624,6 +633,44 @@ impl DaemonState {
     /// 旧窗口 ack 因 entry_id 不配落空(见 [`Self::clip_transfer_ack_
     /// resolve`])。超时臂走 [`Self::clip_transfer_ack_disarm`] 显式拆槽。
     #[cfg_attr(not(windows), allow(dead_code))]
+    /// 存入远端直接壳 claim(R4i):生成 `direct-<millis>-<seq>` id 并
+    /// 整槽置换,返回 id(泵的 ArmShellDirect 远端臂调用;pending 槽携
+    /// 此 id,键盘钩子据此拉起传输窗口)。seq 计数兜底同毫秒多臂。
+    pub(crate) fn clip_direct_claim_set(
+        &self,
+        device: String,
+        files: Vec<crate::clipboard::cmd::ClipShellFile>,
+    ) -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let id = format!("direct-{ms}-{n}");
+        *self.clip_direct_claim.lock().unwrap() =
+            Some(crate::clipboard::cmd::ClipDirectClaim {
+                id: id.clone(),
+                device,
+                files,
+            });
+        id
+    }
+
+    /// 取远端直接壳 claim(R4i):id 恰配才 Some(clipboard.transfer_
+    /// claim/transfer_start 的 direct 取料臂;陈旧 id = None 走条目 miss
+    /// 口径)。
+    pub(crate) fn clip_direct_claim_get(
+        &self,
+        id: &str,
+    ) -> Option<crate::clipboard::cmd::ClipDirectClaim> {
+        self.clip_direct_claim
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|c| c.id == id)
+    }
+
     pub(crate) fn clip_transfer_ack_arm(&self, entry_id: &str) -> tokio::sync::oneshot::Receiver<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         *self.clip_transfer_ack.lock().unwrap() = Some((entry_id.to_string(), tx));

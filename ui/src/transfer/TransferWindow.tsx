@@ -35,6 +35,7 @@ import { fmtMtime, fmtSize, type FsEntry } from "../lib/browse";
 import {
   CLIP_TARGET_ERROR,
   onClipboardTransferRequested,
+  pasteComplete,
   takeClipboardTransferRequest,
   takeClipboardTransferTarget,
   transferClaim,
@@ -567,6 +568,11 @@ export default function TransferWindow() {
   const jobIdRef = useRef<string | null>(null);
   const jobStateRef = useRef<string | null>(null);
   const startPromiseRef = useRef<Promise<void> | null>(null);
+  /// 最近一次发班的冲突裁决(R4i 回写面:done 时按 skip 名单扣除落盘
+  /// 文件表;直接读 state 在 [t] 依赖的事件流闭包里会拿到陈旧值,走 ref)。
+  const lastPolicyRef = useRef<TransferPolicy>({ skip: [], overwrite: [] });
+  /// 回写一次性闸(R4i:done 帧只回写一次;换单/重试时重置)。
+  const pasteBackRef = useRef(false);
   const beginRef = useRef<(id: string) => void>(() => {});
 
   useEffect(() => {
@@ -585,6 +591,8 @@ export default function TransferWindow() {
       const live = () => runSeqRef.current === seq;
       setConflicts(null);
       setLastPolicy(policy);
+      lastPolicyRef.current = policy;
+      pasteBackRef.current = false;
       setPhase("starting");
       const p = (async () => {
         try {
@@ -660,6 +668,7 @@ export default function TransferWindow() {
       jobIdRef.current = null;
       jobStateRef.current = null;
       startPromiseRef.current = null;
+      pasteBackRef.current = false;
       setPhase("loading");
       (async () => {
         // ② 目标目录:daemon 拉起的带参进程落盘转交,本窗读走即焚;哨兵/
@@ -733,6 +742,20 @@ export default function TransferWindow() {
       setJob(frame);
       if (frame.state === "done") {
         setPhase("done");
+        // R4i 多次粘贴收口:done 即把落盘文件名表(扣除 skip 裁决)交回
+        // daemon,daemon 直写真实本地 HDROP → 后续 Ctrl+V = 原生本地
+        // 粘贴。fire-and-forget(失败静默:壳滞留 = 下次 Ctrl+V 重开窗口
+        // 重试,可接受降级);一次性闸防重复帧。
+        if (!pasteBackRef.current && claimRef.current != null && targetRef.current !== "") {
+          pasteBackRef.current = true;
+          const skip = lastPolicyRef.current.skip;
+          const names = claimRef.current.files
+            .map((f) => f.name)
+            .filter((n) => !skip.includes(n));
+          if (names.length > 0) {
+            void pasteComplete(targetRef.current, names).catch(() => {});
+          }
+        }
       } else if (frame.state === "cancelled") {
         setErrText(t("transfer.state.cancelled"));
         setPhase("startError");

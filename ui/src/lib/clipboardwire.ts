@@ -227,10 +227,19 @@ export interface TransferPolicy {
 /// `clipboard.note_copy {device, paths}` → {ok:true}(in-Synshu Ctrl+C 显式
 /// 记条 + 挂延迟渲染壳——Synshu→Explorer 粘贴的接线面,R4c 补)。
 /// device = 文件路径坐标系设备(self = 本机);paths = 绝对路径表。
-/// `clipboard.arm_shell {device, paths}` -> {ok}(R4d:Synshu Ctrl+C **只挂壳
-/// 不记条**——用户钦定 Synshu 复制不进超级剪切板;文件信息直进 pending 槽)。
-export async function armShell(device: string, paths: string[]): Promise<{ ok: boolean }> {
-  return invoke<{ ok: boolean }>("clipboard_arm_shell", { device, paths });
+/// `clipboard.arm_shell {device, files}` -> {ok}(R4d:Synshu Ctrl+C **只挂壳
+/// 不记条**——用户钦定 Synshu 复制不进超级剪切板;R4i 载荷携 name/size
+/// 存 direct claim,传输窗口 claim 面取料)。
+export async function armShell(device: string, files: { path: string; name: string; size: number }[]): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_arm_shell", { device, files });
+}
+
+/// `clipboard.paste_complete {target_dir, names}` → {ok}(R4i 多次粘贴面
+/// 收口:传输完成后把落盘文件名表交回 daemon,daemon 直写真实本地
+/// HDROP——此后 Ctrl+V = 原生本地粘贴)。fire-and-forget 语义,失败静默
+/// (壳滞留 = 下次 Ctrl+V 重开窗口重试,可接受降级)。
+export async function pasteComplete(targetDir: string, names: string[]): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>("clipboard_paste_complete", { targetDir, names });
 }
 
 export async function noteCopy(device: string, paths: string[]): Promise<{ ok: boolean }> {

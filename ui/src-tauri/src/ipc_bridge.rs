@@ -1109,16 +1109,43 @@ pub async fn clipboard_delete(state: State<'_, DaemonBridge>, id: String) -> Res
     rpc(&state, "clipboard.delete", json!({ "id": id }), RPC_TIMEOUT).await
 }
 
-/// `clipboard_arm_shell {device, paths}` → {ok}(R4d:Synshu Ctrl+C **只挂壳
+/// `clipboard_arm_shell {device, files}` → {ok}(R4d:Synshu Ctrl+C **只挂壳
 /// 不记条**——用户钦定 Synshu 复制不进超级剪切板;透传 daemon
 /// clipboard.arm_shell,文件信息直进 pending 槽)。
 #[tauri::command]
 pub async fn clipboard_arm_shell(
     state: State<'_, DaemonBridge>,
     device: String,
-    paths: Vec<String>,
+    files: Vec<ArmShellFile>,
 ) -> Result<Value, String> {
-    rpc(&state, "clipboard.arm_shell", json!({ "device": device, "paths": paths }), RPC_TIMEOUT).await
+    rpc(&state, "clipboard.arm_shell", json!({ "device": device, "files": files }), RPC_TIMEOUT).await
+}
+
+/// arm_shell 的文件载荷(R4i:path/name/size 透传直通,serde 序列化键
+/// = daemon 面参数名)。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ArmShellFile {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// `clipboard_paste_complete {target_dir, names}` → {ok}(R4i 多次粘贴面
+/// 收口:粘贴传输完成后,窗口把落盘文件名表(扣除 skip 裁决)交回,
+/// daemon 以 self device 直写真实本地 HDROP,后续 Ctrl+V = 原生粘贴)。
+#[tauri::command]
+pub async fn clipboard_paste_complete(
+    state: State<'_, DaemonBridge>,
+    target_dir: String,
+    names: Vec<String>,
+) -> Result<Value, String> {
+    rpc(
+        &state,
+        "clipboard.paste_complete",
+        json!({ "target_dir": target_dir, "names": names }),
+        RPC_TIMEOUT,
+    )
+    .await
 }
 
 /// `clipboard_note_copy {device, paths}` → {ok}(clipboard.note_copy 透传:

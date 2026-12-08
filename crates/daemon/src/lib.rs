@@ -467,6 +467,11 @@ impl Daemon {
         // 本机 e2e 偶红与 sweep 无关——base 提交同机同态复现同败,环境性。)
         #[cfg(not(test))]
         crate::api::sweep_legacy_autostart_registry();
+        // toast AUMID 注册(R4i 通知卡归属面):幂等写 HKCU
+        // AppUserModelId(Synshu 名 + 图标);测试构建门掉(注册表副作用
+        // 不进测试进程,同 sweep 纪律)。
+        #[cfg(all(not(test), not(any(target_os = "android", target_os = "ios"))))]
+        crate::notify::ensure_aumid_registered();
         // 测试注入面:MTDSS_TEST_* 旋钮在本进程内一次性读定,两侧编排选项
         // 收口进 state(旧 CLI 的按进程注入由此取代,nat-matrix 把 env 传给
         // mtdssd 子进程即可)。

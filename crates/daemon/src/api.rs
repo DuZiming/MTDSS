@@ -195,6 +195,7 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.transfer_claim" => clipboard_transfer_claim(&state, params).await,
                 "clipboard.transfer_start" => clipboard_transfer_start(&state, params).await,
                 "clipboard.transfer_window_ack" => Ok(clipboard_transfer_window_ack(&state, params)),
+                "clipboard.paste_complete" => clipboard_paste_complete(&state, params).await,
                 other => Err(RpcError {
                     code: ERR_METHOD_NOT_FOUND,
                     message: format!("method not found: {other}"),
@@ -1072,6 +1073,14 @@ async fn login_logout(state: &DaemonState) -> Result<Value, RpcError> {
 // ---------- 传输面(send / set_recv_dir) ----------
 
 /// 从 params 取字符串数组字段(逐项必须为字符串)。
+fn need_array<'a>(params: &'a Value, key: &str) -> Result<&'a Vec<Value>, RpcError> {
+    params.get(key).and_then(Value::as_array).ok_or_else(|| RpcError {
+        code: ERR_INVALID_PARAMS,
+        message: format!("参数 {key} 缺失或不是数组"),
+        data: None,
+    })
+}
+
 fn need_str_array(params: &Value, key: &str) -> Result<Vec<String>, RpcError> {
     let items: Option<Vec<String>> = params
         .get(key)
@@ -2550,18 +2559,42 @@ async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<
     Ok(json!({ "ok": true }))
 }
 
-/// `clipboard.arm_shell {device, paths}` -> {ok:true}(R4d:Synshu 内部
-/// Ctrl=C 的只挂壳面——零 store 条目、零超级剪切板入口、零同步;
-/// 文件信息直进 pending 槽,渲染/传输窗口从槽取料。
+/// `clipboard.arm_shell {device, files:[{path,name,size}]}` -> {ok:true}
+/// (R4d:Synshu 内部 Ctrl=C 只挂壳;R4i 载荷 paths → files——远端臂把
+/// 清单存 direct claim 单槽,传输窗口 claim 面要文件名/大小;本机臂
+/// 只用 path。文件数收口同条目面 FILES_PER_ENTRY_CAP)。
 async fn clipboard_arm_shell(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let device = need_str(&params, "device")?;
-    let paths = need_str_array(&params, "paths")?;
-    if paths.is_empty() {
-        return Err(RpcError { code: ERR_INVALID_PARAMS, message: "paths 不得为空".into(), data: None });
+    let arr = need_array(&params, "files")?;
+    if arr.is_empty() {
+        return Err(RpcError { code: ERR_INVALID_PARAMS, message: "files 不得为空".into(), data: None });
     }
-    let total = paths.len();
-    let capped: Vec<String> = paths[..total.min(FILES_PER_ENTRY_CAP)].to_vec();
-    state.clip_cmd_send(ClipCmd::ArmShellDirect { device, paths: capped });
+    let total = arr.len();
+    let capped = &arr[..total.min(FILES_PER_ENTRY_CAP)];
+    let mut files: Vec<crate::clipboard::cmd::ClipShellFile> = Vec::with_capacity(capped.len());
+    for (i, v) in capped.iter().enumerate() {
+        let path = v.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if path.is_empty() {
+            return Err(RpcError {
+                code: ERR_INVALID_PARAMS,
+                message: format!("files[{i}].path 不得为空"),
+                data: None,
+            });
+        }
+        let mut name = v.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            name = std::path::Path::new(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        let size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
+        files.push(crate::clipboard::cmd::ClipShellFile { path, name, size });
+    }
+    if files.is_empty() {
+        return Err(RpcError { code: ERR_INVALID_PARAMS, message: "files 不得为空".into(), data: None });
+    }
+    state.clip_cmd_send(ClipCmd::ArmShellDirect { device, files });
     Ok(json!({ "ok": true }))
 }
 
@@ -2588,31 +2621,49 @@ async fn clipboard_capture_set(
 /// (文字条目/未知 id = 业务错)。
 async fn clipboard_transfer_claim(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let entry_id = need_str(&params, "entry_id")?;
-    let entry = state.clipboard().get(&entry_id).ok_or_else(|| {
-        RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}"))
-    })?;
-    if !entry.is_files {
-        return Err(RpcError::new(
-            ERR_BUSINESS,
-            format!("条目不是文件类型,无粘贴传输面: {entry_id}"),
-        ));
+    // R4i 双源:先 store 条目,缺席再试 direct claim 单槽(Synshu Ctrl=C
+    // 远端壳——键盘钩子拉窗用的 claim id 走此臂,响应面同形)。
+    if let Some(entry) = state.clipboard().get(&entry_id) {
+        if !entry.is_files {
+            return Err(RpcError::new(
+                ERR_BUSINESS,
+                format!("条目不是文件类型,无粘贴传输面: {entry_id}"),
+            ));
+        }
+        let origin = &entry.origin_device;
+        let mut v = json!({
+            "files": entry
+                .files
+                .iter()
+                .map(|f| json!({ "name": f.name, "size": f.size }))
+                .collect::<Vec<_>>(),
+            "total_size": entry.total_size,
+            "origin_device": origin,
+            "origin_name": state.peer_device_name(origin).unwrap_or_else(|| origin.clone()),
+            "thumbs_n": entry.thumbs.len(),
+        });
+        if let Some(t) = entry.truncated_total {
+            v["truncated_total"] = json!(t);
+        }
+        return Ok(v);
     }
-    let origin = &entry.origin_device;
-    let mut v = json!({
-        "files": entry
-            .files
-            .iter()
-            .map(|f| json!({ "name": f.name, "size": f.size }))
-            .collect::<Vec<_>>(),
-        "total_size": entry.total_size,
-        "origin_device": origin,
-        "origin_name": state.peer_device_name(origin).unwrap_or_else(|| origin.clone()),
-        "thumbs_n": entry.thumbs.len(),
-    });
-    if let Some(t) = entry.truncated_total {
-        v["truncated_total"] = json!(t);
+    if let Some(claim) = state.clip_direct_claim_get(&entry_id) {
+        let total: u64 = claim.files.iter().map(|f| f.size).sum();
+        return Ok(json!({
+            "files": claim
+                .files
+                .iter()
+                .map(|f| json!({ "name": f.name, "size": f.size }))
+                .collect::<Vec<_>>(),
+            "total_size": total,
+            "origin_device": claim.device,
+            "origin_name": state
+                .peer_device_name(&claim.device)
+                .unwrap_or_else(|| claim.device.clone()),
+            "thumbs_n": 0,
+        }));
     }
-    Ok(v)
+    Err(RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}")))
 }
 
 /// `clipboard.transfer_start {entry_id, target_dir, skip?, overwrite?}` →
@@ -2627,29 +2678,64 @@ async fn clipboard_transfer_start(state: &Arc<DaemonState>, params: Value) -> Re
     let entry_id = need_str(&params, "entry_id")?;
     let target_dir = need_str(&params, "target_dir")?;
     let policy = policy_from_params(&params)?;
-    let entry = state.clipboard().get(&entry_id).ok_or_else(|| {
-        RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}"))
-    })?;
-    if !entry.is_files {
-        return Err(RpcError::new(
-            ERR_BUSINESS,
-            format!("条目不是文件类型,无粘贴传输面: {entry_id}"),
-        ));
-    }
-    let paths: Vec<String> = entry
-        .files
-        .iter()
-        .map(|f| f.path.clone())
-        .collect();
+    // R4i 双源:store 条目 → direct claim(同 claim 臂取料口径)。
+    let (device, paths) = if let Some(entry) = state.clipboard().get(&entry_id) {
+        if !entry.is_files {
+            return Err(RpcError::new(
+                ERR_BUSINESS,
+                format!("条目不是文件类型,无粘贴传输面: {entry_id}"),
+            ));
+        }
+        (
+            entry.origin_device.clone(),
+            entry.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+        )
+    } else if let Some(claim) = state.clip_direct_claim_get(&entry_id) {
+        (
+            claim.device.clone(),
+            claim.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+        )
+    } else {
+        return Err(RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}")));
+    };
     state
         .jobs()
-        .start_download(state, &entry.origin_device, paths, &target_dir, policy, false, &[])
+        .start_download(state, &device, paths, &target_dir, policy, false, &[])
         .map(|job_id| json!({ "job_id": job_id }))
         .map_err(|m| RpcError {
             code: ERR_BUSINESS,
             message: m,
             data: None,
         })
+}
+
+/// `clipboard.paste_complete {target_dir, names:[..]}` → `{ok:true}`
+/// (**R4i 新增**,多次粘贴面的收口):粘贴传输作业完成后,传输窗口把
+/// 落盘文件名表(扣除 skip 裁决)交回,daemon 以 self device 的
+/// ArmShellDirect 直写**真实本地 HDROP**——此后 Ctrl+V = 原生本地
+/// 粘贴(与 Explorer 内 Ctrl+C 同语义,可重复粘贴);泵的 pending 壳
+/// 由该臂顺带清空。写臂自带存在性过滤(skip/缺席文件自然落选),全缺
+/// 仅 warn(壳滞留 = 下次 Ctrl+V 重开窗口重试,可接受降级)。
+async fn clipboard_paste_complete(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let target_dir = need_str(&params, "target_dir")?;
+    let names = need_str_array(&params, "names")?;
+    if names.is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+    let Some(self_id) = state.self_device_id() else {
+        return Err(RpcError::new(ERR_BUSINESS, "未登录,无本机设备面".to_string()));
+    };
+    let dir = std::path::PathBuf::from(&target_dir);
+    let files: Vec<crate::clipboard::cmd::ClipShellFile> = names
+        .into_iter()
+        .map(|name| crate::clipboard::cmd::ClipShellFile {
+            path: dir.join(&name).to_string_lossy().into_owned(),
+            name,
+            size: 0,
+        })
+        .collect();
+    state.clip_cmd_send(ClipCmd::ArmShellDirect { device: self_id, files });
+    Ok(json!({ "ok": true }))
 }
 
 /// `clipboard.transfer_window_ack {entry_id}` → `{ok:true}`(**R3 新增**,

@@ -107,6 +107,9 @@ windows-sys = { version = "0.59", features = [
     # Ole = CF_HDROP/CF_UNICODETEXT;Shell = DROPFILES/HDROP(CF_HDROP 路径
     # 表解析);Gdi = WNDCLASSW.hbrBackground 字段类型路径(注册消息窗类)。
     "Win32_System_DataExchange",
+    # 通知卡归属面(R4i):AUMID 注册(HKCU\...\AppUserModelId 写
+    # DisplayName/IconUri——Win32 未打包应用拥有 toast 归属的标准路径)
+    "Win32_System_Registry",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_UI_Shell",

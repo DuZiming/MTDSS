@@ -586,9 +586,6 @@ pub(crate) async fn path_sources(paths: &[PathBuf]) -> Result<Vec<(SourceFile, S
 /// 事件方法名:接收完成通知(常驻接收轮落盘 ≥1 文件时广播,UI 徽标/弹窗
 /// 消费;与系统通知 notify_one 共用同一文案)。
 const EV_NOTIFY: &str = "event.notify";
-/// 系统通知标题(恒定;body 携带对端名、目录与数量;V3-2 品牌 → Synshu,
-/// final review C3:收件完成 toast 与 event.notify 帧共用)。
-const NOTIFY_TITLE: &str = "Synshu";
 
 /// 发送定向规格(M3c Task 5):随 ConnectRequest 走密封信封(服务器不可
 /// 见,ws 帧与 signal.proto 不动)。全空 = legacy M2 行为(默认收件目录、
@@ -2371,7 +2368,7 @@ async fn recv_round_task(
             // 计,可大于发端 files_total(只数数据文件);计数口径差
             // 属展示面,记档不改。)
             if !landed.paths.is_empty() {
-                let peer = peer_display_name(&state, &from_device);
+                let _peer = peer_display_name(&state, &from_device);
                 let body = format!(
                     "{} — {} 个文件已保存",
                     ctx.out_dir.display(),
@@ -2383,7 +2380,7 @@ async fn recv_round_task(
                 // 无总线);下方的 event.notify 帧照发,Kotlin/Swift
                 // UI 消费同一文案
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                crate::notify::notify_one(&notify_title, &body);
+                crate::notify::notify_one(notify_title, &body);
                 let _ = state.events().send(mtdss_ipc::EventFrame {
                     method: EV_NOTIFY.into(),
                     params: serde_json::json!({

@@ -2060,8 +2060,9 @@ export default function App() {
       // R4c:in-Synshu Ctrl=C → 同步记条 + 挂延迟渲染壳(Synshu→Explorer
       // 粘贴接线,fire-and-forget——内部剪贴板语义不动,失败仅丢壳不拦
       // 内部粘贴)。
-      const paths = entries.map((e) => e.path);
-      armShell(cur.device, paths).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
+      // R4i:携 name/size(远端臂存 direct claim,传输窗口 claim 面取料)
+      const files = entries.map((e) => ({ path: e.path, name: e.name, size: e.size }));
+      armShell(cur.device, files).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
     },
     [nav.current, selection, rows],
   );
@@ -2403,8 +2404,8 @@ export default function App() {
       }
       setClip({ device: groups[0].device, entries: groups[0].entries, cut });
       // R4c:快捷目录面同接线
-      const fpaths = groups[0].entries.map((e: FsEntry) => e.path);
-      armShell(groups[0].device, fpaths).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
+      const ffiles = groups[0].entries.map((e: FsEntry) => ({ path: e.path, name: e.name, size: e.size }));
+      armShell(groups[0].device, ffiles).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
     },
     [nav.current, pushToast, t],
   );
