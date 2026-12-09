@@ -128,7 +128,8 @@ class WriteBackGate {
  *   同口径;失败回预览兜底)→ writeText(Main 直发,ClipboardManager 主
  *   线程亲和)→ 成功 [CaptureGate.noteEcho](echo 抑制防前台自捕回环,
  *   spec §3;文字条目 id 与 sha256(text) 同域,门表同键);
- * - WriteImage:clipThumb 取 thumbs[0] → writeImage(内建 IO 调度)→ 成功
+ * - WriteImage:clipThumb 取 thumbs[0] → writeImage(线程自包:IO 组装 +
+ *   落板 Main,终审 F5 补齐——本环宿主 appScope=Default 亦正位)→ 成功
  *   noteEcho;失败 toast [SyncToSystem.TOAST_IMAGE_DEGRADED](尽力降级,
  *   条目已在册不重试风暴);
  * - ToastOnly:toast 透传(Main);None:零动作。

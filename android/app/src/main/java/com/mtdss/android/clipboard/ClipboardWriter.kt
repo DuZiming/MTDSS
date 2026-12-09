@@ -20,9 +20,9 @@ import kotlinx.coroutines.withContext
  *
  * 线程语义(控制器裁定):[writeText] 在调用线程(Main)直发——
  * ClipboardManager 主线程亲和,前台写合法(Android 10+ 后台写被系统拒,
- * spec §4 同注,卡面动作恒用户前台点按);[writeImage]/[saveToGallery] 的
- * 文件与 MediaStore 面走 [Dispatchers.IO](writeImage 内建 withContext,
- * saveToGallery 由调用方裹)。
+ * spec §4 同注,卡面动作恒用户前台点按);[writeImage] 线程自包
+ * (IO 组装 + Main 落板,调用方调度器无关——终审 F5 补齐),[saveToGallery]
+ * 走 [Dispatchers.IO](由调用方裹)。
  */
 object ClipboardWriter {
 
@@ -67,11 +67,12 @@ object ClipboardWriter {
      * 破损字节先经 BitmapFactory 校验(解码不出 = 拒写,粘出端白图不如
      * 写前失败);过龄临时文件顺手清扫(目录自净,预览屏 cache 面 同款)。
      *
-     * 线程两段(终审修复波 Finding 5):IO 段 = 解码校验 + 临时文件 +
+     * 线程自包(终审修复波 F5 + 复审补齐):IO 段 = 解码校验 + 临时文件 +
      * URI + ClipData 组装(纯数据面,[Dispatchers.IO]);**setPrimaryClip
-     * 归 Main**(ClipboardManager 主线程亲和,[writeText] 同口径——原实现
-     * 整段裹 IO 含落板,系统服务调用离主线程)。IO 段失败 = null 即 false
-     * 返回,不落板。
+     * 段自包 [Dispatchers.Main]**(ClipboardManager 主线程亲和,[writeText]
+     * 同口径)——自包 = 调用方线程无关(卡面动作 Main.immediate 与同步写回
+     * 环 appScope=Default 两类宿主皆正位;复审指出外置 Main 只护住前者,
+     * 同步写回路径落板仍在 Default)。IO 段失败 = null 即 false 返回,不落板。
      */
     suspend fun writeImage(context: Context, jpeg: ByteArray): Boolean {
         val clip: ClipData? = withContext(Dispatchers.IO) {
@@ -95,11 +96,14 @@ object ClipboardWriter {
             }
         }
         val data = clip ?: return false
-        return try {
-            clipboard(context).setPrimaryClip(data)
-            true
-        } catch (t: Throwable) {
-            false
+        // 落板自包 Main(与调用方调度器无关;见类注线程语义)
+        return withContext(Dispatchers.Main) {
+            try {
+                clipboard(context).setPrimaryClip(data)
+                true
+            } catch (t: Throwable) {
+                false
+            }
         }
     }
 
