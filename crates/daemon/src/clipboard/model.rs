@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(THUMBS_PER_ENTRY, 4);
         assert_eq!(THUMB_MAX_BYTES, 64 * 1024);
         assert_eq!(THUMB_WIDTH, 256);
-        assert_eq!(HISTORY_KEEP, 1000);
+        assert_eq!(HISTORY_KEEP, 200); // R5c 用户钦定 200 条
         assert_eq!(HISTORY_TTL_MS, 90 * 24 * 3600 * 1000);
         assert_eq!(TOMB_TTL_MS, 30 * 24 * 3600 * 1000);
         assert_eq!(STORE_FUSE_BYTES, 32 * 1024 * 1024);
