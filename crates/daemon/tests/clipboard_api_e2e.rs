@@ -144,7 +144,11 @@ async fn list_history_order_filter_q_and_pagination() {
     // 文件条目形状:kind/files/total_size/thumbs_n;文字键缺席;键名 snake_case
     let f = &r["entries"][0];
     assert_eq!(f["kind"], "files");
-    assert_eq!(f["files"], json!([{ "name": "照片.PNG", "size": 3 }]));
+    // R4n 图标统一面:files 增携 path(R4m)+is_dir(R4n,尾分隔符推得)
+    assert_eq!(
+        f["files"],
+        json!([{ "name": "照片.PNG", "size": 3, "path": "C:\\sync-e2e\\照片.PNG", "is_dir": false }])
+    );
     assert_eq!(f["total_size"], 3);
     assert_eq!(f["thumbs_n"], 1);
     assert!(f.get("text").is_none(), "文件条目不带 text 键: {f}");
@@ -278,12 +282,12 @@ async fn make_newest_pins_and_broadcasts() {
     let r = call(&c, "clipboard.make_newest", json!({ "id": id })).await.unwrap();
     assert_eq!(r, json!({ "ok": true }));
 
-    // 置顶语义:不重复、last_device 翻本机(未登录 fallback 空串)、
-    // last_copied_ms 推进到现实时标
+    // 置顶语义(R4s 钦定修订):不重复、last_device **不翻**(归属=来源
+    // 记录,置顶只换序)、last_copied_ms 推进到现实时标
     let snap = daemon.clipboard_entries_snapshot();
     let entry = snap.iter().find(|e| e["id"] == json!(id)).expect("置顶后条目仍在场");
     assert_eq!(daemon.clipboard_entry_ids().len(), 1, "同文不重复");
-    assert_eq!(entry["lastDevice"], "", "未登录 fallback 空设备串");
+    assert_eq!(entry["lastDevice"], "dev-旧机", "置顶不翻归属(R4s)");
     let bumped = entry["lastCopiedMs"].as_u64().expect("毫秒时标");
     assert!(bumped > ts, "置顶翻到现实时标(严格晚于注入值): {bumped} > {ts}");
 
@@ -546,8 +550,8 @@ async fn transfer_window_arms_claim_start_ack() {
         .unwrap();
     assert_eq!(
         r["files"],
-        json!([{ "name": "传输样本.txt", "size": 3 }]),
-        "清单=文件名+大小: {r}"
+        json!([{ "name": "传输样本.txt", "size": 3, "path": "C:\\sync-e2e\\传输样本.txt", "is_dir": false }]),
+        "清单=文件名+大小+路径(R4m/R4n 图标面): {r}"
     );
     assert_eq!(r["total_size"], json!(3));
     assert_eq!(r["origin_device"], json!("dev-远"));

@@ -2421,7 +2421,9 @@ async fn clipboard_make_newest(state: &Arc<DaemonState>, params: Value) -> Resul
     let mut entry = store
         .get(&id)
         .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
-    entry.last_device = state.self_device_id().unwrap_or_default();
+    // R4s 用户钦定:置顶**不翻 last_device**——卡面归属(设备)是内容
+    // 来源的记录,不得随手改;只翻 last_copied_ms(纯换序:叠堆按时刻
+    // 排,分组归属不动;历史旧条置顶=顶替该设备代表位,语义自洽)。
     entry.last_copied_ms = clipboard_now_ms();
     store.upsert(&entry);
     clip_notify_changed(state, &id, ClipChangeOrigin::MakeNewest);
@@ -3246,7 +3248,7 @@ mod tests {
                 "id": "file-id",
                 "kind": "files",
                 "chars": 0,
-                "files": [{ "name": "a.png", "size": 9 }],
+                "files": [{ "name": "a.png", "size": 9, "path": "C:\\x\\a.png", "is_dir": false }],
                 "total_size": 9,
                 "origin_device": "dev-b",
                 "last_device": "dev-b",

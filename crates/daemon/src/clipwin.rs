@@ -768,6 +768,20 @@ fn dispatch_cmd(cmd: ClipCmd) {
                         );
                         ctx.pending_deferred = None;
                         ctx.self_writes.remember(seq);
+                        // R4s 用户钦定:粘贴完在资源管理器里高亮刚落地
+                        // 的文件(独立线程 STA,失败静默不反噬粘贴链)。
+                        if let Some(dir) = existing.first().and_then(|p| p.parent()) {
+                            let names = existing
+                                .iter()
+                                .filter_map(|p| {
+                                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                                })
+                                .collect();
+                            crate::clipboard::paste_target::select_pasted_in_explorer(
+                                dir.to_path_buf(),
+                                names,
+                            );
+                        }
                     }
                     RealHdropOutcome::Failed(msg) => {
                         tracing::warn!(id = %expected_id, msg, "粘贴回写失败,壳留场(再粘=重试)");

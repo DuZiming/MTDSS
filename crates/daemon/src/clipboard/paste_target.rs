@@ -191,6 +191,141 @@ fn percent_decode(s: &str) -> String {
 // FFI 采集面(仅 Windows 编译;消费面 = clipwin 泵臂)
 // ---------------------------------------------------------------------------
 
+// ---------- 粘贴完成选中(R4s 用户钦定) ----------
+
+/// 粘贴完成后在资源管理器里高亮刚落地的文件(Explorer 原生 Ctrl+V 后
+/// 选中同款观感)。独立 STA 线程(pump 不吃 COM 时延,探测同款形态),
+/// 500ms 起步延迟给视图刷新留窗;失败静默——选中是锦上添花,绝不反噬
+/// 粘贴链(调用点 = clipwin PasteBack 臂 HDROP 写成功后)。
+#[cfg(windows)]
+pub(crate) fn select_pasted_in_explorer(dir: std::path::PathBuf, names: Vec<String>) {
+    let _ = std::thread::Builder::new()
+        .name("mtdss-clip-select".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            select_once(&dir, &names);
+        });
+}
+
+/// 单轮:STA → ShellWindows 枚举 → LocationURL 还原路径与目标目录比对
+/// (大小写不敏感)→ 命中窗 Document→IShellFolderViewDual→Items 按名
+/// 匹配 → SelectItem(SELECT|FOCUSED|ENSUREVISIBLE|DESELECTOTHERS)。
+/// 选中态 SVSI 常量取 Windows SDK 值(FOCUSED=16/DESELECTOTHERS=4)。
+#[cfg(windows)]
+fn select_once(dir: &std::path::Path, names: &[String]) {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::Variant::{
+        VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VT_DISPATCH, VT_I4,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellFolderViewDual, IShellWindows, ShellWindows, SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE,
+        SVSI_FOCUSED, SVSI_SELECT,
+    };
+
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let norm = |p: &std::path::Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
+    let target = norm(dir);
+    let flags = SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0 | SVSI_DESELECTOTHERS.0;
+    'outer: {
+        let Ok(shell) = (unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_LOCAL_SERVER) }) else {
+            break 'outer;
+        };
+        let Ok(count) = (unsafe { shell.Count() }) else {
+            break 'outer;
+        };
+        for i in 0..count {
+            // Item(i) 的 i4 VARIANT(探测枚举同款手工铺)。
+            let mut idx = VARIANT::default();
+            // SAFETY: union 裸指针重解释(同 shell_windows_folder_for)。
+            unsafe {
+                let slot = &mut idx.Anonymous as *mut VARIANT_0 as *mut VARIANT_0_0;
+                (*slot).vt = VT_I4;
+                (*slot).Anonymous.lVal = i;
+            }
+            let Ok(disp) = (unsafe { shell.Item(&idx) }) else {
+                continue;
+            };
+            let Ok(browser) = disp.cast::<windows::Win32::UI::Shell::IWebBrowser2>() else {
+                continue;
+            };
+            let Ok(url) = (unsafe { browser.LocationURL() }) else {
+                continue;
+            };
+            let Some(p) = file_url_to_path(&url.to_string()) else {
+                continue;
+            };
+            if norm(&p) != target {
+                continue;
+            }
+            let Ok(doc) = (unsafe { browser.Document() }) else {
+                continue;
+            };
+            let Ok(view) = doc.cast::<IShellFolderViewDual>() else {
+                continue;
+            };
+            // Folder()->Items():dual 无直接 Items,经 Folder 对象取集合。
+            let Ok(items) = (unsafe { view.Folder().and_then(|f| f.Items()) }) else {
+                continue;
+            };
+            let Ok(n) = (unsafe { items.Count() }) else {
+                continue;
+            };
+            let mut picked = 0usize;
+            for j in 0..n {
+                let mut jx = VARIANT::default();
+                // SAFETY: 同上。
+                unsafe {
+                    let slot = &mut jx.Anonymous as *mut VARIANT_0 as *mut VARIANT_0_0;
+                    (*slot).vt = VT_I4;
+                    (*slot).Anonymous.lVal = j;
+                }
+                let Ok(item) = (unsafe { items.Item(&jx) }) else {
+                    continue;
+                };
+                let Ok(path) = (unsafe { item.Path() }) else {
+                    continue;
+                };
+                let base = std::path::Path::new(&path.to_string())
+                    .file_name()
+                    .map(|b| b.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !names.iter().any(|nm| nm.eq_ignore_ascii_case(&base)) {
+                    continue;
+                }
+                // SelectItem 收 VARIANT(FolderItem 的 dispatch 包装);
+                // 用毕 VariantClear 配对(引用计数不泄漏)。
+                let mut v = VARIANT::default();
+                // SAFETY: VT_DISPATCH 变体持接口裸指针(AddRef 语义由
+                // VARIANT 所有权约定;Clear 配对回收)。
+                unsafe {
+                    let slot = &mut v.Anonymous as *mut VARIANT_0 as *mut VARIANT_0_0;
+                    (*slot).vt = VT_DISPATCH;
+                    (*slot).Anonymous.pdispVal =
+                        core::mem::transmute::<*mut core::ffi::c_void, core::mem::ManuallyDrop<Option<windows::Win32::System::Com::IDispatch>>>(
+                            windows::core::Interface::as_raw(&item),
+                        );
+                }
+                let sel = unsafe { view.SelectItem(&v, flags) };
+                let _ = unsafe { VariantClear(&mut v) };
+                if sel.is_ok() {
+                    picked += 1;
+                }
+            }
+            if picked > 0 {
+                tracing::info!(dir = %dir.display(), picked, "粘贴完成:Explorer 已选中落地文件");
+            }
+            return;
+        }
+    }
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
+}
+
 #[cfg(windows)]
 mod ffi {
     use std::path::PathBuf;
