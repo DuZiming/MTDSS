@@ -6,7 +6,8 @@ import java.util.Calendar
  * 当前页卡组投影 + 卡面派生词(V4-2m Task 4;纯 JVM 零 Android 依赖,宿主
  * JVM 单测直驱 [ClipProjectTest])。语义与 PC ui/src/lib/clipboardui.ts 同名
  * 函数逐条镜像(currentCards/relTime/humanSize/entrySubtitle);zh 文案单源
- * 本文件(PC 同裁定:纯函数直接出 zh,单测钉死)。
+ * 本文件(PC 同裁定:纯函数直接出 zh,单测钉死)。Task 5 增历史页投影面
+ * ([HistFilter]/[filterByKind]/[DayGroup]/[groupByDay])。
  */
 
 /**
@@ -114,4 +115,109 @@ fun clipSubtitle(e: ClipEntry): String = when (val k = e.kind) {
         val t = e.truncatedTotal
         if (t != null) "$base(已收录 ${e.files.size}/共 $t)" else base
     }
+}
+
+// ── 历史页类型过滤片(Task 5;PC filterEntries 的 kind 臂同语义)──────────────
+
+/**
+ * 历史页过滤片四臂(spec §2.2 全部/文字/文件/图片;[label] zh 单源)。
+ *
+ * **客户端过滤裁定点**:daemon `clipboard.list` 的 filter 枚举只有
+ * `all|text|files` 三字面(api.rs parse_clip_list_params,未知字面 -32602),
+ * 且 `text` 臂 = `!is_files`(文字+位图同收)——「图片」无服务臂、「文字」
+ * 服务臂比 UI 词面宽。故 kind 片全客户端(PC HistoryPage 同构),服务端
+ * 恒发 `filter="all"`(daemon 收的字面 verbatim)+ q 交 daemon(全文子串,
+ * 客户端只见 4 KiB 预览复滤会错杀帽外命中)。
+ */
+enum class HistFilter(val label: String) {
+    ALL("全部"),
+    TEXT("文字"),
+    FILES("文件"),
+    IMAGE("图片"),
+    ;
+
+    /** kind 闸:文字=纯文字条目;文件=文件条目;图片=位图条目;ALL 恒真。 */
+    fun matches(e: ClipEntry): Boolean = when (this) {
+        ALL -> true
+        TEXT -> e.kind is ClipKind.Text
+        FILES -> e.kind is ClipKind.Files
+        IMAGE -> e.kind is ClipKind.Image
+    }
+}
+
+/**
+ * kind 片过滤(纯函数,不改入参):ALL 恒原列表(不复制);余臂按
+ * [HistFilter.matches] 精确 kind 选(文字=纯文字条目,daemon text 臂含
+ * 位图的宽面在此收窄到 UI 词面)。
+ */
+fun filterByKind(entries: List<ClipEntry>, filter: HistFilter): List<ClipEntry> =
+    if (filter == HistFilter.ALL) entries else entries.filter(filter::matches)
+
+// ── 历史页按天分组(Task 5;PC groupByDay 同语义)────────────────────────────
+
+/** 按天分组的单组([label] = 今天/昨天/yyyy-MM-dd;[entries] = 组内条目)。 */
+data class DayGroup(val label: String, val entries: List<ClipEntry>)
+
+/**
+ * 历史页按天分组(纯函数,单测钉死;PC groupByDay 同语义):本地时区日历
+ * 日桶。组标签——本地日历今天 → 「今天」、日历昨天 → 「昨天」、更早 →
+ * 「yyyy-MM-dd」(补零,与 [relTime] 末档同拼装)。**昨天判定与 relTime
+ * 昨天 band 同一算形**:`now − 24h` 的日历分量比较(非严格本地午夜减法,
+ * PC 同)——两处共用同一语义。组序 = 日历日倒序(最新日在前);空桶不出现。
+ *
+ * 组内排序:按 `lastCopiedMs` 降序(并列 id 升序,确定性)。PC 版组内保持
+ * 入参序不重排(daemon 降序入参下两者等价);此处按控制器裁定改显式排序,
+ * 乱序入参也不漂,与 currentCards 的 tie-break 同炉。
+ *
+ * 与 relTime 的分工(PC 同注):relTime 前三档是时长语义可跨日历日;分组
+ * 只看日历日——昨日深夜条目次日晨看,relTime 显示「N 小时前」但归「昨天」
+ * 组,两者各有其面不互改。
+ */
+fun groupByDay(entries: List<ClipEntry>, nowMs: Long): List<DayGroup> {
+    val today = Calendar.getInstance().apply { timeInMillis = nowMs }
+    val yesterday = Calendar.getInstance().apply { timeInMillis = nowMs - DAY_MS }
+    fun dayNum(c: Calendar): Int =
+        c.get(Calendar.YEAR) * 10_000 + (c.get(Calendar.MONTH) + 1) * 100 + c.get(Calendar.DAY_OF_MONTH)
+    fun sameDay(a: Calendar, b: Calendar): Boolean =
+        a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
+            a.get(Calendar.MONTH) == b.get(Calendar.MONTH) &&
+            a.get(Calendar.DAY_OF_MONTH) == b.get(Calendar.DAY_OF_MONTH)
+    class Bucket(val key: Int, val label: String, val items: MutableList<ClipEntry>)
+    val buckets = LinkedHashMap<String, Bucket>()
+    for (e in entries) {
+        val d = Calendar.getInstance().apply { timeInMillis = e.lastCopiedMs }
+        val label: String
+        val key: Int
+        when {
+            sameDay(d, today) -> {
+                label = "今天"
+                key = dayNum(today)
+            }
+            sameDay(d, yesterday) -> {
+                label = "昨天"
+                key = dayNum(yesterday)
+            }
+            else -> {
+                label = String.format(
+                    java.util.Locale.ROOT,
+                    "%04d-%02d-%02d",
+                    d.get(Calendar.YEAR),
+                    d.get(Calendar.MONTH) + 1,
+                    d.get(Calendar.DAY_OF_MONTH),
+                )
+                key = dayNum(d)
+            }
+        }
+        buckets.getOrPut(label) { Bucket(key, label, mutableListOf()) }.items.add(e)
+    }
+    return buckets.values
+        .sortedByDescending { it.key }
+        .map {
+            DayGroup(
+                it.label,
+                it.items.sortedWith(
+                    compareByDescending<ClipEntry> { it.lastCopiedMs }.thenBy { it.id },
+                ),
+            )
+        }
 }

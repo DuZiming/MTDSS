@@ -159,4 +159,83 @@ class ClipProjectTest {
         val filesFull = files.copy(truncatedTotal = null)
         assertEquals("2 个文件 · 4.0 KB", clipSubtitle(filesFull))
     }
+
+    // ── 历史页类型过滤片(Task 5)────────────────────────────────────────────
+
+    @Test
+    fun `filterByKind 四臂精确选 kind`() {
+        val text = entry("t", "dev-甲机", 1, kind = ClipKind.Text(chars = 1))
+        val image = entry("i", "dev-甲机", 2, kind = ClipKind.Image)
+        val files = entry(
+            "f",
+            "dev-甲机",
+            3,
+            kind = ClipKind.Files(count = 1),
+            text = null,
+            files = listOf(ClipFile("a.png", 8, "C:\\a.png", isDir = false)),
+        )
+        val all = listOf(text, image, files)
+        // ALL 恒原列表(不重排)
+        assertEquals(all, filterByKind(all, HistFilter.ALL))
+        // 文字臂精确选:daemon text 服务臂含位图(!is_files),客户端收窄到纯文字
+        assertEquals(listOf("t"), filterByKind(all, HistFilter.TEXT).map { it.id })
+        assertEquals(listOf("f"), filterByKind(all, HistFilter.FILES).map { it.id })
+        assertEquals(listOf("i"), filterByKind(all, HistFilter.IMAGE).map { it.id })
+        // 空入参
+        assertEquals(emptyList<String>(), filterByKind(emptyList(), HistFilter.IMAGE).map { it.id })
+        // 词面(zh 单源钉死)
+        assertEquals("全部", HistFilter.ALL.label)
+        assertEquals("文字", HistFilter.TEXT.label)
+        assertEquals("文件", HistFilter.FILES.label)
+        assertEquals("图片", HistFilter.IMAGE.label)
+    }
+
+    // ── 历史页按天分组(Task 5)──────────────────────────────────────────────
+
+    @Test
+    fun `groupByDay 今天昨天与更早分桶 组序日历日倒序`() {
+        val now = localMs(2026, 12, 9, 12, 0)
+        val todayNoon = entry("tn", "dev-甲机", now)
+        val todayMorn = entry("tm", "dev-甲机", localMs(2026, 12, 9, 9, 0))
+        val yestNight = entry("yn", "dev-甲机", localMs(2026, 12, 8, 23, 30))
+        val older1 = entry("o1", "dev-甲机", localMs(2026, 12, 1, 8, 0))
+        val older2 = entry("o2", "dev-甲机", localMs(2025, 1, 31, 8, 30))
+        val groups = groupByDay(listOf(todayNoon, todayMorn, yestNight, older1, older2), now)
+        // 组序:今天 → 昨天 → 更早按日历日倒序(跨年也归位)
+        assertEquals(listOf("今天", "昨天", "2026-12-01", "2025-01-31"), groups.map { it.label })
+        assertEquals(2, groups[0].entries.size)
+        assertEquals(1, groups[1].entries.size)
+        assertEquals(listOf("o1"), groups[2].entries.map { it.id })
+        assertEquals(listOf("o2"), groups[3].entries.map { it.id })
+    }
+
+    @Test
+    fun `groupByDay 组内按 lastCopiedMs 降序 并列 id 升序`() {
+        val now = localMs(2026, 12, 9, 12, 0)
+        // 乱序入参(含一组并列 ms):组内显式降序,并列 id 升序(裁定,乱序不漂)
+        val a = entry("a", "dev-甲机", now - 3_000)
+        val b = entry("b", "dev-甲机", now - 1_000)
+        val c1 = entry("z", "dev-甲机", now - 2_000)
+        val c2 = entry("y", "dev-甲机", now - 2_000)
+        val groups = groupByDay(listOf(a, b, c1, c2), now)
+        assertEquals(1, groups.size)
+        assertEquals("今天", groups[0].label)
+        assertEquals(listOf("b", "y", "z", "a"), groups[0].entries.map { it.id })
+    }
+
+    @Test
+    fun `groupByDay 跨午夜昨天判定与日历日归桶分离`() {
+        // now = 12-09 00:30:昨日 23:59 → 「昨天」(日历分量);前日 → 日期桶
+        // (relTime 此刻会说「N 小时前」,分组只看日历日——两各有其面,PC 同注)
+        val now = localMs(2026, 12, 9, 0, 30)
+        val lateNight = entry("ln", "dev-甲机", localMs(2026, 12, 8, 23, 59))
+        val twoDaysAgo = entry("td", "dev-甲机", localMs(2026, 12, 7, 23, 0))
+        val groups = groupByDay(listOf(lateNight, twoDaysAgo), now)
+        assertEquals(listOf("昨天", "2026-12-07"), groups.map { it.label })
+    }
+
+    @Test
+    fun `groupByDay 零条目空组`() {
+        assertEquals(emptyList<DayGroup>(), groupByDay(emptyList(), localMs(2026, 12, 9, 12, 0)))
+    }
 }

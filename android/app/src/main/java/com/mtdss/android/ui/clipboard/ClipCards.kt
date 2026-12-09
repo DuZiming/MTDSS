@@ -1,5 +1,6 @@
 package com.mtdss.android.ui.clipboard
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,11 +18,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -30,12 +26,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.mtdss.android.clipboard.ClipEntry
 import com.mtdss.android.clipboard.ClipKind
 import com.mtdss.android.clipboard.clipSubtitle
 import com.mtdss.android.clipboard.relTime
 import com.mtdss.android.ipc.DirectoryDevice
+import com.mtdss.android.ipc.IpcClient
 import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.VectorGlyph
 
@@ -96,7 +92,7 @@ private val ChipShape = RoundedCornerShape(9.dp)
 
 /**
  * 卡面(顶卡独占;[entry] 一张卡,[deviceName]/[dotColor] = origin_device
- * 投影产物,[loadThumb] = 位图取图缝(clipboard.thumb(id, 0))。
+ * 投影产物,[ipc] = 取图缝(位图正文经共享 [rememberThumb],#T4c)。
  */
 @Composable
 internal fun ClipCardFace(
@@ -104,7 +100,7 @@ internal fun ClipCardFace(
     now: Long,
     deviceName: String,
     dotColor: Color,
-    loadThumb: suspend (String) -> ByteArray?,
+    ipc: IpcClient,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -159,7 +155,7 @@ internal fun ClipCardFace(
         when (entry.kind) {
             is ClipKind.Text -> TextFace(entry, Modifier.weight(1f))
             is ClipKind.Files -> FilesFace(entry, Modifier.weight(1f))
-            ClipKind.Image -> ImageFace(entry.id, loadThumb, Modifier.weight(1f))
+            ClipKind.Image -> ImageFace(ipc, entry.id, Modifier.weight(1f))
         }
     }
 }
@@ -230,19 +226,19 @@ private fun FilesFace(entry: ClipEntry, modifier: Modifier = Modifier) {
     }
 }
 
-/** 位图正文:thumbs[0] JPEG 居中 contain(clipThumb 缺席/失败 = 类型图标回退)。 */
+/** 位图正文:thumbs[0] JPEG 居中 contain(共享 [rememberThumb] 取图——
+ *  #T4c:翻卡 wrap 往返会重进组合,进程级缓存保证零重发;缺席/失败 =
+ *  类型图标回退)。 */
 @Composable
 private fun ImageFace(
+    ipc: IpcClient,
     id: String,
-    loadThumb: suspend (String) -> ByteArray?,
     modifier: Modifier = Modifier,
 ) {
-    var bytes by remember(id) { mutableStateOf<ByteArray?>(null) }
-    LaunchedEffect(id) { bytes = loadThumb(id) }
-    val loaded = bytes
-    if (loaded != null) {
-        AsyncImage(
-            model = loaded,
+    val bitmap = rememberThumb(ipc, id, 0)
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap,
             contentDescription = "位图预览",
             modifier = modifier.fillMaxSize(),
             contentScale = ContentScale.Fit,

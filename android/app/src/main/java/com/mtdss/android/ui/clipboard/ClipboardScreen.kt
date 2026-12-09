@@ -136,7 +136,7 @@ fun ClipboardScreen(
         if (tab == 0) {
             CurrentStackPage(vm, state, now, graph.ipc, Modifier.weight(1f))
         } else {
-            HistoryPlaceholder(Modifier.weight(1f))
+            ClipHistoryPage(vm, state, graph.ipc, Modifier.weight(1f))
         }
     }
 }
@@ -266,9 +266,6 @@ private fun ClipStack(
         state.devices.associate { it.deviceId to (it.name ?: it.deviceId) }
     }
     val hexById = remember(state.devices) { deviceColorHexMap(state.devices) }
-    val loadThumb: suspend (String) -> ByteArray? = remember(ipc) {
-        { id: String -> ipc.clipThumb(id, 0).getOrNull() }
-    }
     var stackSize by remember { mutableStateOf(IntSize.Zero) }
 
     Box(
@@ -368,7 +365,7 @@ private fun ClipStack(
                         deviceName = nameById[entry.originDevice] ?: entry.originDevice,
                         dotColor = hexById[entry.originDevice]?.let { hexColor(it) }
                             ?: MaterialTheme.colorScheme.onSurfaceVariant,
-                        loadThumb = loadThumb,
+                        ipc = ipc,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -417,10 +414,4 @@ private fun EmptyFace(modifier: Modifier = Modifier) {
             )
         }
     }
-}
-
-/** 历史页占位(Task 5 填:过滤/搜索/分组/展开/左滑删/续载)。 */
-@Composable
-private fun HistoryPlaceholder(modifier: Modifier = Modifier) {
-    CenterFace("历史页建设中", modifier)
 }

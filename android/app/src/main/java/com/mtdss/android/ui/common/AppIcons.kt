@@ -5,6 +5,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
@@ -55,6 +56,8 @@ object AppIcons {
     val actionDownload: ImageVector get() = Icons.Rounded.Download
     /** 动作:清除已完成(扫帚)。 */
     val actionDeleteSweep: ImageVector get() = Icons.Rounded.DeleteSweep
+    /** 动作:删除(单条;剪切板历史左滑删除底/行内钮)。 */
+    val actionDelete: ImageVector get() = Icons.Rounded.Delete
     /** 动作:新建/加入快捷(带 + 的文件夹)。 */
     val actionFolderNew: ImageVector get() = Icons.Rounded.CreateNewFolder
     /** 动作:加号。 */
