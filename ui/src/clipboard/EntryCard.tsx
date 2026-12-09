@@ -26,7 +26,7 @@ import { useTranslation } from "react-i18next";
 import EntryThumb from "../components/EntryThumb";
 import { IcCopy, IcFileTyped, IcFolder, IcToTop, type IconTintKey } from "../components/icons";
 import { entrySubtitle, humanSize, relTime } from "../lib/clipboardui";
-import { getThumb, type WireEntry } from "../lib/clipboardwire";
+import { getThumb, type WireEntry, type WireEntryFile } from "../lib/clipboardwire";
 import { fileTypeTintKey, type FileTypeTintKey } from "../lib/filetype";
 
 /// 文件卡缩略图上限(spec §5「≤4 缩略图」)。
@@ -388,6 +388,7 @@ export default function EntryCard({
   deviceName,
   dotColor,
   isNewest = false,
+  onPreviewFile,
   canMakeNewest = true,
   actionBusy = false,
   onCopy,
@@ -401,6 +402,8 @@ export default function EntryCard({
   deviceName: string;
   /// R4p G 方案:最新卡标记(圆点换 accent 放大 + NEW 跟随)。
   isNewest?: boolean;
+  /// R4u 用户钦定:图/视频缩略格点击展开预览(preview_popout)。
+  onPreviewFile?: (f: WireEntryFile) => void;
   /// 设备徽章点色(64 色板 deviceColorMap;未知设备回退 --muted)。
   dotColor: string;
   /// 设为最新钮显隐(当前页叠卡顶卡=最新,false 隐藏;R2)。
@@ -436,7 +439,7 @@ export default function EntryCard({
             {entry.text_truncated ? "…" : ""}
           </p>
         ) : (
-          <FileCardBody entry={entry} />
+          <FileCardBody entry={entry} onPreviewFile={onPreviewFile} />
         )}
         <ClipActionButtons
           id={entry.id}
@@ -452,16 +455,31 @@ export default function EntryCard({
 
 /// 卡片缩略格(R4n 图标统一面):tileBaseStyle 盒 + EntryThumb cover
 /// 形态——与弹窗行/主页面平铺同一取数链(preview_open 回环)。
+/// 图/视频扩展判定(预览可开面;与 EntryThumb.thumbWanted 同口径)。
+function previewable(f: { name: string; is_dir?: boolean }): boolean {
+  if (f.is_dir) return false;
+  const tint = fileTypeTintKey(f.name, false);
+  return tint === "img" || tint === "vid";
+}
+
 function EntryThumbTile({
   file,
   device,
+  onPreview,
 }: {
   file: { name: string; size: number; path?: string; is_dir?: boolean };
   device: string;
+  /// R4u 用户钦定:图/视频格点击展开预览(preview_popout 独立窗)。
+  onPreview?: (f: { name: string; size: number; path?: string; is_dir?: boolean }) => void;
 }) {
+  const canOpen = onPreview != null && previewable(file);
   return (
     // R4n#3 用户钦定:裸格(无底色无边框,与平铺一致)+ 图标加大。
-    <span style={bareTileStyle} title={file.name}>
+    <span
+      style={{ ...bareTileStyle, cursor: canOpen ? "pointer" : undefined }}
+      title={file.name}
+      onClick={canOpen ? () => onPreview?.(file) : undefined}
+    >
       <EntryThumb
         entry={{
           name: file.name,
@@ -472,7 +490,7 @@ function EntryThumbTile({
         }}
         device={device}
         w={96}
-        iconSize={file.is_dir ? 34 : 30}
+        iconSize={file.is_dir ? 42 : 38}
         variant="cover"
       />
     </span>
@@ -480,7 +498,13 @@ function EntryThumbTile({
 }
 
 /// 文件卡身:≤4 缩略图(有图取图/缺图占位)++N 块 + 文件名行 + 总大小行。
-function FileCardBody({ entry }: { entry: WireEntry }) {
+function FileCardBody({
+  entry,
+  onPreviewFile,
+}: {
+  entry: WireEntry;
+  onPreviewFile?: (f: WireEntryFile) => void;
+}) {
   const tiles: ReactNode[] = [];
   /// 可见格数 = 收录文件数帽 4(thumbs_n 恒 ≤ files.length——缩略图从
   /// 收录文件生成;防御双卫:越界格按占位处理,不取不炸)。
@@ -493,7 +517,7 @@ function FileCardBody({ entry }: { entry: WireEntry }) {
     // 回退 TintedTile 淡染方块。
     tiles.push(
       f?.path != null ? (
-        <EntryThumbTile key={i} file={f} device={entry.origin_device} />
+        <EntryThumbTile key={i} file={f} device={entry.origin_device} onPreview={onPreviewFile} />
       ) : (
         <TintedTile key={i} name={name} bare />
       ),

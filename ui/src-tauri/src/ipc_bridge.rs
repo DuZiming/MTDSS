@@ -932,10 +932,10 @@ pub async fn open_clipboard_window(app: AppHandle) -> Result<(), String> {
         WebviewUrl::App(clipboard_page_url().into()),
     )
     .title("超级剪切板")
-    // R4t 用户钦定:加宽到 620——方形卡按 min(宽, 高) 定边,420 宽时卡
-    // 被宽度钳住、纵向留大片空白(实测图);620×640 下卡 ~596+叠边 28
-    // 恰填满纵向。
-    .inner_size(620.0, 640.0)
+    // R4t→R4u 用户钦定收口:540×640 恰好双向填满——chrome(标题 40+页
+    // 签 44)后栈区 544 高,卡边 516+叠边 28=544、516+左右边距 24=540,
+    // 无侧缝无底缝(620 过宽两侧空、420 卡被钳纵向空)。
+    .inner_size(540.0, 640.0)
     .visible(true)
     .build()
     .map_err(|e| format!("创建剪切板窗口失败: {e}"))?;

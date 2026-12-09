@@ -29,10 +29,13 @@ import { useTranslation } from "react-i18next";
 
 import EntryCard from "./EntryCard";
 import { currentCards, mergeIncoming } from "../lib/clipboardui";
-import { copyEntry, listClipboard, makeNewest, type WireEntry } from "../lib/clipboardwire";
-import { daemonDevices } from "../lib/daemon";
+import { copyEntry, listClipboard, makeNewest, type WireEntry, type WireEntryFile } from "../lib/clipboardwire";
+import { daemonDevices, previewOpen, previewPopout } from "../lib/daemon";
+import { previewPopoutPayload } from "../lib/preview";
+import type { FsEntry } from "../lib/browse";
 import type { DeviceInfo } from "../lib/derived";
 import { deviceColorMap } from "../lib/favorites";
+import { fileTypeTintKey } from "../lib/filetype";
 
 /// 叠卡几何(R4m 用户钦定 C 方案「微旋牌堆」):正方形同尺寸卡居中,
 /// 顶卡完整可见,下层微旋错位露轮廓(±1.5° 随手感,深层定格在第二档
@@ -345,6 +348,31 @@ export default function CurrentPage({
     return () => window.clearTimeout(h);
   }, [errLine]);
 
+  /// R4u 用户钦定:图/视频缩略格点击展开预览(preview_popout 独立窗,
+  /// 主窗 ⧉ 同款;preview_open 对 self 设备 id 走本机臂,origin_device
+  /// 直传即可;失败静默——预览是增值面不反噬卡面)。
+  const previewFileFor = useCallback((device: string, f: WireEntryFile): void => {
+    const fp = f.path;
+    if (fp == null || f.is_dir) return;
+    const tint = fileTypeTintKey(f.name, false);
+    if (tint !== "img" && tint !== "vid") return;
+    void (async () => {
+      try {
+        const entry: FsEntry = {
+          name: f.name,
+          path: fp,
+          size: f.size,
+          mtime_ms: 0,
+          is_dir: false,
+        };
+        const info = await previewOpen(device, fp, 0, f.size);
+        await previewPopout(previewPopoutPayload(entry, info));
+      } catch {
+        // 静默:预览开不起(源离线等)不弹错
+      }
+    })();
+  }, []);
+
   /// 「复制」(R1 拆分):仅写系统剪切板,零 store 变更零事件——成功只
   /// 出 toast 不重拉(顺序不动);失败落底栏内联错误行。在途禁用防重入。
   /// id 由卡面动作钮直递(= 当前面卡;叠卡后卡 pointerEvents none 不可达)。
@@ -448,6 +476,7 @@ export default function CurrentPage({
                   onCopy={onCopyEntry}
                   onMakeNewest={onMakeNewest}
                   isNewest={j === 0}
+                  onPreviewFile={(f) => previewFileFor(e.origin_device, f)}
                 />
               ) : (
                 // R4n 用户钦定(mockup 同形):下层=纯卡面轮廓(无内容无
