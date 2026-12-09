@@ -191,7 +191,7 @@ message ClipboardEntry {
   string text = 3;                // 文字条目全文(≤1 MiB);文件条目恒空
   uint32 chars = 4;               // 文字字符数(UI 预览行原料)
   repeated ClipboardFile files = 5;   // 文件条目(≤64 文件)
-  repeated bytes thumbs = 6;      // 真实 JPEG 字节(≤4 张,≤64KB/张;文字条目恒空)
+  repeated bytes thumbs = 6;      // 真实 JPEG 字节(≤4 张,≤64KB/张;R5 位图条目渲染面例外 1280px/≤384KB;文字条目恒空)
   uint64 total_size = 7;          // 文件字节合计(UI 汇总行)
   string origin_device = 8;       // 拉取目标=origin_device(不可变)
   string last_device = 9;         // 置顶只翻此字段

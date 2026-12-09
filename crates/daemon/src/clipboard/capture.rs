@@ -224,7 +224,10 @@ pub(crate) fn build_image_entry(
     bmp.extend_from_slice(&54u32.to_le_bytes());
     bmp.extend_from_slice(&dib);
     let img = image::load_from_memory(&bmp).ok()?;
-    let thumb = encode_budgeted(img.thumbnail(crate::clipboard::THUMB_WIDTH, u32::MAX))?;
+    let thumb = encode_budgeted_within(
+        img.thumbnail(IMAGE_RENDER_WIDTH, u32::MAX),
+        IMAGE_RENDER_MAX_BYTES,
+    )?;
     let tref = store.put_thumb(&thumb);
     let total = dib.len() as u64;
     Some(crate::clipboard::ClipEntry {
@@ -324,9 +327,21 @@ fn budget_thumb(bytes: Vec<u8>) -> Option<Vec<u8>> {
     encode_budgeted(img.thumbnail(THUMB_WIDTH, u32::MAX))
 }
 
+/// R5 位图条目渲染面:宽帽与字节预算(文件缩略 256px/64KiB 是 64px 格
+/// 的倍率面;位图卡居中渲染 ~500px+,256px 源被拉伸 = 「模糊」根因)。
+/// 1280 宽 + 384KiB 在卡面观感与同步体量间取衡(走同一 thumbs 通道,
+/// proto 帽注释随改)。
+pub(crate) const IMAGE_RENDER_WIDTH: u32 = 1280;
+pub(crate) const IMAGE_RENDER_MAX_BYTES: usize = 384 * 1024;
+
 /// 像素面预算编码(见模块注):质量步降 + 0.75× 降采样重试。恒 ≤ 帽
 /// (逐轮产出一检查一;尺寸地板 16px,再不可压 = 弃张 None)。
 fn encode_budgeted(img: image::DynamicImage) -> Option<Vec<u8>> {
+    encode_budgeted_within(img, THUMB_MAX_BYTES)
+}
+
+/// [`encode_budgeted`] 的参数化体(预算注入;位图渲染面用大预算档)。
+fn encode_budgeted_within(img: image::DynamicImage, max_bytes: usize) -> Option<Vec<u8>> {
     let mut img = img;
     let mut q: u8 = 85;
     loop {
@@ -334,7 +349,7 @@ fn encode_budgeted(img: image::DynamicImage) -> Option<Vec<u8>> {
         image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut out), q)
             .encode_image(&img)
             .ok()?;
-        if out.len() <= THUMB_MAX_BYTES {
+        if out.len() <= max_bytes {
             return Some(out);
         }
         if q > 40 {
