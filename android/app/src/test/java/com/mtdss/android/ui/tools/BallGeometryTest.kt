@@ -101,4 +101,15 @@ class BallGeometryTest {
         assertNull(BallGeometry.decodePos("1,x"))
         assertNull(BallGeometry.decodePos(",2"))
     }
+
+    @Test
+    fun `位置档 非有限值一律不猜返回null`() {
+        // toFloatOrNull 对 "NaN"/"Infinity"/溢出字面均给得出值(非有限),
+        // 进不得几何面(NaN 会击穿 coerceIn → roundToPx 炸)——decodePos 拒收
+        assertNull(BallGeometry.decodePos("NaN,1"))
+        assertNull(BallGeometry.decodePos("1,NaN"))
+        assertNull(BallGeometry.decodePos("Infinity,1"))
+        assertNull(BallGeometry.decodePos("-Infinity,1"))
+        assertNull(BallGeometry.decodePos("1e700,1"))
+    }
 }

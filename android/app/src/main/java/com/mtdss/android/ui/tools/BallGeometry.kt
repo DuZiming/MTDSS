@@ -30,7 +30,8 @@ object BallGeometry {
     /**
      * 吸边(brief 钉死签名):球心 x + 容器宽 w(dp)→ 松手吸附的球心 x。
      * 归属 = 距左右吸附位近者;恰在中线归右(确定性钉面);越界值吸附即
-     * 钳制;容器窄于球径两倍(两侧吸附位不可达)退化为水平居中。
+     * 钳制;容器宽不足两侧吸附位可达(宽 < 2×MIN_CENTER = 64dp,即
+     * 「净空+半径」的两倍)退化为水平居中。
      */
     fun snapEdge(x: Float, w: Float): Float {
         val right = w - MIN_CENTER
@@ -58,13 +59,18 @@ object BallGeometry {
     /** 球心编码为档值(dp 数值,"x,y" 单行;[decodePos] 可逆)。 */
     fun encodePos(x: Float, y: Float): String = "$x,$y"
 
-    /** 档值 → 球心(dp);null/空串/段数不为 2/任段非数,一律不猜返回 null。 */
+    /**
+     * 档值 → 球心(dp);null/空串/段数不为 2/任段非数或非有限(NaN/±Inf,
+     * `toFloatOrNull` 对 "NaN"/"Infinity"/溢出字面均给得出值但进不得几何
+     * 面——NaN 会击穿 coerceIn),一律不猜返回 null。
+     */
     fun decodePos(raw: String?): Pair<Float, Float>? {
         if (raw == null) return null
         val parts = raw.split(",")
         if (parts.size != 2) return null
         val x = parts[0].toFloatOrNull() ?: return null
         val y = parts[1].toFloatOrNull() ?: return null
+        if (!x.isFinite() || !y.isFinite()) return null
         return x to y
     }
 }

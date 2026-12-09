@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -142,8 +143,6 @@ fun FloatingToolBall(
     var container by remember { mutableStateOf(IntSize.Zero) }
     var center by remember { mutableStateOf<Offset?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
-    // 球+菜单列总高(dp,Column 现测)——菜单向上弹出时锚点换算用
-    var columnDp by remember { mutableStateOf(BallGeometry.BALL_DP) }
 
     // 落位与容器变化跟随:首测 → 档位恢复(缺省右缘竖直中心);旋转/键盘
     // 收放等容器变化 → 原位钳回可视域(不重吸边)。读写皆走 state 委托,
@@ -208,49 +207,56 @@ fun FloatingToolBall(
                 )
             }
 
-            // 球锚列:锚 = 球左上角(球心 − 半径);菜单在上方弹出时列总高
-            // 随展开动画增长,offset 以「球心 + 半径 − 列高」换算,球体恒钉
-            // 原位、菜单向上生长。columnDp 为 state 委托,动画逐帧
-            // onSizeChanged 回写 → offset{} 逐帧重排,无跳变。
-            Column(
+            // 球:恒钉球心 [c](锚左上角 = 球心−半径)——球独立于菜单承载
+            // (fix round 1,Critical #1:原「球锚列」以球左上角锚 wrap 列,
+            // 菜单展开列宽 > 球径,球作为列内居中子项被横移 (列宽−48)/2 ≈
+            // 26dp,缺省吸边位上球出右屏缘;现在任意菜单宽度下球零位移)。
+            Box(
+                Modifier.offset {
+                    val r = BallGeometry.BALL_DP / 2f
+                    IntOffset((c.x - r).dp.roundToPx(), (c.y - r).dp.roundToPx())
+                },
+            ) {
+                BallFace(menuOpen, toggle, dragDelta, dragEnd)
+            }
+
+            // 菜单列:锚点 = 球心轴上邻球缘(下弹 = 球底+间距,上弹 = 球顶
+            // −间距),`wrapContentSize(邻缘居中, unbounded)` 把 0 尺寸锚点
+            // 展开为「以锚点为中轴」的菜单——对齐在 placement 同帧以实测子
+            // 尺寸解析,零宽度/高度 state,展开动画逐帧对齐无跨帧位移(菜单
+            // 中轴恒过球心;近屏缘时胶囊允许出缘,与悬浮球菜单惯例一致)。
+            Box(
                 Modifier
                     .offset {
                         val r = BallGeometry.BALL_DP / 2f
-                        val xDp = c.x - r
-                        val yDp = if (below) c.y - r else c.y + r - columnDp
-                        IntOffset(xDp.dp.roundToPx(), yDp.dp.roundToPx())
+                        val yDp =
+                            if (below) c.y + r + MenuGap.value else c.y - r - MenuGap.value
+                        IntOffset(c.x.dp.roundToPx(), yDp.dp.roundToPx())
                     }
-                    .onSizeChanged { columnDp = with(density) { it.height.toDp().value } },
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .wrapContentSize(
+                        align = if (below) Alignment.TopCenter else Alignment.BottomCenter,
+                        unbounded = true,
+                    ),
             ) {
-                val menuColumn: @Composable () -> Unit = {
-                    AnimatedVisibility(
-                        visible = menuOpen,
-                        enter = expandVertically(
-                            // 邻球缘锚定:球下方弹出自顶向下生长,球上方自底向上
-                            expandFrom = if (below) Alignment.Top else Alignment.Bottom,
-                        ) + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
+                AnimatedVisibility(
+                    visible = menuOpen,
+                    enter = expandVertically(
+                        // 邻球缘锚定:球下方弹出自顶向下生长,球上方自底向上
+                        expandFrom = if (below) Alignment.Top else Alignment.Bottom,
+                    ) + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(MenuGap),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(MenuGap),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            menu.forEach { spec ->
-                                MenuPill(spec) {
-                                    menuOpen = false
-                                    onTool(spec)
-                                }
+                        menu.forEach { spec ->
+                            MenuPill(spec) {
+                                menuOpen = false
+                                onTool(spec)
                             }
                         }
                     }
-                }
-                if (below) {
-                    BallFace(menuOpen, toggle, dragDelta, dragEnd)
-                    menuColumn()
-                } else {
-                    menuColumn()
-                    BallFace(menuOpen, toggle, dragDelta, dragEnd)
                 }
             }
         }
