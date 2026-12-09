@@ -1038,8 +1038,8 @@ export default function HistoryPage({
                   key={e.id}
                   entry={e}
                   now={now}
-                  deviceName={nameById.get(e.last_device) ?? e.last_device}
-                  dotColor={colorById.get(e.last_device) ?? "var(--muted)"}
+                  deviceName={nameById.get(e.origin_device) ?? e.origin_device}
+                  dotColor={colorById.get(e.origin_device) ?? "var(--muted)"}
                   expanded={expandedId === e.id}
                   hovered={hoverId === e.id}
                   busy={busyId != null}

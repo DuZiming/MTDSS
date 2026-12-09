@@ -412,7 +412,10 @@ export default function CurrentPage({
           const isTop = j === idx;
           const depth = Math.min(Math.max(j - idx, 0), MAX_PEEK);
           const g = peekGeom(Math.min(depth, 2));
-          const badge = badgeOf(e.last_device);
+          // R4r 用户钦定:卡面归属恒显 origin_device(内容真正来源)——
+          // last_device 是叠堆分组/置顶的排序机制面(设为最新会翻成本
+          // 机),不得进显示(此前置顶后归属设备跟着翻=「内容变了」观感)。
+          const badge = badgeOf(e.origin_device);
           return (
             <div
               key={e.id}
