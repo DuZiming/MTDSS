@@ -35,7 +35,7 @@ pub(crate) const THUMB_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const THUMB_WIDTH: u32 = 256;
 /// 历史条目保留上限(spec §2「历史帽 1000」;超限按 last_copied_ms 退役
 /// 最老——由 store 消费)。
-pub(crate) const HISTORY_KEEP: usize = 1000;
+pub(crate) const HISTORY_KEEP: usize = 200; // R5 用户钦定:保留最近 200 条(原 1000)
 /// 历史条目 TTL(90 天;超龄清扫——由 store 消费)。
 pub(crate) const HISTORY_TTL_MS: u64 = 90 * 24 * 3600 * 1000;
 /// 墓碑 TTL(30 天;过期即忘,对端迟到的旧删除不再压制条目)。

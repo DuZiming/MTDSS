@@ -50,7 +50,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { ClipActionButtons, ThumbTile, TintedTile } from "./EntryCard";
+import { ClipActionButtons, fetchThumb, ThumbTile, TintedTile } from "./EntryCard";
 import {
   CLIP_LIST_DEFAULT_LIMIT,
   copyEntry,
@@ -414,7 +414,9 @@ function RowKindIcon({ entry }: { entry: WireEntry }) {
   const tint: IconTintKey =
     entry.kind === "text"
       ? "txt"
-      : (fileTypeTintKey(entry.files[0]?.name ?? "", false) as IconTintKey);
+      : entry.kind === "image"
+        ? "img"
+        : (fileTypeTintKey(entry.files[0]?.name ?? "", false) as IconTintKey);
   return (
     <span style={iconSlotStyle}>
       <IcFileTyped tintKey={tint} size={16} />
@@ -506,6 +508,42 @@ function TextExpandedBody({ entry }: { entry: WireEntry }) {
 /// 文件展开身:懒缩略格带(≤thumbs_n)+ 全名单(≤64,daemon 收录帽;
 /// ~200px 内滚)+ 每名带人读大小。元行(entrySubtitle)由展开壳统一渲染
 /// (文字/文件两 kind 一处,不在此重复)。
+/// 位图展开身容器(R5):居中,限高交 img 自身。
+const imageBodyStyle: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  padding: "4px 0",
+};
+
+/// R5 位图条目展开身:居中等比渲染(thumbs[0] 会话缓存,与卡面同源)。
+function ImageExpandedBody({ entry }: { entry: WireEntry }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    void fetchThumb(entry.id, 0).then((u) => {
+      if (live) setUrl(u);
+    });
+    return () => {
+      live = false;
+    };
+  }, [entry.id]);
+  return (
+    <div style={imageBodyStyle}>
+      {url != null ? (
+        <img
+          src={url}
+          alt=""
+          draggable={false}
+          style={{ maxWidth: "100%", maxHeight: 260, objectFit: "contain", display: "block" }}
+        />
+      ) : (
+        <IcFileTyped tintKey="img" size={34} />
+      )}
+    </div>
+  );
+}
+
 function FileExpandedBody({ entry }: { entry: WireEntry }) {
   const shown = Math.min(entry.thumbs_n, entry.files.length);
   const tiles: ReactNode[] = [];
@@ -566,7 +604,9 @@ function HistoryRow({
   const snippet =
     entry.kind === "text"
       ? (entry.text ?? "")
-      : (() => {
+      : entry.kind === "image"
+        ? entrySubtitle(entry)
+        : (() => {
           const names = entry.files
             .slice(0, NAME_PREVIEW)
             .map((f) => f.name)
@@ -621,7 +661,13 @@ function HistoryRow({
         <div style={rowBodyStyle}>
           {/* 元行唯此一处(entrySubtitle zh 单源;文字/文件两 kind 共用) */}
           <div style={metaLineStyle}>{entrySubtitle(entry)}</div>
-          {entry.kind === "text" ? <TextExpandedBody entry={entry} /> : <FileExpandedBody entry={entry} />}
+          {entry.kind === "text" ? (
+            <TextExpandedBody entry={entry} />
+          ) : entry.kind === "image" ? (
+            <ImageExpandedBody entry={entry} />
+          ) : (
+            <FileExpandedBody entry={entry} />
+          )}
           <div style={expandedActionsGapStyle}>
             <button
               type="button"
