@@ -53,6 +53,7 @@ class ClipboardModelsTest {
         assertEquals(0L, e.totalSize)
         assertNull("未截断整键缺省 → null", e.truncatedTotal)
         assertEquals("dev-甲机", e.originDevice)
+        assertEquals("dev-甲机", e.lastDevice)
         assertEquals(1760000000000L, e.lastCopiedMs)
         assertEquals(0, e.thumbsN)
     }
@@ -123,7 +124,7 @@ class ClipboardModelsTest {
         val minimal = ClipboardModels.parseClipEntry(
             JVal.parse(
                 """{"chars":1,"files":[],"id":"x1","kind":"text","last_copied_ms":0,""" +
-                    """"origin_device":"dev-甲机","text":"a","thumbs_n":0,"total_size":1}""",
+                    """"last_device":"dev-甲机","origin_device":"dev-甲机","text":"a","thumbs_n":0,"total_size":1}""",
             ),
         )
         assertEquals(false, minimal.textTruncated)
@@ -159,6 +160,32 @@ class ClipboardModelsTest {
     }
 
     @Test
+    fun `last_device 解析——在册必收 缺席契约违规(#T2a 增补)`() {
+        // 在册:last_device 与 origin_device 独立两键(置顶翻 last_device 不翻
+        // origin,R4s/R4r),解析逐字必收。
+        val e = ClipboardModels.parseClipEntry(
+            JVal.parse(
+                """{"chars":1,"files":[],"id":"x9","kind":"text","last_copied_ms":5,""" +
+                    """"last_device":"dev-乙机","origin_device":"dev-甲机","text":"a","thumbs_n":0,"total_size":1}""",
+            ),
+        )
+        assertEquals("dev-乙机", e.lastDevice)
+        assertEquals("dev-甲机", e.originDevice)
+        // 缺席:必填键缺席 = 契约违规(daemon 投影恒发,缺席即协议漂移不猜)。
+        try {
+            ClipboardModels.parseClipEntry(
+                JVal.parse(
+                    """{"chars":1,"files":[],"id":"x10","kind":"text","last_copied_ms":5,""" +
+                        """"origin_device":"dev-甲机","text":"a","thumbs_n":0,"total_size":1}""",
+                ),
+            )
+            fail("last_device 缺席须契约违规")
+        } catch (e: ContractViolationException) {
+            assertTrue(e.message!!.contains("last_device"))
+        }
+    }
+
+    @Test
     fun `list 分页解析——entries 加 total 双字段与空仓形态`() {
         val empty = ClipboardModels.parseClipPage(JVal.parse("""{"entries":[],"total":0}"""))
         assertEquals(0, empty.entries.size)
@@ -167,7 +194,7 @@ class ClipboardModelsTest {
             JVal.parse(
                 """{"entries":[""" +
                     """{"chars":6,"files":[],"id":"$idTextA","kind":"text","last_copied_ms":1760000000000,""" +
-                    """"origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":4}""",
+                    """"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":4}""",
             ),
         )
         assertEquals(1, page.entries.size)

@@ -1,5 +1,6 @@
 package com.mtdss.android.ui.tabs
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +33,7 @@ import com.mtdss.android.ipc.ConnState
 import com.mtdss.android.ipc.DirEntry
 import com.mtdss.android.ipc.DirectoryDevice
 import com.mtdss.android.ui.browse.BrowseScreen
+import com.mtdss.android.ui.clipboard.ClipboardScreen
 import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.CapsuleNavBar
 import com.mtdss.android.ui.common.CapsuleTabGlyph
@@ -115,6 +117,13 @@ fun AppTabView(
     var favPickRequest by rememberSaveable(stateSaver = FavPickRequestSaver) {
         mutableStateOf<FavPickRequest?>(null)
     }
+
+    // 剪切板页开合(V4-2m T4):悬浮球菜单「剪切板」点开;壳级 saveable
+    // (旋转/进程恢复不丢开合位,沿 browseTarget 形态)。导航裁定 = 壳内
+    // overlay(非路由:AppNav 只 owns 登录门;非 Dialog:态在壳域存续)。
+    // 系统返回 = 关页不弹壳(BackHandler 门在开合位)。
+    var clipOpen by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = clipOpen) { clipOpen = false }
 
     val bootError = bootErrorText(engine)
     val reconnecting = bootError == null &&
@@ -221,16 +230,27 @@ fun AppTabView(
                 ReconnectingBanner(Modifier)
             }
         }
+        // 剪切板页(V4-2m T4):全屏壳内覆盖面,实体背景(surface)自盖 tab
+        // 面;声明在横幅之后、悬浮球之前 = z 序 tab 面 < 横幅 < 剪切板页 <
+        // 悬浮球(球恒顶层可拖,裁定保位)。
+        if (clipOpen) {
+            ClipboardScreen(
+                graph = graph,
+                onClose = { clipOpen = false },
+            )
+        }
         // 悬浮球工具入口(V4-2m T3):根 Box 顶层叠加(横幅之上),覆盖全
         // tab 但 app 级(壳内,非系统层窗);enabled 壳级持有(Task 8 接设置
-        // 开关);菜单首枚「剪切板」(key "clipboard" 逐字 = Task 4 导航契约,
-        // onTool 回调由此接剪切板页)
+        // 开关);菜单首枚「剪切板」(key "clipboard" 逐字 = 导航契约,T4 接
+        // 剪切板页开合)
         val ballEnabled = remember { mutableStateOf(true) }
         FloatingToolBall(
             menu = listOf(
                 ToolSpec(key = "clipboard", glyph = AppIcons.toolClipboard, label = "剪切板"),
             ),
-            onTool = { /* Task 4:剪切板页导航接线 */ },
+            onTool = { spec ->
+                if (spec.key == "clipboard") clipOpen = true
+            },
             enabled = ballEnabled.value,
         )
     }

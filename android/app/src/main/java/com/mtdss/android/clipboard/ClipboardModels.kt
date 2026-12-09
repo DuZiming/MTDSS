@@ -62,6 +62,8 @@ data class ClipFile(
  * @property textTruncated list 页预览帽截断标记(仅截断时在册,缺席 = false)。
  * @property truncatedTotal 文件清单截断披露(仅截断时在册,缺席 = null;值恒 ≥ 帽+1)。
  * @property originDevice 来源设备 id(路径坐标系,不可变,spec §1#10)。
+ * @property lastDevice 最近持有设备 id(current 页叠堆分组键:每 last_device
+ *            取最新一张 = 一卡;置顶 make_newest 不翻本键,R4s)。
  * @property lastCopiedMs 最近复制时刻(Unix 毫秒;列表排序键,降序)。
  * @property thumbsN 缩略图张数(位图/文件条目可 > 0)。
  */
@@ -74,6 +76,7 @@ data class ClipEntry(
     val totalSize: Long,
     val truncatedTotal: Int?,
     val originDevice: String,
+    val lastDevice: String,
     val lastCopiedMs: Long,
     val thumbsN: Int,
 )
@@ -164,6 +167,7 @@ object ClipboardModels {
             totalSize = v.req("total_size").asLong(),
             truncatedTotal = v.opt("truncated_total").asLongOrNull()?.toInt(),
             originDevice = v.req("origin_device").asString(),
+            lastDevice = v.req("last_device").asString(),
             lastCopiedMs = v.req("last_copied_ms").asLong(),
             thumbsN = v.req("thumbs_n").asLong().toInt(),
         )
