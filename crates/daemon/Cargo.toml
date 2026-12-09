@@ -88,7 +88,7 @@ windows = { version = "0.62", features = [
 # 字节超 64 KiB 帽时的步降收口;仅 jpeg 特性,免默认全家桶)。V4-1
 # 「Windows 依赖图零增」注的范畴是缩略图**生成**(Shell COM 不动);capture
 # 的字节面预算需要进程内 JPEG 重编,纯 Rust 零 C 依赖。
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "bmp"] }
 # 托盘图标资产解码(V3-2):双弧 S 单色 PNG(brand/exported 四态)
 png.workspace = true
 # 文档目录解析(V3-2):收件箱默认落点 文档\MTDSS

@@ -44,7 +44,7 @@ export interface WireEntryFile {
 /// 按 optional 缺省——daemon 侧未截断整键缺省,前端不得依赖恒在)。
 export interface WireEntry {
   id: string;
-  kind: "text" | "files";
+  kind: "text" | "files" | "image";
   text?: string;
   text_truncated?: boolean;
   chars: number;

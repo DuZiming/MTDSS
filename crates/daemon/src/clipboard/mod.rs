@@ -88,6 +88,6 @@ pub(crate) use render::build_hdrop_bytes;
 // 已接线(T8 capture 消费的上限与 id 哈希;text_entry_id 另有 T5 lib.rs
 // 注入缝)。
 pub(crate) use model::{
-    files_entry_id, text_entry_id, FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES,
+    files_entry_id, image_entry_id, text_entry_id, FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES,
     THUMB_WIDTH, THUMBS_PER_ENTRY,
 };

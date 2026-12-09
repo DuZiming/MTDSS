@@ -788,6 +788,19 @@ fn dispatch_cmd(cmd: ClipCmd) {
                     }
                 }
             }
+            ClipCmd::SetImage(dib) => {
+                // R5:CF_DIB 原样写回(零转换);自写 seq 记表防捕获回声,
+                // pending 无壳概念(位图不参与资源管理器粘贴链)。
+                match unsafe { write_dib_to_clipboard(ctx.hwnd, &dib) } {
+                    Some(seq) => {
+                        tracing::info!(n = dib.len(), "位图条目已写回系统剪切板(CF_DIB)");
+                        ctx.self_writes.remember(seq);
+                    }
+                    None => {
+                        tracing::warn!(n = dib.len(), "位图条目写回失败(开板/分配/落板)");
+                    }
+                }
+            }
             ClipCmd::SetDeferredFiles { entry_id } => {
                 // **本机条目旁路(R4e)**:origin==self 的条目,文件路径在
                 // 本机盘上——直写真实 HDROP(同 ArmShellDirect 旁路;
@@ -1015,6 +1028,19 @@ unsafe fn read_open_clipboard(
             }
         }
     }
+    // R5 位图臂:HDROP 落空后先于文字(截图/画图拷图只携 DIB 族格式,
+    // 文字拷贝不携 DIB,双序无歧义)。DIBV5 优先(色彩管理面更全),
+    // CF_DIB 兜底;读出字节走 capture::build_image_entry(BMP 合成 +
+    // 缩略管线 + 帽),None = 落空继续文字臂。
+    if IsClipboardFormatAvailable(CF_DIBV5) != 0 || IsClipboardFormatAvailable(CF_DIB) != 0 {
+        if let Some(dib) = read_dib_bytes() {
+            if let Some(entry) =
+                crate::clipboard::capture::build_image_entry(store, device, dib, now_ms)
+            {
+                return Some(entry);
+            }
+        }
+    }
     if IsClipboardFormatAvailable(CF_UNICODETEXT as u32) != 0 {
         let handle = GetClipboardData(CF_UNICODETEXT as u32);
         if !handle.is_null() {
@@ -1024,6 +1050,78 @@ unsafe fn read_open_clipboard(
         }
     }
     None
+}
+
+/// R5:剪贴板标准格式 DIB/8、DIBV5/17(注册格式常量,非 Ole 头所辖)。
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
+
+/// 已持剪贴板的 DIB 字节读取(DIBV5 先、CF_DIB 后;GlobalLock 直拷,
+/// 句柄归剪贴板)。任一命中即返;双缺/锁失败 = None。
+///
+/// # Safety
+/// 调用方必须已 OpenClipboard 成功。
+unsafe fn read_dib_bytes() -> Option<Vec<u8>> {
+    for fmt in [CF_DIBV5, CF_DIB] {
+        if IsClipboardFormatAvailable(fmt) == 0 {
+            continue;
+        }
+        let handle = GetClipboardData(fmt);
+        if handle.is_null() {
+            continue;
+        }
+        let p = GlobalLock(handle);
+        if p.is_null() {
+            continue;
+        }
+        let len = GlobalSize(handle);
+        let out = if len > 0 {
+            Some(std::slice::from_raw_parts(p.cast::<u8>(), len).to_vec())
+        } else {
+            None
+        };
+        GlobalUnlock(handle);
+        if out.is_some() {
+            return out;
+        }
+    }
+    None
+}
+
+/// R5:CF_DIB 写回(位图条目「复制」/自动同步落板):开(本窗属主)→
+/// 清 → GlobalAlloc 拷字节 → SetClipboardData(CF_DIB) → 关;成功返
+/// 序号(自写回声表记帐),失败 None(调用方仅 warn)。失败路径的
+/// GlobalAlloc 句柄配对释放;SetClipboardData 成功后句柄归系统不释放。
+///
+/// # Safety
+/// hwnd 必须是本泵消息窗(OpenClipboard 属主)。
+unsafe fn write_dib_to_clipboard(hwnd: HWND, dib: &[u8]) -> Option<u32> {
+    if OpenClipboard(hwnd) == 0 {
+        return None;
+    }
+    let out = (|| {
+        if EmptyClipboard() == 0 {
+            return None;
+        }
+        let h = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+        if h.is_null() {
+            return None;
+        }
+        let p = GlobalLock(h);
+        if p.is_null() {
+            GlobalFree(h);
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), p.cast::<u8>(), dib.len());
+        GlobalUnlock(h);
+        if SetClipboardData(CF_DIB, h).is_null() {
+            GlobalFree(h);
+            return None;
+        }
+        Some(GetClipboardSequenceNumber())
+    })();
+    CloseClipboard();
+    out
 }
 
 /// 已持剪贴板的 CF_HDROP 句柄 → 路径表(GlobalLock 直读 DROPFILES 头 +

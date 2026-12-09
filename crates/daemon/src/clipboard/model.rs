@@ -83,6 +83,13 @@ pub(crate) struct ClipEntry {
     pub chars: u32,
     /// 文件条目(≤[`FILES_PER_ENTRY_CAP`]);文字条目恒空。
     pub files: Vec<ClipFile>,
+    /// R5 位图条目标记(截图/画图拷图;CF_DIB 捕获)。三态:is_files=
+    /// 文件 / is_image=位图 / 双 false=文字。渲染走 thumbs[0](JPEG),
+    /// 写回走 image_dib。
+    pub is_image: bool,
+    /// 位图条目的原始 DIB 字节(写回 CF_DIB 零转换;≤24 MiB 捕获帽)。
+    /// 非位图条目恒空。
+    pub image_dib: Vec<u8>,
     /// 缩略图本地 blob 引用(≤[`THUMBS_PER_ENTRY`];线上是 JPEG 字节,
     /// 转换见模块注)。文字条目恒空。
     pub thumbs: Vec<ThumbRef>,
@@ -128,6 +135,11 @@ pub(crate) fn text_entry_id(text: &str) -> String {
     sha256_hex(text.as_bytes())
 }
 
+/// 位图条目 id(R5):sha256(DIB 字节) hex——同图重拷幂等折叠。
+pub(crate) fn image_entry_id(dib: &[u8]) -> String {
+    sha256_hex(dib)
+}
+
 /// 文件条目 id:sha256(device + 逐文件(路径长前缀 + path + size +
 /// mtime) 拼接) hex。文件集合与来源设备共同决定 id——同集合重推即
 /// 幂等;长前缀防跨文件边界歧义(不同分解拼出同一字节流)。
@@ -160,6 +172,8 @@ pub(crate) fn to_proto(entry: &ClipEntry, thumb_jpegs: &[Vec<u8>]) -> mtdss_prot
         last_copied_ms: entry.last_copied_ms,
         origin_ms: entry.origin_ms,
         truncated_total: entry.truncated_total.unwrap_or(0),
+        is_image: entry.is_image,
+        image_dib: entry.image_dib.clone(),
     }
 }
 
@@ -182,6 +196,8 @@ pub(crate) fn from_proto(
         last_copied_ms: entry.last_copied_ms,
         origin_ms: entry.origin_ms,
         truncated_total: (entry.truncated_total != 0).then_some(entry.truncated_total),
+        is_image: entry.is_image,
+        image_dib: entry.image_dib,
     }
 }
 

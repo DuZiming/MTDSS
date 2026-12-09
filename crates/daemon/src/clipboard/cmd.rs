@@ -58,6 +58,9 @@ pub(crate) enum ClipCmd {
     /// 才直写真实本地 HDROP 并清壳——传输期间用户复制了别的内容(壳已被
     /// 翻动/清除)则跳过,不覆写用户现行剪贴板。
     PasteBack { expected_id: String, files: Vec<ClipShellFile> },
+    /// R5 位图条目写回:CF_DIB 原始字节零转换落板(copy 臂与自动同步
+    /// 共用;消费面 = clipwin 泵 write_dib_to_clipboard)。
+    SetImage(Vec<u8>),
 }
 
 /// 直接挂壳的文件描述(R4i):`path` = origin 设备上的绝对路径;
@@ -93,6 +96,9 @@ pub(crate) fn write_cmd_for(entry: &ClipEntry) -> ClipCmd {
         ClipCmd::SetDeferredFiles {
             entry_id: entry.id.clone(),
         }
+    } else if entry.is_image {
+        // R5:位图条目 = DIB 原样写回(零转换保真)。
+        ClipCmd::SetImage(entry.image_dib.clone())
     } else {
         ClipCmd::SetText(entry.text.clone())
     }

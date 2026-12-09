@@ -127,6 +127,7 @@ export function kindText(kind: WireEntry["kind"]): string {
 /// - 文件: 「N 个文件 · 人读大小」;截断条目(truncated_total 在场)
 ///   追加「(已收录 X/共 Y)」——X=收录面 files.length,Y=真实总数。
 export function entrySubtitle(e: WireEntry): string {
+  if (e.kind === "image") return `图片 · ${humanSize(e.total_size)}`;
   if (e.kind === "text") return `文字 · ${e.chars} 字`;
   const base = `${e.files.length} 个文件 · ${humanSize(e.total_size)}`;
   if (e.truncated_total != null) {

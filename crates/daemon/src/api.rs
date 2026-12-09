@@ -2226,7 +2226,7 @@ fn clipboard_now_ms() -> u64 {
 fn clipboard_entry_json(e: &ClipEntry) -> Value {
     let mut v = json!({
         "id": e.id,
-        "kind": if e.is_files { "files" } else { "text" },
+        "kind": if e.is_files { "files" } else if e.is_image { "image" } else { "text" },
         "chars": e.chars,
         "files": e
             .files
@@ -3240,6 +3240,8 @@ mod tests {
             last_copied_ms: 7,
             origin_ms: 7,
             truncated_total: Some(7),
+            is_image: false,
+            image_dib: Vec::new(),
         };
         let v = clipboard_entry_json(&f);
         assert_eq!(

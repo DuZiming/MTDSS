@@ -198,6 +198,8 @@ message ClipboardEntry {
   uint64 last_copied_ms = 10;     // max-wins 合并键
   uint64 origin_ms = 11;
   uint32 truncated_total = 12;    // 截断可见面:文件捕获 >64 被截断时的真实总数(≥65);0 = 未截断(prost 无标量 presence,「缺省=0」同 mtime 口径)
+  bool is_image = 13;             // R5 位图条目(截图/画图拷图;CF_DIB 捕获)。加法字段:旧端 prost 跳过未知域=忽略,零破坏
+  bytes image_dib = 14;           // 位图条目的原始 DIB 字节(写回 CF_DIB 零转换;≤24 MiB 帽)。渲染缩略图走既有 thumbs(JPEG)通道
 }
 message ClipboardFile {
   string path = 1;   // origin 设备上的绝对路径(拉取原料)

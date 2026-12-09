@@ -190,7 +190,59 @@ pub(crate) fn build_files_entry_with_thumbs(
         last_copied_ms: 0,
         origin_ms: 0,
         truncated_total: None,
+        is_image: false,
+        image_dib: Vec::new(),
     }
+}
+
+/// R5 位图条目捕获帽:DIB 原始字节上限(4K 全屏 RGBA ≈ 32 MiB 超帽
+/// 跳过;常规窗口截图/画图拷图 1-8 MiB 远在帽内)。同步批量熔断 32 MiB
+/// 同量级,单条目不破面。
+pub(crate) const IMAGE_DIB_CAP: usize = 24 * 1024 * 1024;
+
+/// R5 位图条目装配(CF_DIB 捕获;纯函数 + store 落缩略 blob,FFI 读字
+/// 节归 clipwin)。DIB 前置 BM 头借 `image` 的 bmp 解码器出真图(24/32
+/// bpp 未压缩/RLE 均解),缩略走既有 encode_budgeted 管线(≤64 KiB 恒
+/// 收口);id=sha256(DIB) 同图幂等。解不开/超帽 = None(不入库,按
+/// 「无可捕获」落空)。
+pub(crate) fn build_image_entry(
+    store: &std::sync::Arc<crate::clipboard::ClipboardStore>,
+    origin_device: &str,
+    dib: Vec<u8>,
+    now_ms: u64,
+) -> Option<crate::clipboard::ClipEntry> {
+    if dib.len() < 40 || dib.len() > IMAGE_DIB_CAP {
+        return None;
+    }
+    // BMP 合成:BM 头 + 大小 + 保留 0 + 像素偏移 54(40 头 + 14 文件头,
+    // 无调色板形——现代 24/32bpp 主流;带调色板的 8bpp DIB 偏移在头内
+    // 而文件头不可得,该形态解不开按 None,诚实落空)。
+    let mut bmp = Vec::with_capacity(dib.len() + 14);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&dib);
+    let img = image::load_from_memory(&bmp).ok()?;
+    let thumb = encode_budgeted(img.thumbnail(crate::clipboard::THUMB_WIDTH, u32::MAX))?;
+    let tref = store.put_thumb(&thumb);
+    let total = dib.len() as u64;
+    Some(crate::clipboard::ClipEntry {
+        id: crate::clipboard::image_entry_id(&dib),
+        is_files: false,
+        is_image: true,
+        image_dib: dib,
+        text: String::new(),
+        chars: 0,
+        files: Vec::new(),
+        thumbs: vec![tref],
+        total_size: total,
+        origin_device: origin_device.to_string(),
+        last_device: origin_device.to_string(),
+        last_copied_ms: now_ms,
+        origin_ms: now_ms,
+        truncated_total: None,
+    })
 }
 
 /// 远端缩略图拉取(Task 10 note_copy 臂接线;见模块注):**图片类扩展
@@ -302,6 +354,48 @@ fn encode_budgeted(img: image::DynamicImage) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R5:合成 24bpp BI_RGB DIB(4x2,底上行序)→ build_image_entry 出
+    /// 条目(id=sha256 幂等、thumb ≤ 帽、kind 面、total=DIB 长);同字节
+    /// 再建 = 同 id;超帽/畸形 = None。
+    #[test]
+    fn image_entry_builds_from_synthetic_dib() {
+        let home = tempfile::tempdir().unwrap();
+        let store = crate::clipboard::ClipboardStore::start(home.path());
+        // BITMAPINFOHEADER(40) + 2 行 × stride 16(4px×3B → 4B 对齐)
+        let (w, h) = (4u32, 2u32);
+        let stride = (w as usize * 3).div_ceil(4) * 4;
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        dib.extend_from_slice(&(w as i32).to_le_bytes());
+        dib.extend_from_slice(&(h as i32).to_le_bytes()); // 正 = 底上行序
+        dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+        dib.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&((stride * h as usize) as u32).to_le_bytes());
+        dib.extend_from_slice(&[0u8; 16]); // 分辨率/色彩数/重要色(恒 0)
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                // 底上行序:首字节行 = 图底行
+                let (r, g, b) = (row * 80, col * 60, 128);
+                dib.extend_from_slice(&[b as u8, g as u8, r as u8]);
+            }
+            dib.extend_from_slice(&[0u8; 4 - 3]); // 行尾对齐垫
+        }
+        let e1 = build_image_entry(&store, "dev-a", dib.clone(), 42).expect("合成 DIB 必出条目");
+        assert!(e1.is_image && !e1.is_files);
+        assert_eq!(e1.id, crate::clipboard::image_entry_id(&dib), "id=sha256(DIB)");
+        assert_eq!(e1.total_size, dib.len() as u64);
+        assert_eq!(e1.thumbs.len(), 1, "渲染缩略图恰一张");
+        let e2 = build_image_entry(&store, "dev-b", dib.clone(), 99).expect("再建");
+        assert_eq!(e1.id, e2.id, "同字节幂等同 id");
+        // 超帽:None(不放大为错误)
+        let mut big = dib.clone();
+        big.resize(IMAGE_DIB_CAP + 1, 0);
+        assert!(build_image_entry(&store, "dev-a", big, 1).is_none(), "超帽落空");
+        // 畸形(短头):None
+        assert!(build_image_entry(&store, "dev-a", vec![1u8; 8], 1).is_none());
+    }
 
     use std::sync::Arc;
 

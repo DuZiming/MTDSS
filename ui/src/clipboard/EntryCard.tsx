@@ -438,6 +438,8 @@ export default function EntryCard({
             {entry.text ?? ""}
             {entry.text_truncated ? "…" : ""}
           </p>
+        ) : entry.kind === "image" ? (
+          <ImageCardBody entry={entry} />
         ) : (
           <FileCardBody entry={entry} onPreviewFile={onPreviewFile} />
         )}
@@ -455,6 +457,51 @@ export default function EntryCard({
 
 /// 卡片缩略格(R4n 图标统一面):tileBaseStyle 盒 + EntryThumb cover
 /// 形态——与弹窗行/主页面平铺同一取数链(preview_open 回环)。
+/// 位图卡身(R5 用户钦定「只有一个,居中渲染」):thumbs[0](JPEG,与
+/// 同步通道同源)等比居中撑满内容区;缺图兜底图标格(位图无文件路径,
+/// 不接预览链——卡片本身即全图)。
+function ImageCardBody({ entry }: { entry: WireEntry }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    void fetchThumb(entry.id, 0).then((u) => {
+      if (live) setUrl(u);
+    });
+    return () => {
+      live = false;
+    };
+  }, [entry.id]);
+  if (url == null) {
+    return (
+      <span
+        style={{
+          ...bareTileStyle,
+          width: 84,
+          height: 84,
+          margin: "auto",
+          background: "transparent",
+        }}
+        aria-hidden="true"
+      >
+        <IcFileTyped tintKey="img" size={40} />
+      </span>
+    );
+  }
+  return (
+    <img
+      src={url}
+      alt=""
+      draggable={false}
+      style={{
+        width: "100%",
+        height: "100%",
+        objectFit: "contain",
+        display: "block",
+      }}
+    />
+  );
+}
+
 /// 图/视频扩展判定(预览可开面;与 EntryThumb.thumbWanted 同口径)。
 function previewable(f: { name: string; is_dir?: boolean }): boolean {
   if (f.is_dir) return false;
