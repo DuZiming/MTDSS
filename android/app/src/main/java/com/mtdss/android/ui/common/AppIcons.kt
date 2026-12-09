@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Mail
 import androidx.compose.material.icons.rounded.Redeem
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.vector.ImageVector
 
@@ -90,4 +91,7 @@ object AppIcons {
     val placeholderMail: ImageVector get() = Icons.Rounded.Mail
     val placeholderStar: ImageVector get() = Icons.Rounded.Star
     val placeholderGift: ImageVector get() = Icons.Rounded.Redeem
+
+    /** 工具球/剪切板菜单项(剪贴板;V4-2m T3 悬浮球入口)。 */
+    val toolClipboard: ImageVector get() = Icons.Rounded.ContentPaste
 }

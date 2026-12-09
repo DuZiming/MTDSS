@@ -32,6 +32,7 @@ import com.mtdss.android.ipc.ConnState
 import com.mtdss.android.ipc.DirEntry
 import com.mtdss.android.ipc.DirectoryDevice
 import com.mtdss.android.ui.browse.BrowseScreen
+import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.CapsuleNavBar
 import com.mtdss.android.ui.common.CapsuleTabGlyph
 import com.mtdss.android.ui.common.CapsuleTabSpec
@@ -42,6 +43,8 @@ import com.mtdss.android.ui.profile.ProfileScreen
 import com.mtdss.android.ui.tasks.TasksScreen
 import com.mtdss.android.ui.theme.SynshuColors
 import com.mtdss.android.ui.theme.SynshuSemantic
+import com.mtdss.android.ui.tools.FloatingToolBall
+import com.mtdss.android.ui.tools.ToolSpec
 
 /**
  * 四标签枚举(spec docs/superpowers/specs/2026-11-08-mtdss-v3p4-android-design.md
@@ -218,6 +221,18 @@ fun AppTabView(
                 ReconnectingBanner(Modifier)
             }
         }
+        // 悬浮球工具入口(V4-2m T3):根 Box 顶层叠加(横幅之上),覆盖全
+        // tab 但 app 级(壳内,非系统层窗);enabled 壳级持有(Task 8 接设置
+        // 开关);菜单首枚「剪切板」(key "clipboard" 逐字 = Task 4 导航契约,
+        // onTool 回调由此接剪切板页)
+        val ballEnabled = remember { mutableStateOf(true) }
+        FloatingToolBall(
+            menu = listOf(
+                ToolSpec(key = "clipboard", glyph = AppIcons.toolClipboard, label = "剪切板"),
+            ),
+            onTool = { /* Task 4:剪切板页导航接线 */ },
+            enabled = ballEnabled.value,
+        )
     }
 }
 
