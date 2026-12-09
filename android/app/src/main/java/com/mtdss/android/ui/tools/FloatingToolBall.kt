@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
@@ -114,10 +114,26 @@ private val GlassCapable: Boolean
 
 /** 球径 48dp([BallGeometry.BALL_DP] 同源)。 */
 private val BallSize = BallGeometry.BALL_DP.dp
-/** 菜单列与球的间距 8dp。 */
-private val MenuGap = 8.dp
+/** 菜单间距 8dp(球↔菜单/菜单项间共用,[BallGeometry.MENU_GAP] 同源)。 */
+private val MenuGap = BallGeometry.MENU_GAP.dp
 /** 菜单胶囊圆角 19(高 38 全圆)。 */
 private val PillRadius = 19.dp
+
+/**
+ * 锚定弹层承载(fix round 2,评审钦定原语):自报 0×0 尺寸的 layout 节点,
+ * 子件以**实测尺寸**相对锚点摆放——[above]=true 时子件底缘中点钉锚点
+ * (整层上浮于锚点之上,`(-w/2, -h)`),false 时顶缘中点钉锚点(向下弹出,
+ * `(-w/2, 0)`);水平恒以子件宽/2 负偏移,中轴过锚点。零 state、placement
+ * 同帧精确,子件宽/高任意值下锚点不动(负坐标 place 不裁剪、命中测试
+ * 越父界有效,弹层惯例)。
+ */
+private fun Modifier.anchoredPopup(above: Boolean): Modifier =
+    layout { measurable, constraints ->
+        val p = measurable.measure(constraints)
+        layout(0, 0) {
+            p.place(x = -p.width / 2, y = if (above) -p.height else 0)
+        }
+    }
 
 /** 玻璃描边色(视觉稿 .capsule 同源:浅黑 8% / 深 Hairline)。 */
 private fun glassBorder(dark: Boolean): Color =
@@ -220,23 +236,23 @@ fun FloatingToolBall(
                 BallFace(menuOpen, toggle, dragDelta, dragEnd)
             }
 
-            // 菜单列:锚点 = 球心轴上邻球缘(下弹 = 球底+间距,上弹 = 球顶
-            // −间距),`wrapContentSize(邻缘居中, unbounded)` 把 0 尺寸锚点
-            // 展开为「以锚点为中轴」的菜单——对齐在 placement 同帧以实测子
-            // 尺寸解析,零宽度/高度 state,展开动画逐帧对齐无跨帧位移(菜单
-            // 中轴恒过球心;近屏缘时胶囊允许出缘,与悬浮球菜单惯例一致)。
+            // 菜单承载(fix round 2):0×0 锚定弹层节点以 offset 钉在球心轴
+            // 上邻球缘(下弹 = 球底+间距,上弹 = 球顶−间距, BallGeometry.
+            // menuAnchorY),子件经 anchoredPopup 以实测尺寸「中轴过锚点 +
+            // 整层在锚点之下(下弹)/之上(上弹)」摆放——placement 同帧精确,
+            // 零 state 零跨帧位移,菜单宽/高任意值下锚点与球不动。round 1
+            // 的 wrapContentSize 被评审驳证(WrapContentNode 将 placeable
+            // coerce 进 incoming 约束上报、alignment 只拿 leftover=0,任何
+            // align 都不偏移)——撤除。近屏缘时胶囊允许出缘(悬浮球菜单惯例)。
             Box(
                 Modifier
                     .offset {
-                        val r = BallGeometry.BALL_DP / 2f
-                        val yDp =
-                            if (below) c.y + r + MenuGap.value else c.y - r - MenuGap.value
-                        IntOffset(c.x.dp.roundToPx(), yDp.dp.roundToPx())
+                        IntOffset(
+                            c.x.dp.roundToPx(),
+                            BallGeometry.menuAnchorY(c.y, above = !below).dp.roundToPx(),
+                        )
                     }
-                    .wrapContentSize(
-                        align = if (below) Alignment.TopCenter else Alignment.BottomCenter,
-                        unbounded = true,
-                    ),
+                    .anchoredPopup(above = !below),
             ) {
                 AnimatedVisibility(
                     visible = menuOpen,

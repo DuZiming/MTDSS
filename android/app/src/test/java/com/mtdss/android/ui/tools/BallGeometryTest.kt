@@ -28,6 +28,18 @@ class BallGeometryTest {
         assertEquals(8f, BallGeometry.EDGE_INSET)
         assertEquals("tools", BallPosStore.PREFS_FILE)
         assertEquals("tools_ball_pos", BallGeometry.POS_KEY)
+        assertEquals(8f, BallGeometry.MENU_GAP)
+    }
+
+    @Test
+    fun `menuAnchorY 上弹钉球顶减间距 下弹钉球底加间距`() {
+        // 球心 y=400:上弹锚 = 400−24−8 = 368(菜单底缘钉此处,整层在球顶上
+        // 方 8dp);下弹锚 = 400+24+8 = 432(菜单顶缘钉此处,球底下方 8dp)
+        assertEquals(368f, BallGeometry.menuAnchorY(400f, above = true))
+        assertEquals(432f, BallGeometry.menuAnchorY(400f, above = false))
+        // 另一值抽查:球心 y=100 → 上弹 68 / 下弹 132
+        assertEquals(68f, BallGeometry.menuAnchorY(100f, above = true))
+        assertEquals(132f, BallGeometry.menuAnchorY(100f, above = false))
     }
 
     @Test
