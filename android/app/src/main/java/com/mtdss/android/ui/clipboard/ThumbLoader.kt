@@ -26,7 +26,6 @@ import kotlinx.coroutines.withContext
  * IPC 打满(PC ThumbTile 模块缓存的防重发同款裁定;代价 = 瞬时传输抖动
  * 会把该图毒到会话结束,重新进页不恢复,可接受:缩略图永远是可降级面,
  * 行内另有类型字形兜底)。成功字节按 [CAP] LRU 驻留。
- *
  * 取数串行化:单 Mutex 包住「查缓→发 RPC→落缓」,并发同键/异键请求天然
  * 单飞(缩略图几十 KB 级,串行耗时可忽略),免 per-key Deferred 账目。
  * 线格式 = daemon clipboard.thumb 臂(IpcClient.[IpcClient.clipThumb] 已
@@ -45,10 +44,16 @@ internal object ThumbLoader {
             size > CAP
     }
 
-    /** 取图(缓存命中零 RPC;键 = id + index——文件条目多缩略,键须含下标)。 */
+    /**
+     * 取图(缓存命中零 RPC;键 = id + index——文件条目多缩略,键须含下标)。
+     * 命中判定用 `containsKey` 而非 `?:`:值可空,**负缓存(null)与缺席
+     * 必须可分辨**,否则负命中落穿重发(评审 Fix1 I-2——`?:` 版下负缓存
+     * 是空转,防重试风暴不成立)。
+     */
     suspend fun load(ipc: IpcClient, id: String, index: Int): ByteArray? = mutex.withLock {
         val key = "$id\n#$index"
-        cache[key] ?: ipc.clipThumb(id, index).getOrNull().also { cache[key] = it }
+        if (cache.containsKey(key)) return cache[key] // 负缓存命中:null 原样回,不再发
+        ipc.clipThumb(id, index).getOrNull().also { cache[key] = it }
     }
 }
 

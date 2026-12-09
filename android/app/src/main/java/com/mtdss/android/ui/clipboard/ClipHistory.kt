@@ -96,7 +96,8 @@ import kotlinx.coroutines.launch
 /**
  * 展开行文字全文缓存(模块级,key = 条目 id):get 臂全文按 id 不可变,
  * 成功才长驻(失败不入缓——传输错重试可得,负缓存只该给 ThumbLoader 的
- * 防风暴面);帽 50 FIFO,展开往返不重取。读/写各自 synchronized 块内
+ * 防风暴面);帽 50 访问序 LRU(LinkedHashMap accessOrder 淘汰,评审
+ * Fix1 Minor-3 词面订正),展开往返不重取。读/写各自 synchronized 块内
  * (peek 组合期主线程直读,与 load 的落缓互斥)。
  */
 internal object FullTextLoader {
@@ -365,12 +366,16 @@ private fun HistRow(
             // 裁);删除在途本行吞重滑(VM 单槽再拦一道)
             if (v == SwipeToDismissBoxValue.EndToStart && !deleting) {
                 deleting = true
-                vm.deleteHist(entry.id) { ok ->
+                vm.deleteHist(entry.id) { ok, attempted ->
                     deleting = false
                     if (ok) {
                         Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
                     } else {
-                        Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                        // 被闸 = 未尝试(VM 单槽在途),免「删除失败」误导
+                        // toast,仅滑回(评审 Fix1 Minor-1)
+                        if (attempted) {
+                            Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                        }
                         val ds = dismissRef
                         if (ds != null) scope.launch { ds.reset() } // 滑回原位,保行
                     }

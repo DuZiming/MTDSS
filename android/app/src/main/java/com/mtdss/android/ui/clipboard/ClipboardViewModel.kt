@@ -297,7 +297,12 @@ class ClipboardViewModel(
                             ).withHistGroups()
                         },
                         onFailure = {
-                            // 续载失败静默:已载面不动,再滚到底可重试
+                            if (my != histSeq) return@launch
+                            // 续载失败静默保旧(已载面不动),但**装载面必须
+                            // 复位**——histLoading 恒真会把续载/自动续载双闸
+                            // 永久堵死,「再滚到底可重试」落空(评审 Fix1 I-1);
+                            // 下一次滚动/追页即真重试
+                            _state.value = _state.value.copy(histLoading = false)
                         },
                     )
             } finally {
@@ -312,11 +317,13 @@ class ClipboardViewModel(
      * 扣减(daemon 侧列表同步移位,被删行在已消费窗 [0,cursor) 内则游标
      * -1,否则下一窗首条被跳过);失败 = 保行不动([onDone] false,UI 面
      * toast + 滑回)。[onDone] 在 VM scope(Main.immediate)上回调——UI 侧
-     * 可安全触发 toast/snapBack。删除在途单槽互斥,被闸即回 false。
+     * 可安全触发 toast/snapBack。[attempted] = 是否真发出了 RPC:删除在途
+     * 单槽被闸 = 未尝试即回 (false, false),UI 免「删除失败」误导 toast
+     * (评审 Fix1 Minor-1)。
      */
-    fun deleteHist(id: String, onDone: (Boolean) -> Unit) {
+    fun deleteHist(id: String, onDone: (ok: Boolean, attempted: Boolean) -> Unit) {
         if (histDeleteBusy) {
-            onDone(false)
+            onDone(false, false)
             return
         }
         histDeleteBusy = true
@@ -332,7 +339,7 @@ class ClipboardViewModel(
                 ).withHistGroups()
             }
             histDeleteBusy = false
-            onDone(ok)
+            onDone(ok, true)
         }
     }
 

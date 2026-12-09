@@ -216,8 +216,10 @@ class ClipboardViewModelTest {
         histQSeen: MutableList<String> = mutableListOf(),
         histOffsetsSeen: MutableList<Long> = mutableListOf(),
         currentJson: String = entryA1,
+        failHistAt: Set<Int> = emptySet(),
     ) {
         val queue = ArrayDeque(histPages)
+        var histN = 0
         e.fake.onLine = { conn, line ->
             val req = JVal.parse(String(line, Charsets.UTF_8))
             val id = req.opt("id")!!.asLong()
@@ -231,10 +233,15 @@ class ClipboardViewModelTest {
                     if (p.opt("tab")!!.asString() == "current") {
                         conn.sendLine("""{"id":$id,"result":{"entries":[$currentJson],"total":1}}""")
                     } else {
+                        histN += 1
                         histQSeen.add(p.opt("q")!!.asString())
                         histOffsetsSeen.add(p.opt("offset")!!.asLong())
-                        val page = queue.removeFirstOrNull() ?: ("" to 0L)
-                        conn.sendLine("""{"id":$id,"result":{"entries":[${page.first}],"total":${page.second}}}""")
+                        if (histN in failHistAt) {
+                            conn.sendLine("""{"id":$id,"error":{"code":-32000,"message":"续载失败注入"}}""")
+                        } else {
+                            val page = queue.removeFirstOrNull() ?: ("" to 0L)
+                            conn.sendLine("""{"id":$id,"result":{"entries":[${page.first}],"total":${page.second}}}""")
+                        }
                     }
                 }
 
@@ -393,6 +400,40 @@ class ClipboardViewModelTest {
     }
 
     @Test
+    fun `历史续载失败 复位装载面可重试`() = TestKit.runTest {
+        val e = TestEnv()
+        try {
+            val offsetsSeen = mutableListOf<Long>()
+            histScript(
+                e,
+                listOf("$hT1,$hF1" to 4L, "$hI1" to 4L),
+                failHistAt = setOf(2), // 第一次续载(request 序 2)失败注入
+                histOffsetsSeen = offsetsSeen,
+            )
+            val vm = newVm(e)
+            vm.histEnsureLoaded()
+            awaitUntil { vm.state.value.histEntries.size == 2 }
+
+            // 续载失败:静默保旧(已载面不动、不落错误面),但装载面复位
+            // ——否则 histLoading 恒真把续载/自动续载双闸永久堵死(I-1)
+            vm.histLoadMore()
+            awaitUntil { !vm.state.value.histLoading }
+            assertEquals(2, vm.state.value.histEntries.size)
+            assertFalse(vm.state.value.histLoadFailed)
+            assertFalse(vm.state.value.histEndReached)
+
+            // 复位后重试:同游标(2)重发,页面拼上
+            vm.histLoadMore()
+            awaitUntil { vm.state.value.histEntries.size == 3 }
+            assertEquals(listOf("h-t1", "h-f1", "h-i1"), vm.state.value.histEntries.map { it.id })
+            assertEquals(4L, vm.state.value.histTotal)
+            assertEquals(listOf(0L, 2L, 2L), offsetsSeen)
+        } finally {
+            e.close()
+        }
+    }
+
+    @Test
     fun `历史删除 成功摘行 total减 失败保行`() = TestKit.runTest {
         val e = TestEnv()
         try {
@@ -403,18 +444,26 @@ class ClipboardViewModelTest {
 
             // 成功:本地摘行 + total-1(零整拉,滚动位不跳,PC 同)
             var done1: Boolean? = null
-            vm.deleteHist("h-f1") { ok -> done1 = ok }
+            var attempted1: Boolean? = null
+            vm.deleteHist("h-f1") { ok, att -> done1 = ok; attempted1 = att }
+            // 单槽在途:第二路被闸 = 未尝试 (false, false),UI 免误导 toast(Minor-1)
+            var gated: Pair<Boolean, Boolean>? = null
+            vm.deleteHist("h-i1") { ok, att -> gated = ok to att }
+            assertEquals(false to false, gated)
             awaitUntil { done1 != null }
             assertEquals(true, done1)
+            assertEquals(true, attempted1)
             assertEquals(listOf("h-t1", "h-i1"), vm.state.value.histEntries.map { it.id })
             assertEquals(2L, vm.state.value.histTotal)
 
             // 失败:保行不摘(PC 同;回执错误走 toast 面)
             histScript(e, listOf("" to 0L), deleteOk = false)
             var done2: Boolean? = null
-            vm.deleteHist("h-t1") { ok -> done2 = ok }
+            var attempted2: Boolean? = null
+            vm.deleteHist("h-t1") { ok, att -> done2 = ok; attempted2 = att }
             awaitUntil { done2 != null }
             assertEquals(false, done2)
+            assertEquals(true, attempted2)
             assertEquals(listOf("h-t1", "h-i1"), vm.state.value.histEntries.map { it.id })
             assertEquals(2L, vm.state.value.histTotal)
         } finally {
