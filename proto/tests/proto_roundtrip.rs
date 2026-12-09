@@ -435,6 +435,8 @@ fn clipboard_roundtrip() {
             last_copied_ms: 1_760_000_300_000,
             origin_ms: 1_760_000_300_000,
             truncated_total: 0, // 未截断(V4-2 T8:缺省形 0 = None)
+            is_image: false,
+            image_dib: Vec::new(),
         }],
         tombstones: vec![ClipboardTombstone {
             id: "e".repeat(64),
@@ -465,6 +467,8 @@ fn clipboard_roundtrip() {
                 last_copied_ms: 1_760_000_000_000,
                 origin_ms: 1_759_999_000_000,
                 truncated_total: 0,
+                is_image: false,
+                image_dib: Vec::new(),
             },
             ClipboardEntry {
                 id: "b".repeat(64),
@@ -495,6 +499,8 @@ fn clipboard_roundtrip() {
                 last_copied_ms: 1_760_000_100_000,
                 origin_ms: 1_760_000_100_000,
                 truncated_total: 65, // 截断可见面(V4-2 T8:65 文件 → 64+总数)
+                is_image: false,
+                image_dib: Vec::new(),
             },
         ],
         tombstones: vec![ClipboardTombstone {
