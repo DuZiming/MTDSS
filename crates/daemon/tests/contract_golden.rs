@@ -1513,8 +1513,13 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     let r = parse_result(&resp);
     assert_eq!(
         r["files"],
-        json!([{ "name": CLIP_FILE_NAME, "size": CLIP_FILE_SIZE }]),
-        "清单=文件名+大小: {r}"
+        json!([{
+            "name": CLIP_FILE_NAME,
+            "size": CLIP_FILE_SIZE,
+            "path": CLIP_FILE_PATH,
+            "is_dir": false,
+        }]),
+        "清单=文件名+大小+path/is_dir(R4n 图标统一面,list 同口径): {r}"
     );
     assert_eq!(r["total_size"], json!(CLIP_FILE_SIZE));
     assert_eq!(r["origin_device"], json!(CLIP_DEV_B));
