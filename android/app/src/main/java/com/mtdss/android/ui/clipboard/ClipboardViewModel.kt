@@ -44,6 +44,11 @@ import kotlinx.coroutines.launch
  * - 惰性装载:进历史页才首拉([histEnsureLoaded],PC 页面挂载装载同构);
  * - 删除(左滑)确认直达:clipDelete 成功本地摘行 + total-1(零整拉,
  *   滚动位不跳),位置游标随窗内行数扣减;失败保行(PC onDelete 同构)。
+ *
+ * 卡片动作(Task 6,IPC 臂收口):置顶 makeNewest(成功 = 回顶 + 两页整单
+ * 重拉)/文件卡保存 saveFilesToInbox(transfer.start download 落收件箱,
+ * 发起即回,进度归传输列表);平台写入面(ClipboardWriter)与 toast 反馈
+ * 归 UI 层动作收口(ClipActionHub),VM 零 android 依赖不变。
  */
 class ClipboardViewModel(
     private val ipc: IpcClient,
@@ -346,6 +351,40 @@ class ClipboardViewModel(
     /** 历史分组重投影(kind 片过滤 → groupByDay;写态后随手一道)。 */
     private fun ClipUi.withHistGroups(): ClipUi = copy(histGroups = groupByDay(histVisible(), histNow))
 
+    // ── 卡片动作(Task 6;IPC 面,平台写入/Toast 归 UI 层动作收口)─────────────
+
+    /**
+     * 置顶(「设为最新」,历史展开行发起):clip_make_newest 只翻
+     * last_copied_ms 纯换序不写系统剪切板(IpcClient 同注);成功 = 当前页
+     * 回顶(flip=0,PC onMakeNewest 回顶同构)+ 当前/历史两页整单重拉(卡
+     * 序/行序已变;devices 快照顺带刷新,reload 既有语义)。失败保序不动。
+     * busy 门由 UI 层动作单槽承担(hub 在途即拦),VM 不另设槽。
+     */
+    fun makeNewest(id: String, onDone: (ok: Boolean) -> Unit) {
+        scope.launch {
+            val ok = ipc.clipMakeNewest(id).isSuccess
+            if (ok) {
+                _state.value = _state.value.copy(flip = 0)
+                reload()
+                histReload()
+            }
+            onDone(ok)
+        }
+    }
+
+    /**
+     * 文件卡「保存」= 下载到收件箱(现有 transfer.start download 链,dir =
+     * 收件箱哨兵,repo downloadToInbox 同口径:skip/overwrite 双空、cut 恒
+     * false):paths = 成员真实路径,合成面「不可得」成员(path null,R4n)
+     * 摘除,全空 = 无从拉取按失败收口(调用方 toast);发起成功即回(进度
+     * = 传输列表既有行,卡面零进度,spec §2.1)。busy 门归 UI 层动作单槽。
+     */
+    suspend fun saveFilesToInbox(entry: ClipEntry): Boolean {
+        val paths = entry.files.mapNotNull { it.path }
+        if (paths.isEmpty()) return false
+        return ipc.transferStartDownload(entry.originDevice, paths, INBOX_DIR).isSuccess
+    }
+
     companion object {
         /** current 页签字面(daemon clipboard.list tab 臂)。 */
         private const val TAB_CURRENT = "current"
@@ -363,5 +402,7 @@ class ClipboardViewModel(
         private const val HIST_PAGE_LIMIT = 50L
         /** 历史搜索去抖(尾沿,PC SEARCH_DEBOUNCE_MS 同值)。 */
         private const val HIST_Q_DEBOUNCE_MS = 300L
+        /** 收件箱哨兵(repo MtdssRepository.INBOX_DIR 单源直读)。 */
+        private val INBOX_DIR = com.mtdss.android.data.MtdssRepository.INBOX_DIR
     }
 }

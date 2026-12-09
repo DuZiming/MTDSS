@@ -2,6 +2,7 @@ package com.mtdss.android.ui.clipboard
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,13 +21,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mtdss.android.clipboard.ClipActions
 import com.mtdss.android.clipboard.ClipEntry
+import com.mtdss.android.clipboard.ClipFile
 import com.mtdss.android.clipboard.ClipKind
 import com.mtdss.android.clipboard.clipSubtitle
 import com.mtdss.android.clipboard.relTime
@@ -41,7 +45,8 @@ import com.mtdss.android.ui.common.VectorGlyph
  *   spec §13.4 终端标志色板 verbatim,PC deviceColorMap 同算法)+ 裸 id
  *   回退(快照缺该设备 → 中性点色/裸 id,PC 同口径);
  * - [ClipCardFace]:设备行(点色/名/相对时间)+ kind chip + 副题 + 正文
- *   三分支(文字 6 行预览 / 文件摘要+四缩略格 / 位图居中 contain);
+ *   三分支(文字 6 行预览 / 文件摘要+四缩略真图 / 位图居中 contain)+
+ *   主钮行(Task 6,矩阵 = clipboard.ClipActions 纯决策);
  * - 下层 ghost 卡面不在本件(Task 4 裁定:非顶卡 = 纯表面轮廓无内容零取数,
  *   与 PC R4n 同)。
  *
@@ -92,7 +97,8 @@ private val ChipShape = RoundedCornerShape(9.dp)
 
 /**
  * 卡面(顶卡独占;[entry] 一张卡,[deviceName]/[dotColor] = origin_device
- * 投影产物,[ipc] = 取图缝(位图正文经共享 [rememberThumb],#T4c)。
+ * 投影产物,[ipc] = 取图缝(位图正文/文件缩略经共享 [rememberThumb],#T4c),
+ * [actions] = 卡片动作收口(主钮行宿主,Task 6)。
  */
 @Composable
 internal fun ClipCardFace(
@@ -101,6 +107,7 @@ internal fun ClipCardFace(
     deviceName: String,
     dotColor: Color,
     ipc: IpcClient,
+    actions: ClipActionHub,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -154,9 +161,77 @@ internal fun ClipCardFace(
         // 正文三分支(spec §2.1)
         when (entry.kind) {
             is ClipKind.Text -> TextFace(entry, Modifier.weight(1f))
-            is ClipKind.Files -> FilesFace(entry, Modifier.weight(1f))
+            is ClipKind.Files -> FilesFace(ipc, entry, Modifier.weight(1f))
             ClipKind.Image -> ImageFace(ipc, entry.id, Modifier.weight(1f))
         }
+        // 主钮行(Task 6;可见可及面——顶卡点按 = 首钮快捷,不替代本行)
+        ClipButtonRow(entry, actions)
+    }
+}
+
+/**
+ * 主钮行(矩阵决策 [ClipActions.mainButtons] 直投影;首钮 = 主色实底主面,
+ * 点按快捷同源):文字 [确定] / 位图 [复制,保存] / 文件 [保存]。在途
+ * ([ClipActionHub.busy])全钮禁用,新点按在收口处吞。
+ */
+@Composable
+private fun ClipButtonRow(entry: ClipEntry, actions: ClipActionHub) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ClipActions.mainButtons(entry.kind, canCopyImage = true).forEachIndexed { i, b ->
+            ClipPillButton(
+                label = b.label,
+                filled = i == 0,
+                enabled = !actions.busy,
+                modifier = Modifier.weight(1f),
+                onClick = { actions.dispatch(entry, b) },
+            )
+        }
+    }
+}
+
+/**
+ * 胶囊动作钮(Task 6;页内 chip 胶囊同炉:全圆角 + surfaceContainer 底,
+ * 首钮主色实底;禁用降透明,LoginScreen PrimaryButton 同款)。历史展开行
+ * 复制/设为最新 同钮复用。
+ */
+@Composable
+internal fun ClipPillButton(
+    label: String,
+    filled: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier
+            .clip(shape)
+            .background(
+                when {
+                    filled && enabled -> MaterialTheme.colorScheme.primary
+                    filled -> MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                    else -> MaterialTheme.colorScheme.surfaceContainer
+                },
+                shape,
+            )
+            .clickable(onClickLabel = label, enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = when {
+                filled -> MaterialTheme.colorScheme.onPrimary
+                enabled -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 
@@ -184,45 +259,74 @@ private fun TextFace(entry: ClipEntry, modifier: Modifier = Modifier) {
     }
 }
 
-/** 文件正文:摘要由 chip 行副题承担;四缩略格 = 前 4 个成员(格 = 类型字形 + 名)。 */
+/** 文件正文:摘要由 chip 行副题承担;四缩略格 = 前 4 个成员(真缩略经
+ *  共享 [rememberThumb] 取图,#T4c 缓存去重;缩略缺席/失败 = 类型字形兜底,
+ *  历史页 ThumbCell 同构)。 */
 @Composable
-private fun FilesFace(entry: ClipEntry, modifier: Modifier = Modifier) {
+private fun FilesFace(
+    ipc: IpcClient,
+    entry: ClipEntry,
+    modifier: Modifier = Modifier,
+) {
     Row(
         modifier,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        entry.files.take(4).forEach { f ->
-            Column(
-                Modifier.weight(1f),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f)
-                        .background(MaterialTheme.colorScheme.surfaceContainer, ChipShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    VectorGlyph(
-                        if (f.isDir) AppIcons.fileDir else AppIcons.fileDoc,
-                        18.dp,
-                        if (f.isDir) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
-                Text(
-                    f.name,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 10.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+        entry.files.take(4).forEachIndexed { i, f ->
+            FileThumbCell(ipc, entry.id, i, f, Modifier.weight(1f))
+        }
+    }
+}
+
+/** 文件缩略格(缩略下标 = 成员位次,daemon thumbs 逐成员序同前;真图
+ *  Crop 满格,字形兜底分目录/文档两形)。 */
+@Composable
+private fun FileThumbCell(
+    ipc: IpcClient,
+    id: String,
+    index: Int,
+    file: ClipFile,
+    modifier: Modifier = Modifier,
+) {
+    val bitmap = rememberThumb(ipc, id, index)
+    Column(
+        modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .background(MaterialTheme.colorScheme.surfaceContainer, ChipShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = file.name,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            } else {
+                VectorGlyph(
+                    if (file.isDir) AppIcons.fileDir else AppIcons.fileDoc,
+                    18.dp,
+                    if (file.isDir) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
             }
         }
+        Text(
+            file.name,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 10.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mtdss.android.clipboard.ClipButton
 import com.mtdss.android.clipboard.ClipEntry
 import com.mtdss.android.clipboard.ClipFile
 import com.mtdss.android.clipboard.ClipKind
@@ -83,7 +84,10 @@ import kotlinx.coroutines.launch
  *   居中渲染(thumbs[0],限高 contain);
  * - 左滑删除(SwipeToDismissBox 确认直达):clipDelete 成功本地摘行 +
  *   toast「已删除」;失败 toast「删除失败」+ 滑回原位保行(PC 无确认框
- *   同裁;回执失败可见)。
+ *   同裁;回执失败可见);
+ * - 行动动作钮(Task 6):展开行 文字/位图「复制」+ 全行「设为最新」
+ *   (hub 单槽在途即禁;成功 toast「剪切板已更新」+ 收起展开 + 回顶,
+ *   PC onMakeNewest 同构)。
  *
  * 归属设备恒显 origin_device(R4r);点名/点色 = devices 快照投影,缺该
  * 设备回退裸 id/中性点色(当前页同口径)。空态三词:暂无历史条目 /
@@ -135,13 +139,15 @@ private const val LOAD_MORE_TAIL = 2
 
 /**
  * 历史页(壳内剪切板页「历史」签调用;[vm]/[state] 由屏面持有,
- * [ipc] = 展开行全文/缩略图取数缝)。
+ * [ipc] = 展开行全文/缩略图取数缝,[actions] = 卡片动作收口——展开行
+ * 复制/设为最新(Task 6)同走 hub 单槽)。
  */
 @Composable
 internal fun ClipHistoryPage(
     vm: ClipboardViewModel,
     state: ClipboardViewModel.ClipUi,
     ipc: IpcClient,
+    actions: ClipActionHub,
     modifier: Modifier = Modifier,
 ) {
     // 惰性装载(进页一次;PC 页面挂载装载同构)
@@ -182,7 +188,7 @@ internal fun ClipHistoryPage(
             state.histLoading && state.histEntries.isEmpty() ->
                 CenterFace("加载中…", Modifier.weight(1f))
             state.histGroups.isEmpty() -> HistEmptyFace(state, Modifier.weight(1f))
-            else -> HistList(vm, state, ipc, nameById, hexById, listState, Modifier.weight(1f))
+            else -> HistList(vm, state, ipc, actions, nameById, hexById, listState, Modifier.weight(1f))
         }
     }
 }
@@ -261,6 +267,7 @@ private fun HistList(
     vm: ClipboardViewModel,
     state: ClipboardViewModel.ClipUi,
     ipc: IpcClient,
+    actions: ClipActionHub,
     nameById: Map<String, String>,
     hexById: Map<String, String>,
     listState: androidx.compose.foundation.lazy.LazyListState,
@@ -268,6 +275,15 @@ private fun HistList(
 ) {
     // 展开单行互斥(页面态,saveable 旋转不丢;PC expandedId 同构)
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
+    // 设为最新收口(Task 6):hub 单槽在途防重发;成功 = 回顶(PC
+    // onMakeNewest 整单重拉后 scrollTo top 同构)+ onSettled(HistRow 收起)
+    val settleScope = rememberCoroutineScope()
+    fun onMakeNewest(entry: ClipEntry, onSettled: (Boolean) -> Unit) {
+        actions.makeNewest(entry) { ok ->
+            if (ok) settleScope.launch { listState.scrollToItem(0) }
+            onSettled(ok)
+        }
+    }
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxWidth(),
@@ -292,11 +308,13 @@ private fun HistList(
                     entry = e,
                     now = state.histNow,
                     ipc = ipc,
+                    actions = actions,
                     deviceName = nameById[e.originDevice] ?: e.originDevice,
                     dotColor = hexById[e.originDevice]?.let { hexColor(it) }
                         ?: MaterialTheme.colorScheme.onSurfaceVariant,
                     expanded = expandedId == e.id,
                     onToggle = { id -> expandedId = if (expandedId == id) null else id },
+                    onMakeNewest = ::onMakeNewest,
                 )
             }
         }
@@ -336,8 +354,10 @@ private fun kindGlyph(kind: ClipKind): ImageVector = when (kind) {
 /**
  * 历史行:左滑删除底(SwipeToDismissBox,确认直达)+ 收起面(kind 字形 +
  * 一行摘要 + 设备点名 + 相对时间)/ 展开面(surfaceContainerHigh 身:
- * 元行 clipSubtitle + kind 三分支)。删除成功行随本地摘行离场;失败 toast
- * + reset() 滑回(保行,裁定)。删除在途本行拒新滑(VM 单槽再拦一道)。
+ * 元行 clipSubtitle + kind 三分支 + 行动动作钮——文字/位图行「复制」+
+ * 全行「设为最新」,Task 6 deferral 归还,ClipPillButton 胶囊复用)。
+ * 删除成功行随本地摘行离场;失败 toast + reset() 滑回(保行,裁定)。
+ * 删除在途本行拒新滑(VM 单槽再拦一道)。
  */
 @Composable
 private fun HistRow(
@@ -345,10 +365,12 @@ private fun HistRow(
     entry: ClipEntry,
     now: Long,
     ipc: IpcClient,
+    actions: ClipActionHub,
     deviceName: String,
     dotColor: Color,
     expanded: Boolean,
     onToggle: (String) -> Unit,
+    onMakeNewest: (ClipEntry, (Boolean) -> Unit) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -457,6 +479,43 @@ private fun HistRow(
                         is ClipKind.Text -> TextFullBody(entry, ipc)
                         is ClipKind.Files -> FilesBody(entry, ipc)
                         ClipKind.Image -> ImageBody(entry, ipc)
+                    }
+                    // 行动动作钮(Task 6;PC HistoryPage icon-only 双钮同义,
+                    // 移动端胶囊词面):文字/位图行「复制」(文件行无——手机
+                    // 无文件剪贴板,spec §4 口径)+ 全行「设为最新」。在途
+                    // 全钮禁用(hub 单槽);成功收起展开+回顶(HistList 收口)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        when (entry.kind) {
+                            is ClipKind.Text -> ClipPillButton(
+                                label = "复制",
+                                filled = false,
+                                enabled = !actions.busy,
+                                modifier = Modifier.weight(1f),
+                                onClick = { actions.copyText(entry) },
+                            )
+                            ClipKind.Image -> ClipPillButton(
+                                label = "复制",
+                                filled = false,
+                                enabled = !actions.busy,
+                                modifier = Modifier.weight(1f),
+                                onClick = { actions.dispatch(entry, ClipButton.COPY_IMAGE) },
+                            )
+                            is ClipKind.Files -> Unit
+                        }
+                        ClipPillButton(
+                            label = "设为最新",
+                            filled = false,
+                            enabled = !actions.busy,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                onMakeNewest(entry) { ok ->
+                                    if (ok && expanded) onToggle(entry.id) // 收起展开(PC 同构)
+                                }
+                            },
+                        )
                     }
                 }
             }
