@@ -123,6 +123,35 @@ class BallPosStore(context: Context) {
     }
 }
 
+/**
+ * 悬浮球显隐单源(终审修复波 Finding 1「球关锁死」修复):壳
+ * (AppTabView 喂 [FloatingToolBall])/ 主设置页(SettingsScreen 开关行)/
+ * 剪切板页 ⚙ 面(ClipSettingsSheet 开关行)三面共写**同一快照态**
+ * ([enabled])并同落 [BallPosStore.ENABLED_KEY] 档——任一面翻转其余面
+ * 即时同视。此前球关后唯一重开入口在剪切板页内(而剪切板页入口恰是球
+ * 本身),主设置页补位 = 特性不再不可达(免清数据恢复)。
+ *
+ * 快照 = 组合期单源(进程级 object,Compose 快照态);档 = 持久权威:
+ * 壳挂载时 [load] 自档回填一次(旋转/进程恢复读档不丢);写路径 [set]
+ * 先翻快照后落档(saveEnabled 静默降级,[BallPosStore] 纪律同)。
+ */
+object BallEnabledState {
+
+    /** 显隐快照(Compose 快照态;读面订阅,翻转即重组)。 */
+    val enabled = mutableStateOf(true)
+
+    /** 档值回填快照(壳挂载时一次;读失败 = 缺省 true,BallPosStore 同口径)。 */
+    fun load(store: BallPosStore) {
+        enabled.value = store.loadEnabled()
+    }
+
+    /** 三面统一写口:翻快照 + 落档(先态后档,读面零间隙)。 */
+    fun set(store: BallPosStore, value: Boolean) {
+        enabled.value = value
+        store.saveEnabled(value)
+    }
+}
+
 /** 毛玻璃 API 门(与 SynshuBars 同裁定:API 31+ 半透明,<31 退化不透明底)。 */
 private val GlassCapable: Boolean
     get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S

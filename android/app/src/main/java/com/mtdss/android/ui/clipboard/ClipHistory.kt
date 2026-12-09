@@ -130,6 +130,13 @@ internal object FullTextLoader {
         }
         return text
     }
+
+    /**
+     * 清缓存(终审修复波 Finding 4;AppNav 登录态分支 onDispose 落点):
+     * 上会话的全文缓存不带入新会话——同 id 文字条目跨会话仍同文,清表是
+     * 会话边界卫生(容量复位 + 不持旧会话取数物),防长期驻留无界会话物。
+     */
+    fun clear() = synchronized(cache) { cache.clear() }
 }
 
 // ── 页面 ────────────────────────────────────────────────────────────────────

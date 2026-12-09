@@ -28,6 +28,7 @@ import com.mtdss.android.Graph
 import com.mtdss.android.clipboard.CaptureGate
 import com.mtdss.android.clipboard.ForegroundCapture
 import com.mtdss.android.ipc.ConnState
+import com.mtdss.android.ui.clipboard.FullTextLoader
 import com.mtdss.android.ui.login.ApprovalSheetHost
 import com.mtdss.android.ui.login.LoginScreen
 import com.mtdss.android.ui.tabs.AppTabView
@@ -121,8 +122,11 @@ private fun ConnectingSplash(conn: ConnState) {
  * 旋转重建重挂的重捕由引擎侧同 id 折叠吸收(幂等,不翻 last_copied)。
  *
  * Task 8:实例改挂 [Graph.clipCapture](app 级单例上提,同步写回读其前台
- * 旗);摘除时顺手清 echo 表——登出/被移出即「登录态分支退出」,旧会话的
- * 写回 echo 不残留误杀新会话捕获(CaptureGate.clearEchoes 评审裁定落点)。
+ * 旗);摘除时顺手清会话级本地记忆——登出/被移出即「登录态分支退出」,
+ * 写回 echo 表(CaptureGate.clearEchoes)+ 捕获幂等闸 lastId(capture
+ * .reset)+ 写回空转记忆(syncWriteBack.reset)+ 全文缓存(FullTextLoader
+ * .clear)四份旧会话态一并清,不残留误杀/误跳新会话(终审修复波 Finding
+ * 2/3/4 三清同位落点)。
  */
 @Composable
 private fun ForegroundCaptureHost(graph: Graph) {
@@ -139,7 +143,14 @@ private fun ForegroundCaptureHost(graph: Graph) {
         }
         onDispose {
             owner?.removeObserver(capture)
+            // 登出三清(终审修复波 Finding 2/3/4,与既有 echo 清表同位):
+            // 捕获幂等闸 lastId(capture.reset)/ 写回空转记忆(syncWriteBack
+            // .reset)/ 展开行全文缓存(FullTextLoader.clear)——三份旧会话
+            // 本地记忆均不带入新会话。
+            capture.reset()
+            graph.syncWriteBack.reset()
             CaptureGate.clearEchoes()
+            FullTextLoader.clear()
         }
     }
 }

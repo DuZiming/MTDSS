@@ -66,15 +66,21 @@ object ClipboardWriter {
      *
      * 破损字节先经 BitmapFactory 校验(解码不出 = 拒写,粘出端白图不如
      * 写前失败);过龄临时文件顺手清扫(目录自净,预览屏 cache 面 同款)。
+     *
+     * 线程两段(终审修复波 Finding 5):IO 段 = 解码校验 + 临时文件 +
+     * URI + ClipData 组装(纯数据面,[Dispatchers.IO]);**setPrimaryClip
+     * 归 Main**(ClipboardManager 主线程亲和,[writeText] 同口径——原实现
+     * 整段裹 IO 含落板,系统服务调用离主线程)。IO 段失败 = null 即 false
+     * 返回,不落板。
      */
-    suspend fun writeImage(context: Context, jpeg: ByteArray): Boolean =
-        withContext(Dispatchers.IO) {
+    suspend fun writeImage(context: Context, jpeg: ByteArray): Boolean {
+        val clip: ClipData? = withContext(Dispatchers.IO) {
             try {
                 if (android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) == null) {
-                    return@withContext false
+                    return@withContext null
                 }
                 val dir = File(context.cacheDir, CLIP_SHARE_DIR)
-                if (!dir.exists() && !dir.mkdirs()) return@withContext false
+                if (!dir.exists() && !dir.mkdirs()) return@withContext null
                 pruneStale(dir)
                 val file = File(dir, "clip_${System.currentTimeMillis()}.jpg")
                 file.writeBytes(jpeg)
@@ -83,14 +89,19 @@ object ClipboardWriter {
                     context.packageName + FILEPROVIDER_SUFFIX,
                     file,
                 )
-                clipboard(context).setPrimaryClip(
-                    ClipData.newUri(context.contentResolver, CLIP_LABEL, uri),
-                )
-                true
+                ClipData.newUri(context.contentResolver, CLIP_LABEL, uri)
             } catch (t: Throwable) {
-                false
+                null
             }
         }
+        val data = clip ?: return false
+        return try {
+            clipboard(context).setPrimaryClip(data)
+            true
+        } catch (t: Throwable) {
+            false
+        }
+    }
 
     /**
      * 位图落相册(MediaStore Images 插入,spec §2.1:RELATIVE_PATH =

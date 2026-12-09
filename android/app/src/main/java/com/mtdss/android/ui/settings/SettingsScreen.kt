@@ -64,6 +64,8 @@ import com.mtdss.android.ui.profile.ProfileNavBar
 import com.mtdss.android.ui.theme.SynshuColors
 import com.mtdss.android.ui.theme.SynshuColorsDark
 import com.mtdss.android.ui.theme.SynshuSemantic
+import com.mtdss.android.ui.tools.BallEnabledState
+import com.mtdss.android.ui.tools.BallPosStore
 
 /**
  * 设置页(V3-4 spec §3-8 分组卡;iOS SettingsView.swift 词面逐字 + 视觉稿
@@ -127,6 +129,9 @@ fun SettingsScreen(graph: Graph, onBack: () -> Unit) {
     // 授予后对端 ≤30s 内见 /照片图库(引擎桥级负缓存 TTL,冒烟接受项);
     // 系统设置撤销后开关态不动、根自动隐藏(权限即数据面,fail-closed)。
     val context = LocalContext.current
+    // 悬浮球显隐档(终审修复波 Finding 1):与剪切板 ⚙ 面/壳同档同源
+    // (BallEnabledState 快照 + BallPosStore "tools" 档),行态读快照零本地态。
+    val ballStore = remember { BallPosStore(context) }
     var showPhotoDenied by rememberSaveable { mutableStateOf(false) }
     val photoPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -214,6 +219,17 @@ fun SettingsScreen(graph: Graph, onBack: () -> Unit) {
                         }
                     },
                     toggleLabel = "photo-share-toggle",
+                )
+                // 悬浮球显隐(终审修复波 Finding 1「球关锁死」):与剪切板页
+                // ⚙ 面同键同态(BallEnabledState 单源 + BallPosStore
+                // ENABLED_KEY 档)——球关后本行恒可重开,特性不再不可达。
+                Hairline(leadingInset = 16.dp)
+                ToggleRow(
+                    label = "悬浮球",
+                    sub = "屏幕边缘的剪切板工具入口",
+                    checked = BallEnabledState.enabled.value,
+                    onToggle = { next -> BallEnabledState.set(ballStore, next) },
+                    toggleLabel = "floating-ball-toggle",
                 )
                 // 改名生效面注脚(iOS 脚注逐字)
                 Text(

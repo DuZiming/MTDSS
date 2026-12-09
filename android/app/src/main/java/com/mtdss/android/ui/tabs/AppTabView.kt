@@ -45,6 +45,7 @@ import com.mtdss.android.ui.profile.ProfileScreen
 import com.mtdss.android.ui.tasks.TasksScreen
 import com.mtdss.android.ui.theme.SynshuColors
 import com.mtdss.android.ui.theme.SynshuSemantic
+import com.mtdss.android.ui.tools.BallEnabledState
 import com.mtdss.android.ui.tools.BallPosStore
 import com.mtdss.android.ui.tools.FloatingToolBall
 import com.mtdss.android.ui.tools.ToolSpec
@@ -128,12 +129,15 @@ fun AppTabView(
     // 页挂载期间恒最后组局 = 恒最优先,关页即随页卸载,零残缝)。
     var clipOpen by rememberSaveable { mutableStateOf(false) }
 
-    // 悬浮球显隐(V4-2m T8 设置面接线):持久档读初值(saveEnabled 随翻即
-    // 落,档即权威,plain remember 重建回档读不丢);开关面在剪切板页 ⚙
-    // 设置面(状态经参数下传,翻转回调上提回壳喂 FloatingToolBall)。
+    // 悬浮球显隐(V4-2m T8;终审修复波 Finding 1 改单源):三面(壳
+    // FloatingToolBall / 主设置页 SettingsScreen 行 / 剪切板 ⚙ 面)共写
+    // BallEnabledState 同一快照态 + 同落 BallPosStore.ENABLED_KEY 档。壳
+    // 挂载自档回填一次(旋转/进程恢复读档不丢),此后读写皆走单源——任
+    // 一面翻转壳随重组收敛(球关不再锁死,主设置页恒可重开)。
     val ballContext = LocalContext.current
     val ballStore = remember { BallPosStore(ballContext) }
-    var ballEnabled by remember { mutableStateOf(ballStore.loadEnabled()) }
+    remember(ballStore) { BallEnabledState.load(ballStore) }
+    val ballEnabled = BallEnabledState.enabled.value
 
     val bootError = bootErrorText(engine)
     val reconnecting = bootError == null &&
@@ -250,8 +254,9 @@ fun AppTabView(
                 onClose = { clipOpen = false },
                 ballEnabled = ballEnabled,
                 onBallEnabledChange = { next ->
-                    ballEnabled = next
-                    ballStore.saveEnabled(next)
+                    // 终审修复波 Finding 1:写显隐单源(快照 + 档同落),
+                    // 主设置页与 ⚙ 面同一写口,壳随快照翻转重组收敛。
+                    BallEnabledState.set(ballStore, next)
                 },
             )
         }

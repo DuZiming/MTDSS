@@ -140,6 +140,16 @@ class ForegroundCapture(
     /** 前台旗读取(SyncWriteBack 决策入参缝;Activity ≥RESUMED 语义)。 */
     fun isForeground(): Boolean = foreground
 
+    /**
+     * 会话级清(终审修复波 Finding 3;AppNav 登录态分支 onDispose 落点,
+     * 与 CaptureGate.clearEchoes 同位):lastId 复位——旧会话的本地幂等闸
+     * 记忆不带入新会话,重登录后同文首次前台读板不被误拦(此前 lastId 跨
+     * 登出存活,同内容在新会话的首捕被静默吞)。
+     */
+    fun reset() {
+        lastId = null
+    }
+
     override fun onResume(owner: LifecycleOwner) {
         foreground = true
         readOnce()

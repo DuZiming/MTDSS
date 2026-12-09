@@ -38,6 +38,13 @@ object SyncToSystem {
     /** 决策结果(执行端按臂分派)。 */
     sealed interface Action {
 
+        /**
+         * 「写板」类动作判定(WriteText/WriteImage;终审修复波空转闸
+         * [WriteBackGate.shouldSkip] 的受闸面——ToastOnly/None 不受闸)。
+         */
+        val isWrite: Boolean
+            get() = this is WriteText || this is WriteImage
+
         /** 写文字([text] = 入板文本,列表页条目为预览值,全文补取归执行端)。 */
         data class WriteText(val text: String) : Action
 
@@ -77,6 +84,39 @@ object SyncToSystem {
     }
 }
 
+/**
+ * 写回空转闸(终审修复波 Finding 2,纯 JVM 面;宿主 WriteBackGateTest 直驱):
+ * 同 id 条目的重复事件(引擎 clipboard_changed 对账期回灌/前台捕获入库回推
+ * 等同内容重推)若已在上一轮**成功写入**系统剪贴板,则本轮跳过——不重发
+ * setPrimaryClip、不弹降级 toast、无需重挂 echo(内容未变,前台读回仍命中
+ * 旧 echo 表)。受闸面 = 「写」类动作([SyncToSystem.Action.isWrite]);
+ * ToastOnly(文件指路)无写板记忆语义,同 id 照常提示。
+ *
+ * 记忆只在成功写入时落([noteWritten],失败不记 = 下一轮自然重试);
+ * [reset] = 会话级清(登出 AppNav onDispose + 开关翻关 onSyncSetApplied
+ * 两落点),防陈旧记忆误跳新会话同 id 条目。
+ */
+class WriteBackGate {
+
+    /** 最近成功写入的条目 id(null = 本会话尚无写入;@Volatile 跨线程可见)。 */
+    @Volatile
+    private var lastWrittenId: String? = null
+
+    /** 空转判定(true = 本轮静默跳过,无写无 toast 无 echo)。 */
+    fun shouldSkip(id: String, action: SyncToSystem.Action): Boolean =
+        id == lastWrittenId && action.isWrite
+
+    /** 成功写入后记档(下一轮同 id 即命中空转闸)。 */
+    fun noteWritten(id: String) {
+        lastWrittenId = id
+    }
+
+    /** 会话级清(登出/开关翻关;旧记忆不跨会话/不跨开关窗存活)。 */
+    fun reset() {
+        lastWrittenId = null
+    }
+}
+
 // ── 平台接线面(lifecycle/IPC/toast;android 面无 JVM 单测,决策已被矩阵钉死)──
 
 /**
@@ -92,6 +132,8 @@ object SyncToSystem {
  *   noteEcho;失败 toast [SyncToSystem.TOAST_IMAGE_DEGRADED](尽力降级,
  *   条目已在册不重试风暴);
  * - ToastOnly:toast 透传(Main);None:零动作。
+ * - 空转闸(终审修复波):同 id 条目已在本会话成功写入过([WriteBackGate])
+ *   的重复「写」事件静默跳过(无写/toast/echo);记忆随登出/开关翻关清。
  *
  * 去抖 latest-wins:突发多事件取消旧在飞拉取,只写最终最新(单 Job 取消
  * 模式,控制器裁定);开关缓存 = clipSyncGet 读一次(启动)+ 设置面回填
@@ -120,6 +162,9 @@ class SyncWriteBack(
     @Volatile
     private var syncEnabledCache: Boolean? = null
 
+    /** 写回空转闸(终审修复波 Finding 2;同 id 成功写入过的重复事件静默跳过)。 */
+    private val gate = WriteBackGate()
+
     /** 在飞拉取(latest-wins 闸;新事件取消旧 Job)。 */
     private var job: Job? = null
 
@@ -145,10 +190,21 @@ class SyncWriteBack(
 
     /**
      * 设置面翻转成功后的缓存回填(权威值已落 daemon settings,缓存直写——
-     * 「toggle change 即知」,不等下一轮事件现读)。
+     * 「toggle change 即知」,不等下一轮事件现读);翻关 = 写回记忆一并清
+     * (终审修复波:关窗内不残留已写 id,重开不误跳)。
      */
     fun onSyncSetApplied(enabled: Boolean) {
         syncEnabledCache = enabled
+        if (!enabled) gate.reset()
+    }
+
+    /**
+     * 会话级清(终审修复波;AppNav 登录态分支 onDispose 落点,与
+     * CaptureGate.clearEchoes 同位):写回记忆清——旧会话已写 id 不带入新
+     * 会话,重登录后同 id 条目(同内容)应能重新写板。
+     */
+    fun reset() {
+        gate.reset()
     }
 
     /** 事件入闸(latest-wins:取消旧在飞,新 Job 拉取执行)。 */
@@ -168,6 +224,10 @@ class SyncWriteBack(
             .getOrNull()?.entries?.firstOrNull() ?: return
         when (val action = SyncToSystem.apply(entry, foreground(), CAN_COPY_IMAGE)) {
             is SyncToSystem.Action.WriteText -> {
+                // 空转闸(终审修复波 Finding 2):同 id 已成功写入过的重复
+                // 事件静默跳过——无写、无 toast、无 echo 重挂(前台读回仍
+                // 命中旧 echo,无自捕回环面)
+                if (gate.shouldSkip(entry.id, action)) return
                 val text = if (entry.textTruncated) {
                     ipc().clipGet(entry.id).getOrNull() ?: action.text
                 } else {
@@ -177,6 +237,7 @@ class SyncWriteBack(
                     ClipboardWriter.writeText(context, text)
                 }
                 if (ok) {
+                    gate.noteWritten(entry.id) // 空转闸记档(下一轮同 id 跳过)
                     CaptureGate.noteEcho(entry.id) // echo 抑制(spec §3,防自捕回环)
                     Log.i(TAG, "同步写回文字 ${text.length} 字")
                 } else {
@@ -185,9 +246,12 @@ class SyncWriteBack(
             }
 
             SyncToSystem.Action.WriteImage -> {
+                // 空转闸(同上;位图重复事件同内容不重写不重弹降级 toast)
+                if (gate.shouldSkip(entry.id, action)) return
                 val bytes = ipc().clipThumb(entry.id, 0).getOrNull()
                 val ok = bytes != null && ClipboardWriter.writeImage(context, bytes)
                 if (ok) {
+                    gate.noteWritten(entry.id)
                     CaptureGate.noteEcho(entry.id)
                     Log.i(TAG, "同步写回位图")
                 } else {
