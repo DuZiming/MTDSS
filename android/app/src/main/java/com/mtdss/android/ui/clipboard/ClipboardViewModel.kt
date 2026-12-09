@@ -8,12 +8,15 @@ import com.mtdss.android.clipboard.filterByKind
 import com.mtdss.android.clipboard.groupByDay
 import com.mtdss.android.ipc.DirectoryDevice
 import com.mtdss.android.ipc.IpcClient
+import com.mtdss.android.ipc.MtdssEvent
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -49,10 +52,21 @@ import kotlinx.coroutines.launch
  * 重拉)/文件卡保存 saveFilesToInbox(transfer.start download 落收件箱,
  * 发起即回,进度归传输列表);平台写入面(ClipboardWriter)与 toast 反馈
  * 归 UI 层动作收口(ClipActionHub),VM 零 android 依赖不变。
+ *
+ * 实时刷新(Task 8,spec §4 折入裁定):[clipChanged] 事件流去抖(latest
+ * -wins)后当前页 + 历史页整单重拉(他端/本机变更秒级跟线,PC CurrentPage
+ * 同语义)。VM 生命周期 = 屏面(scope 随 ClipboardScreen 离场即撤,订阅随
+ * 之消亡)——「仅页开时刷新」由生命周期天然成立,零额外门;历史未启动时
+ * 不打扰惰性装载闸(histStarted 闸照走)。
  */
 class ClipboardViewModel(
     private val ipc: IpcClient,
     private val scope: CoroutineScope,
+    /** clipboard_changed 事件流(hub.clipboardChanged 分接;缺省空流 =
+     *  不订阅——既有 JVM 单测缺省构造不受事件面影响)。 */
+    clipChanged: Flow<MtdssEvent.ClipboardChanged> = emptyFlow(),
+    /** 实时刷新去抖(尾沿;参数化保留纯面可测性,缺省同 PC 500ms)。 */
+    private val liveDebounceMs: Long = LIVE_REFRESH_DEBOUNCE_MS,
 ) {
 
     /**
@@ -139,6 +153,17 @@ class ClipboardViewModel(
                         _state.value = _state.value.copy(histQ = q)
                         histReload()
                     }
+                }
+        }
+        // 实时刷新(Task 8):clipboard_changed 尾沿去抖 → 两页整单重拉。
+        // 事件无载荷消费需求(ids 集),恒整拉(重拉是既有幂等路径,过期回
+        // 应闸/装载闸各页自理)。
+        scope.launch {
+            clipChanged
+                .debounce(liveDebounceMs)
+                .collect {
+                    reload()
+                    if (histStarted) histReload()
                 }
         }
     }
@@ -402,6 +427,8 @@ class ClipboardViewModel(
         private const val HIST_PAGE_LIMIT = 50L
         /** 历史搜索去抖(尾沿,PC SEARCH_DEBOUNCE_MS 同值)。 */
         private const val HIST_Q_DEBOUNCE_MS = 300L
+        /** 实时刷新去抖(尾沿;Task 8 折入裁定,PC clipboardwire 同值)。 */
+        internal const val LIVE_REFRESH_DEBOUNCE_MS = 500L
         /** 收件箱哨兵(repo MtdssRepository.INBOX_DIR 单源直读)。 */
         private val INBOX_DIR = com.mtdss.android.data.MtdssRepository.INBOX_DIR
     }

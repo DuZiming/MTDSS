@@ -80,10 +80,13 @@ import com.mtdss.android.ui.theme.SynshuColorsDark
 data class ToolSpec(val key: String, val glyph: ImageVector, val label: String)
 
 /**
- * 球位持久化(SharedPreferences "tools" 档单键 [BallGeometry.POS_KEY];与
- * "login"/"browse" 等既有档分立,BrowseViewModeStore 同构裁定:单值同步小
- * 读写,SharedPreferences 零额外依赖,不引 DataStore)。存取皆 runCatching
- * 静默降级(记忆缺位/损坏 = 缺省位,不炸面)。
+ * 球位持久化(SharedPreferences "tools" 档两键:[BallGeometry.POS_KEY] 球位
+ * + [ENABLED_KEY] 显隐;与 "login"/"browse" 等既有档分立,BrowseViewModeStore
+ * 同构裁定:单值同步小读写,SharedPreferences 零额外依赖,不引 DataStore)。
+ * 存取皆 runCatching 静默降级(记忆缺位/损坏 = 缺省位,不炸面)。
+ *
+ * 显隐键(V4-2m Task 8):剪切板页 ⚙ 设置面「悬浮球」开关落档,喂壳级
+ * enabled(FloatingToolBall 显隐单源);缺省 = 开(spec §1「设置里可关」)。
  */
 class BallPosStore(context: Context) {
     private val prefs =
@@ -102,9 +105,21 @@ class BallPosStore(context: Context) {
         }
     }
 
+    /** 显隐档(缺省 true);读失败同缺省。 */
+    fun loadEnabled(): Boolean =
+        runCatching { prefs.getBoolean(ENABLED_KEY, true) }.getOrDefault(true)
+
+    /** 显隐落档(写失败静默,显隐记忆只是降级面)。 */
+    fun saveEnabled(enabled: Boolean) {
+        runCatching { prefs.edit().putBoolean(ENABLED_KEY, enabled).apply() }
+    }
+
     companion object {
         /** SharedPreferences 档名(与 "login"/"browse" 等既有档分立)。 */
         const val PREFS_FILE = "tools"
+
+        /** 显隐开关键(Task 8 设置面写;球位 POS_KEY 同档分键)。 */
+        const val ENABLED_KEY = "tools_ball_enabled"
     }
 }
 

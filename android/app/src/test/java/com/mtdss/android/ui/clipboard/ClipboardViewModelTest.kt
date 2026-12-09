@@ -2,17 +2,22 @@ package com.mtdss.android.ui.clipboard
 
 import com.mtdss.android.clipboard.HistFilter
 import com.mtdss.android.ipc.JVal
+import com.mtdss.android.ipc.MtdssEvent
 import com.mtdss.android.ipc.asLong
 import com.mtdss.android.ipc.asString
 import com.mtdss.android.ipc.opt
 import com.mtdss.android.test.TestEnv
 import com.mtdss.android.test.TestKit
 import com.mtdss.android.test.TestKit.awaitUntil
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 剪切板 VM JVM 单测(V4-2m Task 4;BrowseViewModelTest 同款 TestEnv 伪
@@ -207,7 +212,9 @@ class ClipboardViewModelTest {
      * 历史伪 daemon:devices 恒答;clipboard.list 按 tab 分岔——current 恒答
      * 单条占位([currentJson]),history 逐次取 [histPages] 队列尾(耗尽恒空窗
      * 同 total);历史请求的 q/offset 序列记入 [histQSeen]/[histOffsetsSeen]
-     * 字节级断言用。clipboard.delete 按 [deleteOk] 分岔。
+     * 字节级断言用。clipboard.delete 按 [deleteOk] 分岔;[deleteGate] 非 null
+     * 时回执扣住直至测试放行(删除在途单槽闸的确定性窗——内存管道回执快过
+     * 测试线程推进,单槽断言需扣回执,实时刷新 Task 8 起时序再被扰动后显钉)。
      */
     private fun histScript(
         e: TestEnv,
@@ -217,6 +224,7 @@ class ClipboardViewModelTest {
         histOffsetsSeen: MutableList<Long> = mutableListOf(),
         currentJson: String = entryA1,
         failHistAt: Set<Int> = emptySet(),
+        deleteGate: CountDownLatch? = null,
     ) {
         val queue = ArrayDeque(histPages)
         var histN = 0
@@ -245,12 +253,14 @@ class ClipboardViewModelTest {
                     }
                 }
 
-                "clipboard.delete" ->
+                "clipboard.delete" -> {
+                    deleteGate?.await(5, TimeUnit.SECONDS)
                     if (deleteOk) {
                         conn.sendLine("""{"id":$id,"result":{"ok":true}}""")
                     } else {
                         conn.sendLine("""{"id":$id,"error":{"code":-32000,"message":"删除失败注入"}}""")
                     }
+                }
 
                 else -> error("意外的请求: ${req.opt("method")}")
             }
@@ -437,7 +447,10 @@ class ClipboardViewModelTest {
     fun `历史删除 成功摘行 total减 失败保行`() = TestKit.runTest {
         val e = TestEnv()
         try {
-            histScript(e, listOf("$hT1,$hF1,$hI1" to 3L), deleteOk = true)
+            // 删除回执扣住:第一路删除的在途窗确定性(单槽闸断言;内存管道
+            // 回执快过测试线程,不扣则单槽断言随调度漂——时序钉面)
+            val deleteGate = CountDownLatch(1)
+            histScript(e, listOf("$hT1,$hF1,$hI1" to 3L), deleteOk = true, deleteGate = deleteGate)
             val vm = newVm(e)
             vm.histEnsureLoaded()
             awaitUntil { vm.state.value.histEntries.size == 3 }
@@ -450,6 +463,8 @@ class ClipboardViewModelTest {
             var gated: Pair<Boolean, Boolean>? = null
             vm.deleteHist("h-i1") { ok, att -> gated = ok to att }
             assertEquals(false to false, gated)
+            // 放行回执:第一路完成(busy 清)+ 摘行
+            deleteGate.countDown()
             awaitUntil { done1 != null }
             assertEquals(true, done1)
             assertEquals(true, attempted1)
@@ -466,6 +481,60 @@ class ClipboardViewModelTest {
             assertEquals(true, attempted2)
             assertEquals(listOf("h-t1", "h-i1"), vm.state.value.histEntries.map { it.id })
             assertEquals(2L, vm.state.value.histTotal)
+        } finally {
+            e.close()
+        }
+    }
+
+    // ── 实时刷新(Task 8;clipboard_changed → 去抖 → 两页整单重拉)────────────
+
+    /** clipboard.list 请求帧(current/history 全量,字节级断言用)。 */
+    private fun listReqs(e: TestEnv): List<JVal> = e.fake.connections[0].received
+        .map { JVal.parse(String(it, Charsets.UTF_8)) }
+        .filter { it.opt("method")!!.asString() == "clipboard.list" }
+
+    @Test
+    fun `实时刷新 事件去抖后当前页重拉 历史未启动不打扰 突发合并`() = TestKit.runTest {
+        val e = TestEnv()
+        try {
+            val changed = MutableSharedFlow<MtdssEvent.ClipboardChanged>(extraBufferCapacity = 16)
+            histScript(e, listOf("$hT1,$hF1,$hI1" to 3L))
+            val vm = ClipboardViewModel(e.ipc, e.scope, changed, liveDebounceMs = 20)
+            awaitUntil { vm.state.value.entries.size == 1 }
+            fun currentCount() = listReqs(e)
+                .count { it.opt("params")!!.opt("tab")!!.asString() == "current" }
+            // 初拉 = 1(current);历史未启动零 history 请求
+            assertEquals(1, currentCount())
+
+            // 单事件:去抖(20ms 短窗)后整单重拉 → current 2
+            changed.tryEmit(MtdssEvent.ClipboardChanged(listOf("h-t1")))
+            awaitUntil { currentCount() == 2 }
+            // 历史未启动:惰性装载闸不被事件打扰(零 history 请求)
+            assertTrue(listReqs(e).none { it.opt("params")!!.opt("tab")!!.asString() == "history" })
+
+            // 突发三连:去抖 latest-wins 合并 → 只补一刷(current 3 后不涨)
+            repeat(3) { changed.tryEmit(MtdssEvent.ClipboardChanged(listOf("x-$it"))) }
+            awaitUntil { currentCount() == 3 }
+            delay(120) // > 去抖短窗:若未合并,余事件早已各补一刷
+            assertEquals(3, currentCount())
+        } finally {
+            e.close()
+        }
+    }
+
+    @Test
+    fun `实时刷新 历史已启动随事件整单重拉`() = TestKit.runTest {
+        val e = TestEnv()
+        try {
+            val changed = MutableSharedFlow<MtdssEvent.ClipboardChanged>(extraBufferCapacity = 16)
+            histScript(e, listOf("$hT1,$hF1,$hI1" to 3L, "$hT1,$hF1" to 2L))
+            val vm = ClipboardViewModel(e.ipc, e.scope, changed, liveDebounceMs = 20)
+            vm.histEnsureLoaded()
+            awaitUntil { vm.state.value.histEntries.size == 3 }
+            // 事件 → 两页整单重拉(历史整拉 offset 0,页序随 daemon 降序)
+            changed.tryEmit(MtdssEvent.ClipboardChanged(listOf("h-f1")))
+            awaitUntil { vm.state.value.histEntries.size == 2 }
+            assertEquals(listOf("h-t1", "h-f1"), vm.state.value.histEntries.map { it.id })
         } finally {
             e.close()
         }

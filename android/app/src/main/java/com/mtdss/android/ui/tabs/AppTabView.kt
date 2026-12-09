@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.mtdss.android.Graph
 import com.mtdss.android.engine.MtdssEngine
@@ -44,6 +45,7 @@ import com.mtdss.android.ui.profile.ProfileScreen
 import com.mtdss.android.ui.tasks.TasksScreen
 import com.mtdss.android.ui.theme.SynshuColors
 import com.mtdss.android.ui.theme.SynshuSemantic
+import com.mtdss.android.ui.tools.BallPosStore
 import com.mtdss.android.ui.tools.FloatingToolBall
 import com.mtdss.android.ui.tools.ToolSpec
 
@@ -125,6 +127,13 @@ fun AppTabView(
     // 处理器会反超优先级,页开着按返回反而命中被遮屏的处理器;页内注册 =
     // 页挂载期间恒最后组局 = 恒最优先,关页即随页卸载,零残缝)。
     var clipOpen by rememberSaveable { mutableStateOf(false) }
+
+    // 悬浮球显隐(V4-2m T8 设置面接线):持久档读初值(saveEnabled 随翻即
+    // 落,档即权威,plain remember 重建回档读不丢);开关面在剪切板页 ⚙
+    // 设置面(状态经参数下传,翻转回调上提回壳喂 FloatingToolBall)。
+    val ballContext = LocalContext.current
+    val ballStore = remember { BallPosStore(ballContext) }
+    var ballEnabled by remember { mutableStateOf(ballStore.loadEnabled()) }
 
     val bootError = bootErrorText(engine)
     val reconnecting = bootError == null &&
@@ -233,18 +242,23 @@ fun AppTabView(
         }
         // 剪切板页(V4-2m T4):全屏壳内覆盖面,实体背景(surface)自盖 tab
         // 面;声明在横幅之后、悬浮球之前 = z 序 tab 面 < 横幅 < 剪切板页 <
-        // 悬浮球(球恒顶层可拖,裁定保位)。
+        // 悬浮球(球恒顶层可拖,裁定保位)。T8:悬浮球显隐态/翻转回调下传
+        // ⚙ 设置面。
         if (clipOpen) {
             ClipboardScreen(
                 graph = graph,
                 onClose = { clipOpen = false },
+                ballEnabled = ballEnabled,
+                onBallEnabledChange = { next ->
+                    ballEnabled = next
+                    ballStore.saveEnabled(next)
+                },
             )
         }
         // 悬浮球工具入口(V4-2m T3):根 Box 顶层叠加(横幅之上),覆盖全
-        // tab 但 app 级(壳内,非系统层窗);enabled 壳级持有(Task 8 接设置
-        // 开关);菜单首枚「剪切板」(key "clipboard" 逐字 = 导航契约,T4 接
-        // 剪切板页开合)
-        val ballEnabled = remember { mutableStateOf(true) }
+        // tab 但 app 级(壳内,非系统层窗);enabled 档面持久(T8 设置面接
+        // 线,原壳级常 true 占位退役);菜单首枚「剪切板」(key "clipboard"
+        // 逐字 = 导航契约,T4 接剪切板页开合)
         FloatingToolBall(
             menu = listOf(
                 ToolSpec(key = "clipboard", glyph = AppIcons.toolClipboard, label = "剪切板"),
@@ -252,7 +266,7 @@ fun AppTabView(
             onTool = { spec ->
                 if (spec.key == "clipboard") clipOpen = true
             },
-            enabled = ballEnabled.value,
+            enabled = ballEnabled,
         )
     }
 }

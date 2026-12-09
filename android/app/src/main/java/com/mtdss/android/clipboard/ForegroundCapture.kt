@@ -105,6 +105,11 @@ object CaptureGate {
  * 权威)+ 引擎在位([engineUp],MtdssEngine Phase.RUNNING)——登录态在
  * 后台翻转(登出/被踢)先于重组到达的窗口由此兜住。
  *
+ * **前台旗(Task 8 扩展)**:[isForeground] = ON_RESUME 置位 / ON_PAUSE
+ * 清位(Activity 生命周期 ≥RESUMED 语义,无需 ProcessLifecycleOwner 依赖
+ * ——控制器裁定),同步写回([SyncWriteBack])的决策入参;实例随 Task 8
+ * 上提 Graph(app 级单例,AppNav 宿主改挂),旗 @Volatile 跨线程可见。
+ *
  * iOS 同形注(spec §3,仅供后续波参照):scenePhase active 读一次,
  * UIPasteboard.string,系统弹「允许粘贴」——本文件不写 iOS 代码。
  */
@@ -127,7 +132,30 @@ class ForegroundCapture(
     @Volatile
     private var lastId: String? = null
 
+    /** 前台旗(Task 8 同步写回消费):ON_RESUME 置位/ON_PAUSE 清位,
+     *  @Volatile 保 observer 回调线程与 app 域读侧跨线程可见。 */
+    @Volatile
+    private var foreground = false
+
+    /** 前台旗读取(SyncWriteBack 决策入参缝;Activity ≥RESUMED 语义)。 */
+    fun isForeground(): Boolean = foreground
+
     override fun onResume(owner: LifecycleOwner) {
+        foreground = true
+        readOnce()
+    }
+
+    override fun onPause(owner: LifecycleOwner) {
+        foreground = false
+    }
+
+    /**
+     * 宿主已 RESUMED 时补挂的入口(Task 8):observer 注册赶不上当轮
+     * onResume(AppNav 挂载时宿主已前台,Task 7 既有补读面)——前台旗一并
+     * 置位,否则同步写回在首次 pause/resume 前恒读 false 而全熄。
+     */
+    fun onHostResumed() {
+        foreground = true
         readOnce()
     }
 

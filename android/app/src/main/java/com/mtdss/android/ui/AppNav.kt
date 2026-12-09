@@ -25,8 +25,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import com.mtdss.android.Graph
+import com.mtdss.android.clipboard.CaptureGate
 import com.mtdss.android.clipboard.ForegroundCapture
-import com.mtdss.android.engine.MtdssEngine
 import com.mtdss.android.ipc.ConnState
 import com.mtdss.android.ui.login.ApprovalSheetHost
 import com.mtdss.android.ui.login.LoginScreen
@@ -119,6 +119,10 @@ private fun ConnectingSplash(conn: ConnState) {
  * 翻转先于重组到达的窗口由此兜住)。挂载时宿主已 RESUMED(冷启动已登录/
  * 登录完成即时挂载——observer 注册赶不上当轮 onResume)则当场补读一次;
  * 旋转重建重挂的重捕由引擎侧同 id 折叠吸收(幂等,不翻 last_copied)。
+ *
+ * Task 8:实例改挂 [Graph.clipCapture](app 级单例上提,同步写回读其前台
+ * 旗);摘除时顺手清 echo 表——登出/被移出即「登录态分支退出」,旧会话的
+ * 写回 echo 不残留误杀新会话捕获(CaptureGate.clearEchoes 评审裁定落点)。
  */
 @Composable
 private fun ForegroundCaptureHost(graph: Graph) {
@@ -126,17 +130,16 @@ private fun ForegroundCaptureHost(graph: Graph) {
     DisposableEffect(context) {
         val activity = context as? ComponentActivity
         val owner = activity?.lifecycle
-        val capture = ForegroundCapture(
-            context = context.applicationContext,
-            ipc = { graph.ipc },
-            loggedIn = { graph.session.state.value.loggedIn == true },
-            engineUp = { MtdssEngine.status.value.phase == MtdssEngine.Phase.RUNNING },
-            scope = graph.appScope,
-        )
+        val capture = graph.clipCapture
         owner?.addObserver(capture)
         if (owner?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true) {
-            capture.readOnce()
+            // 补挂口(Task 8):前台旗置位 + 补读一次(旗不置位则同步写回
+            // 在首次 pause/resume 前恒 false 全熄)
+            capture.onHostResumed()
         }
-        onDispose { owner?.removeObserver(capture) }
+        onDispose {
+            owner?.removeObserver(capture)
+            CaptureGate.clearEchoes()
+        }
     }
 }

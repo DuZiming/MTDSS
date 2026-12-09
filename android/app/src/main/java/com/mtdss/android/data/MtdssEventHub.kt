@@ -29,7 +29,9 @@ import kotlinx.coroutines.launch
  * - transfer(T11 消费面)与 fs.publish / fs.query_dest(InboxProvider 直订)
  *   不经本 hub——各自生命周期与闸门不同。devices_changed 显式忽略(daemon
  *   随后自刷快照广播 event.devices,桌面同款口径);data_changed →
- *   [dataChanged] 流(V3-4 T9 favorites watcher 按 key 过滤消费)。
+ *   [dataChanged] 流(V3-4 T9 favorites watcher 按 key 过滤消费);
+ *   clipboard_changed → [clipboardChanged] 流(V4-2m T8 同步写回 +
+ *   剪切板页实时刷新消费,PC-only 波的显式忽略自此摘除)。
  */
 class MtdssEventHub(ipc: IpcClient, scope: CoroutineScope) {
 
@@ -70,6 +72,12 @@ class MtdssEventHub(ipc: IpcClient, scope: CoroutineScope) {
     /** 账号 KV 变更通告(event.data_changed;favorites watcher 按 key 过滤)。 */
     val dataChanged: SharedFlow<MtdssEvent.DataChanged> = _dataChanged
 
+    private val _clipboardChanged =
+        MutableSharedFlow<MtdssEvent.ClipboardChanged>(extraBufferCapacity = 16)
+
+    /** 超级剪切板历史变更(event.clipboard_changed;V4-2m T8 起有移动端消费面)。 */
+    val clipboardChanged: SharedFlow<MtdssEvent.ClipboardChanged> = _clipboardChanged
+
     init {
         scope.launch {
             // onSubscription 块在订阅落位后、首值发射前执行:gate 完成即
@@ -92,7 +100,7 @@ class MtdssEventHub(ipc: IpcClient, scope: CoroutineScope) {
             is MtdssEvent.Approval -> _approval.tryEmit(ev)
             is MtdssEvent.DeviceEvicted -> _evicted.tryEmit(Unit)
             is MtdssEvent.DevicesChanged -> Unit // daemon 随后自刷快照广播 event.devices(桌面同款显式忽略)
-            is MtdssEvent.ClipboardChanged -> Unit // V4-2 PC-only 波:无移动端 UI 消费面,显式忽略(daemon 侧历史照常被动合并)
+            is MtdssEvent.ClipboardChanged -> _clipboardChanged.tryEmit(ev) // V4-2m T8:同步写回 + 页面实时刷新消费
             is MtdssEvent.DataChanged -> _dataChanged.tryEmit(ev) // favorites watcher 按 key 过滤(T9)
             is MtdssEvent.Transfer -> Unit // T11 任务面消费
             null -> Unit // 未知事件:跳过保持前向兼容(fs.publish/fs.query_dest 由 InboxProvider 直订)

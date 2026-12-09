@@ -12,23 +12,34 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -57,6 +69,7 @@ import com.mtdss.android.clipboard.ClipboardWriter
 import com.mtdss.android.ipc.IpcClient
 import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.VectorGlyph
+import com.mtdss.android.ui.theme.SynshuSemantic
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,8 +80,13 @@ import kotlin.math.abs
 
 /**
  * 剪切板页(V4-2m Task 4 骨架 + 当前页翻卡;spec §2.1,PC CurrentPage 移动
- * 端镜像):顶栏(‹ 返回 + 标题 + ⚙ 设置位留 Task 8)+ 页签(当前/历史,
- * 历史位 Task 5 填)+ 当前页叠卡。
+ * 端镜像):顶栏(‹ 返回 + 标题 + ⚙ 设置面 Task 8)+ 页签(当前/历史)+
+ * 当前页叠卡。
+ *
+ * ⚙ 设置面(Task 8,spec §2.1/§4):半屏弹层双开关——「自动同步到系统
+ * 剪切板」(clipboard.sync_get/set RPC 权威值,开层读/翻转乐观更新败回滚,
+ * PC SettingsDialog 同构;成功回填 app 级同步写回缓存)+「悬浮球」(壳级
+ * 显隐态,翻转经回调上提回壳落档,BallPosStore 键)。
  *
  * 叠卡(PC R4m 用户钦定 C 方案「微旋牌堆」逐语义镜像):方形同尺寸卡居中
  * (边长 = min(宽, 高−储备),onSizeChanged 现测),顶卡完整,下层微旋错位
@@ -117,13 +135,17 @@ private val GearButtonSize = 34.dp
 private val ClipTabsHeight = 40.dp
 
 /**
- * 剪切板页(壳内覆盖面调用;[graph] 取 IPC 客户端,[onClose] = 顶栏返回/
- * 系统返回的关页回调——开合态由壳(AppTabView)持有)。
+ * 剪切板页(壳内覆盖面调用;[graph] 取 IPC 客户端/事件流/同步写回环,
+ * [onClose] = 顶栏返回/系统返回的关页回调——开合态由壳(AppTabView)持有;
+ * [ballEnabled]/[onBallEnabledChange] = 壳级悬浮球显隐态与其翻转(设置面
+ * 写档落壳,AppTabView 单源))。
  */
 @Composable
 fun ClipboardScreen(
     graph: Graph,
     onClose: () -> Unit,
+    ballEnabled: Boolean,
+    onBallEnabledChange: (Boolean) -> Unit,
 ) {
     // 系统返回 = 关页不弹壳(评审 Fix1 #1:处理器在页内而非壳级——本页
     // 组局晚于 tab 屏内容,BackHandler 派发最迟组局者先行,页挂载期间恒
@@ -137,12 +159,16 @@ fun ClipboardScreen(
         onDispose { scope.cancel() }
     }
     val context = LocalContext.current
-    val vm = remember { ClipboardViewModel(graph.ipc, scope) }
+    // VM 订阅 clipboard_changed(Task 8 实时刷新):scope 屏面级 = 仅页开
+    // 时刷新,订阅随页消亡(控制器折入裁定的免门语义)
+    val vm = remember { ClipboardViewModel(graph.ipc, scope, graph.hub.clipboardChanged) }
     // 卡片动作收口(Task 6):顶卡主钮/点按快捷与历史展开行动作同一 hub
     val actions = remember { ClipActionHub(context, graph.ipc, vm, scope) }
     val state by vm.state.collectAsState()
     // 页签:0 = 当前(Task 4)/ 1 = 历史(Task 5 填;saveable 旋转不丢)
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    // ⚙ 设置面开合(Task 8;saveable 旋转不丢弹层面)
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
     // 相对时间基准 = 装载时刻(卡组变化即重算),不逐帧时钟抖动(PC 同构)
     val now = remember(state.entries) { System.currentTimeMillis() }
 
@@ -150,7 +176,7 @@ fun ClipboardScreen(
         // 实体背景(壳内覆盖面:全盖 tab 面;safeDrawing 由 app 根单缝统一垫)
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),
     ) {
-        ClipTopBar(onBack = onClose)
+        ClipTopBar(onBack = onClose, onSettings = { settingsOpen = true })
         ClipTabs(tab, onSelect = { tab = it })
         if (tab == 0) {
             CurrentStackPage(vm, state, now, graph.ipc, actions, Modifier.weight(1f))
@@ -158,13 +184,21 @@ fun ClipboardScreen(
             ClipHistoryPage(vm, state, graph.ipc, actions, Modifier.weight(1f))
         }
     }
+    if (settingsOpen) {
+        ClipSettingsSheet(
+            graph = graph,
+            ballEnabled = ballEnabled,
+            onBallEnabledChange = onBallEnabledChange,
+            onDismissed = { settingsOpen = false },
+        )
+    }
 }
 
 // ── 顶栏 / 页签 ─────────────────────────────────────────────────────────────
 
 /** 顶栏:‹ 返回 + 标题「超级剪切板」(绝对居中)+ ⚙ 设置位(Task 8 接开关面)。 */
 @Composable
-private fun ClipTopBar(onBack: () -> Unit) {
+private fun ClipTopBar(onBack: () -> Unit, onSettings: () -> Unit) {
     Box(
         Modifier
             .fillMaxWidth()
@@ -192,13 +226,13 @@ private fun ClipTopBar(onBack: () -> Unit) {
             textAlign = TextAlign.Center,
             maxLines = 1,
         )
-        // ⚙ 设置位(Task 8 填:同步开关 + 悬浮球显隐;本任务仅占位钮)
+        // ⚙ 设置位(Task 8:同步开关 + 悬浮球显隐弹层)
         Box(
             Modifier
                 .align(Alignment.CenterEnd)
                 .size(GearButtonSize)
                 .clip(CircleShape)
-                .clickable(onClickLabel = "设置") { /* Task 8 接设置面 */ },
+                .clickable(onClickLabel = "设置") { onSettings() },
             contentAlignment = Alignment.Center,
         ) {
             VectorGlyph(AppIcons.settings, 20.dp, MaterialTheme.colorScheme.onSurfaceVariant)
@@ -519,6 +553,157 @@ internal class ClipActionHub(
 
     private fun toast(msg: String) {
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    }
+}
+
+// ── ⚙ 设置面(Task 8;spec §2.1/§4)───────────────────────────────────────────
+
+/** 拖把手 36×5dp #D1D1D6(DevicePickerSheet 同规格同色)。 */
+private val SheetGrabColor = Color(0xFFD1D1D6)
+
+/**
+ * 剪切板设置弹层(Task 8;DevicePickerSheet 弹层形同构:自持可见面 + 自绘
+ * 把手 + M3 ModalBottomSheet)。双开关:
+ * - 「自动同步到系统剪切板」= clipboard.sync_get/set RPC 权威(spec §4
+ *   「跟随现有 sync_to_system 设置,默认与桌面一致」):开层读权威值
+ *   (null = 读取中灰显不预设),翻转乐观更新败回滚 + 组内错误行(PC
+ *   SettingsDialog 同构);**成功回填 app 级同步写回缓存**
+ *   (graph.syncWriteBack.onSyncSetApplied——watcher 侧「toggle change
+ *   即知」,不重发 RPC)。
+ * - 「悬浮球」= 壳级显隐态即时翻转(回调上提 AppTabView 落档
+ *   BallPosStore.ENABLED_KEY,零 RPC 本地面)。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ClipSettingsSheet(
+    graph: Graph,
+    ballEnabled: Boolean,
+    onBallEnabledChange: (Boolean) -> Unit,
+    onDismissed: () -> Unit,
+) {
+    // 自持可见面(组合即弹层;下滑/点外收口后自卸载,DevicePickerSheet 同形)
+    var visible by rememberSaveable { mutableStateOf(true) }
+    if (!visible) return
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    // 同步开关面(null = 权威值读取中,灰显;PC syncEnabled 同构)
+    var syncEnabled by remember { mutableStateOf<Boolean?>(null) }
+    var syncBusy by remember { mutableStateOf(false) }
+    var syncErr by remember { mutableStateOf<String?>(null) }
+    // 开层读权威值(每次开层拉,PC「每次开组拉权威值」同构;失败落错误行)
+    LaunchedEffect(Unit) {
+        syncEnabled = graph.ipc.clipSyncGet().getOrNull()
+        if (syncEnabled == null) syncErr = "同步开关读取失败"
+    }
+    val toggleSync: (Boolean) -> Unit = { next ->
+        val cur = syncEnabled
+        if (cur != null && !syncBusy) {
+            scope.launch {
+                syncEnabled = next // 乐观翻转(败回滚,PC toggleSync 同构)
+                syncBusy = true
+                graph.ipc.clipSyncSet(next).fold(
+                    onSuccess = {
+                        graph.syncWriteBack.onSyncSetApplied(next) // 写回缓存即时对齐
+                        syncErr = null
+                    },
+                    onFailure = {
+                        syncEnabled = cur
+                        syncErr = "同步开关设置失败"
+                    },
+                )
+                syncBusy = false
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = {
+            visible = false
+            onDismissed()
+        },
+        sheetState = sheetState,
+        dragHandle = null, // 自绘把手(DevicePickerSheet 同款)
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+    ) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 26.dp)) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(top = 8.dp)
+                    .size(36.dp, 5.dp)
+                    .background(SheetGrabColor, RoundedCornerShape(2.5.dp)),
+            )
+            Text(
+                "设置",
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp, bottom = 10.dp),
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+            )
+            SettingsToggleRow(
+                label = "自动同步到系统剪切板",
+                sub = "App 在前台时,最新内容自动写入本机剪贴板",
+                checked = syncEnabled == true,
+                enabled = syncEnabled != null && !syncBusy,
+                onToggle = toggleSync,
+            )
+            HorizontalDivider(
+                Modifier.padding(start = 16.dp),
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
+            SettingsToggleRow(
+                label = "悬浮球",
+                sub = "屏幕边缘的剪切板工具入口",
+                checked = ballEnabled,
+                enabled = true,
+                onToggle = onBallEnabledChange,
+            )
+            if (syncErr != null) {
+                Text(
+                    syncErr ?: "",
+                    Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp),
+                    color = SynshuSemantic.Fail,
+                    fontSize = 12.5.sp,
+                )
+            }
+        }
+    }
+}
+
+/** 开关行(label + 副文 + M3 Switch;SettingsScreen ToggleRow 同语言)。 */
+@Composable
+private fun SettingsToggleRow(
+    label: String,
+    sub: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(label, color = MaterialTheme.colorScheme.onSurface, fontSize = 17.sp)
+            Text(
+                sub,
+                Modifier.padding(top = 2.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.5.sp,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled)
     }
 }
 
