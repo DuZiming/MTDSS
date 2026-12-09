@@ -16,7 +16,11 @@
 //! - sync_get/set(R1 新增):默认 OFF、set 翻面、跨重启持久;
 //! - transfer_claim/transfer_start/transfer_window_ack(R3 新增,粘贴传
 //!   输窗口面):claim 清单三面与业务错、start 校验序与未登录错、ack 恒
-//!   ok。
+//!   ok;
+//! - capture_text(v4p2m 移动端前台捕获入库面):入库 id=sha256(text)
+//!   口径、current 页置顶、origin/last 同源(捕获不翻归属)、事件广播;
+//!   幂等重捕同文不重复条目、事件照发;空串/缺参 -32602;超帽(1 MiB+1)
+//!   业务错(桌面 capture 口径:拒收不截断),恰帽必收。
 
 use base64::Engine as _;
 use mtdss_daemon::{Daemon, DaemonOpts};
@@ -67,6 +71,13 @@ fn inject_text(daemon: &Daemon, text: &str, ts: u64, dev: &str) -> String {
 /// 注入带缩略图的文件条目并返回 id(lib.rs 测试缝:单文件,size=3)。
 fn inject_file(daemon: &Daemon, name: &str, ts: u64, dev: &str, thumb: &[u8]) -> String {
     daemon.clipboard_upsert_file_entry(name, ts, dev, thumb)
+}
+
+/// sha256(text UTF-8 字节) hex 小写(model::text_entry_id 同口径;测试
+/// 独立重算,防 id 口径与实现同源漂移)。
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 /// 等一帧指定方法的事件(broadcast 慢半拍,轮询等)。
@@ -629,6 +640,94 @@ async fn transfer_window_arms_claim_start_ack() {
         .await
         .unwrap();
     assert_eq!(r, json!({ "ok": true }));
+
+    daemon.shutdown().await.unwrap();
+}
+
+/// capture_text(v4p2m 移动端前台捕获入库面,Kotlin 前台捕获经此入引擎
+/// 库):入库装配镜像桌面 capture(build_text_entry,id=sha256(text)、
+/// chars=UTF-16 码元、total_size=UTF-8 字节)→ current 页置顶、origin/
+/// last 同源(捕获不翻归属——R4s make-newest 同裁定,离线 self 缺席回
+/// 退空串)→ event.clipboard_changed 广播;幂等:同文重捕同 id 折叠不
+/// 重复条目、事件照发(make_newest 同口径:捕获动作每次都发生,UI 刷
+/// 新面必须到);空串/缺参 -32602;超帽(1 MiB+1)业务错——桌面 capture
+/// 口径是**拒收不截断**(build_text_entry 超帽 None,capture.rs 注),
+/// 恰帽必收(边界口径镜像 capture.rs 单测)。
+#[tokio::test]
+async fn capture_text_ingests_and_broadcasts() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+    let mut ev = c.events();
+    // 无关旧条(时标回退 1s:捕获用现实 now,恒严格更新——api e2e 纪律)
+    let _old = inject_text(&daemon, "旧条与捕获无关", now_ms().saturating_sub(1000), "dev-旧机");
+
+    // 捕获入库:{ok:true};id = sha256(text) hex(内容寻址口径)
+    let text = "移动端捕获";
+    let r = call(&c, "clipboard.capture_text", json!({ "text": text }))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({ "ok": true }));
+    let id = sha256_hex(text);
+
+    // current 页顶部 = 该条(kind=text;置顶 = 时标降序首)
+    let r = clip_list(&c, "current", "all", "", 0, 60).await;
+    assert_eq!(r["total"], 2, "旧条 + 捕获条: {r}");
+    assert_eq!(r["entries"][0]["id"], json!(id), "捕获条置顶: {r}");
+    assert_eq!(r["entries"][0]["kind"], "text");
+    assert_eq!(r["entries"][0]["text"], json!(text));
+    // origin/last 同源:捕获不翻归属(条目级断言走 snapshot 原始面)
+    let snap = daemon.clipboard_entries_snapshot();
+    let entry = snap.iter().find(|e| e["id"] == json!(id)).expect("捕获条在场");
+    assert_eq!(
+        entry["originDevice"], entry["lastDevice"],
+        "捕获不翻归属(origin = last = 捕获设备): {entry}"
+    );
+
+    // 事件广播:event.clipboard_changed ids=[id]
+    let frame = wait_event(&mut ev, "event.clipboard_changed").await;
+    assert_eq!(frame.params, json!({ "ids": [id] }), "捕获帧 ids: {frame:?}");
+
+    // 幂等:同文重捕 → 条目数不变(同 id 折叠)、事件照发
+    let n = daemon.clipboard_entry_ids().len();
+    let r = call(&c, "clipboard.capture_text", json!({ "text": text }))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({ "ok": true }));
+    assert_eq!(daemon.clipboard_entry_ids().len(), n, "同文重捕不重复条目");
+    let frame2 = wait_event(&mut ev, "event.clipboard_changed").await;
+    assert_eq!(frame2.params, json!({ "ids": [id] }), "重捕帧照发: {frame2:?}");
+
+    // 空串与缺参 -32602
+    let e = call(&c, "clipboard.capture_text", json!({ "text": "" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, -32602, "空串应参数错: {e:?}");
+    let e = call(&c, "clipboard.capture_text", json!({})).await.unwrap_err();
+    assert_eq!(e.code, -32602);
+
+    // 超帽 1 MiB+1:业务错(帽口径;桌面 capture 拒收不截断)
+    let e = call(&c, "clipboard.capture_text", json!({ "text": "a".repeat(1024 * 1024 + 1) }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, 1, "超帽应业务错: {e:?}");
+    assert!(e.message.contains("捕获帽"), "帽文案: {}", e.message);
+
+    // 恰帽必收(1 MiB 整);total_size = UTF-8 字节,ASCII 下 chars = 字节
+    let exact = "b".repeat(1024 * 1024);
+    let r = call(&c, "clipboard.capture_text", json!({ "text": exact }))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({ "ok": true }));
+    let r = clip_list(&c, "history", "text", "", 0, 60).await;
+    let card = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == json!(sha256_hex(&exact)))
+        .expect("恰帽条目在场");
+    assert_eq!(card["total_size"], json!(1024 * 1024), "total_size = UTF-8 字节: {card}");
+    assert_eq!(card["chars"], json!(1024 * 1024), "ASCII: UTF-16 码元 = 字节: {card}");
 
     daemon.shutdown().await.unwrap();
 }

@@ -45,11 +45,12 @@ use crate::state::DaemonState;
 /// store 变更来源(R1 重裁定:自动同步的写入面按来源收口;判别面 =
 /// 三个 fan-out 点各标各的,引擎不猜)。
 ///
-/// **非 Windows 死代码门**(CI clippy 1.100 -D 实红先例,574dcb 同款):
-/// `LocalCapture` 的唯一构造点 = clipwin 泵(`#[cfg(windows)]`),非
-/// Windows 构建该变体「从未构造」——门只开非 Windows,Windows 构建四
-/// 变体全有构造点,漏构造照常显红。
-#[cfg_attr(not(windows), allow(dead_code))]
+/// **原非 Windows 死代码门已摘**(v4p2m):门沿 `allow(dead_code)` 只开
+/// 非 Windows(CI clippy 1.100 -D 实红先例,574dcb 同款)——彼时
+/// `LocalCapture` 唯一构造点 = clipwin 泵(`#[cfg(windows)]`),非
+/// Windows 构建该变体「从未构造」。v4p2m 起 `api::clipboard_capture_text`
+/// (移动端前台捕获入库面,全平台)成为第二构造点,非 Windows 构建四
+/// 变体全有构造点 → 门摘除,漏构造各平台照常显红。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipChangeOrigin {
     /// 本机捕获(WM_CLIPBOARDUPDATE 自动捕获):内容刚从系统剪切板读出,

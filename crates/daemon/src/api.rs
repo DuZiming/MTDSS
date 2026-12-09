@@ -188,6 +188,7 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.delete" => clipboard_delete(&state, params).await,
                 "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
                 "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
+                "clipboard.capture_text" => clipboard_capture_text(&state, params).await,
                 "clipboard.sync_get" => Ok(clipboard_sync_get(&state)),
                 "clipboard.sync_set" => clipboard_sync_set(&state, params).await,
                 "clipboard.note_copy" => clipboard_note_copy(&state, params).await,
@@ -2133,7 +2134,7 @@ async fn settings_set(state: &DaemonState, params: Value) -> Result<Value, RpcEr
 // ---------- 剪切板(clipboard.*;V4-2 T7;R1 动作拆分) ----------
 
 use crate::clipboard::autosync::ClipChangeOrigin;
-use crate::clipboard::{emit_changed, write_cmd_for, ClipCmd, ClipEntry, ClipTomb, FILES_PER_ENTRY_CAP};
+use crate::clipboard::{emit_changed, write_cmd_for, ClipCmd, ClipEntry, ClipTomb, FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP};
 
 /// list 缺省页长与帽(spec:default 60,cap 200;超出钳到帽不报错)。
 const CLIP_LIST_LIMIT_DEFAULT: u64 = 60;
@@ -2620,6 +2621,44 @@ async fn clipboard_capture_set(
         .set_clipboard_capture(enabled)
         .map_err(|e| RpcError::new(ERR_BUSINESS, format!("设置自动捕获失败: {e:#}")))?;
     state.clip_cmd_send(ClipCmd::Listen { on: enabled });
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.capture_text {text}` → `{ok:true}`(v4p2m 移动端前台捕获入
+/// 库面,Kotlin 前台捕获经此入引擎库;Task 2 消费):入库装配镜像桌面
+/// capture——`build_text_entry`(id=sha256(text)、chars=UTF-16 码元、
+/// total_size=UTF-8 字节;origin/last 同源 = 捕获设备即本机,时刻 = now;
+/// echo 语义钉死:捕获**不翻归属**,R4s make-newest 同裁定)→ store.upsert
+/// → 变更四连,来源标 `LocalCapture`(WM_CLIPBOARDUPDATE 同标:autosync
+/// 只入账 newest 不回写,豁免臂)。**事件无条件发**(同文重捕同 id 折叠
+/// 可能无变更,捕获动作每次都发生,UI 刷新面必须到——make_newest 臂同
+/// 口径;对端 push 同载荷幂等折叠,冗余无害)。空串 -32602(need_str 允
+/// 许空串是路径面惯例,入库面文字必须非空);超 [`TEXT_CAPTURE_CAP`] 业
+/// 务错——桌面 capture 口径是**拒收不截断**(build_text_entry 超帽 None,
+/// capture.rs 注),恰帽必收。纯 store/通知面,零 windows 依赖,全平台可跑。
+async fn clipboard_capture_text(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let text = need_str(&params, "text")?;
+    if text.is_empty() {
+        return Err(RpcError {
+            code: ERR_INVALID_PARAMS,
+            message: "text 不得为空".into(),
+            data: None,
+        });
+    }
+    let device = state.self_device_id().unwrap_or_default();
+    let entry = crate::clipboard::capture::build_text_entry(&device, &text, clipboard_now_ms())
+        .ok_or_else(|| {
+            RpcError::new(
+                ERR_BUSINESS,
+                format!("文字超出捕获帽: {} > {} 字节", text.len(), TEXT_CAPTURE_CAP),
+            )
+        })?;
+    let id = entry.id.clone();
+    state.clipboard().upsert(&entry);
+    clip_notify_changed(state, &id, ClipChangeOrigin::LocalCapture);
     Ok(json!({ "ok": true }))
 }
 
