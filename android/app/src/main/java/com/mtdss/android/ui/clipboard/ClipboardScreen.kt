@@ -1,9 +1,11 @@
 package com.mtdss.android.ui.clipboard
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -107,6 +109,12 @@ fun ClipboardScreen(
     graph: Graph,
     onClose: () -> Unit,
 ) {
+    // 系统返回 = 关页不弹壳(评审 Fix1 #1:处理器在页内而非壳级——本页
+    // 组局晚于 tab 屏内容,BackHandler 派发最迟组局者先行,页挂载期间恒
+    // 最优先;壳级注册会被 BrowseScreen/ProfileScreen 等后组局面反超,页
+    // 开着按返回命中被遮屏的处理器,浏览位丢失)。关页回调仍壳持有
+    // (clipOpen 在 AppTabView)。
+    BackHandler { onClose() }
     // 屏面级协程域(DevicesScreen 同构:离场即撤,VM 随之失活)
     val scope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     DisposableEffect(Unit) {
@@ -317,6 +325,25 @@ private fun ClipStack(
             val isTop = j == state.flip
             val depth = j - state.flip
             val g = peekGeom(minOf(depth, 2))
+            // 点按收口(评审 Fix1 #2,PC parity 裁定):顶卡**消费点按**——
+            // Compose hit-test 按几何/z 序,顶卡无 pointer 节点时卡面中心点
+            // 按会穿透到最高 z 的 ghost 触发意外翻面(且顶卡自此挂不上任何
+            // 卡面 affordance)。顶卡 no-op clickable 占住命中面(未来主钮
+            // 宿主位),ghost 仅暴露的旋出窄条可点翻到该卡(= PC 顶卡全遮
+            // /窄条点击同形)。indication null:卡面无 ripple 涂面。
+            val tapModifier = if (isTop) {
+                Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClickLabel = "当前卡",
+                ) { /* 消费命中面;卡面动作钮(T6)接管后在此挂 */ }
+            } else {
+                Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClickLabel = "翻到这张",
+                ) { vm.flipTo(j) }
+            }
             Box(
                 Modifier
                     .align(Alignment.TopCenter)
@@ -328,13 +355,7 @@ private fun ClipStack(
                         alpha = if (depth > MAX_PEEK) 0f else 1f
                     }
                     .size(side)
-                    .then(
-                        if (isTop) {
-                            Modifier
-                        } else {
-                            Modifier.clickable(onClickLabel = "翻到这张") { vm.flipTo(j) }
-                        },
-                    )
+                    .then(tapModifier)
                     .shadow(if (isTop) 10.dp else 2.dp, CardShape, clip = false)
                     .background(MaterialTheme.colorScheme.surface, CardShape)
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CardShape),

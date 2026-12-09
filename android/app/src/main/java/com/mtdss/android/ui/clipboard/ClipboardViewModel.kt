@@ -50,6 +50,11 @@ class ClipboardViewModel(
 
     private val _state = MutableStateFlow(ClipUi())
 
+    // 写态线程约定(评审 Fix1 Minor-2 注):本 VM 全部写入都在 scope(Main.
+    // immediate)单线程上,read-modify-write(`_state.value = _state.value
+    // .copy`)两读一写之间无挂起点 = 无竞态窗;未来若在 IO 调度器上写态,
+    // 须改 MutableStateFlow.update{}(CAS)或收敛回主线程,不得照抄本形。
+
     val state: StateFlow<ClipUi> = _state.asStateFlow()
 
     /** 已成功装载过(复拉失败保旧,首拉失败落错误面——PC loadedRef 同构)。 */

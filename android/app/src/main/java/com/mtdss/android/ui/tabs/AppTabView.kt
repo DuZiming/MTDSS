@@ -1,6 +1,5 @@
 package com.mtdss.android.ui.tabs
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -121,9 +120,11 @@ fun AppTabView(
     // 剪切板页开合(V4-2m T4):悬浮球菜单「剪切板」点开;壳级 saveable
     // (旋转/进程恢复不丢开合位,沿 browseTarget 形态)。导航裁定 = 壳内
     // overlay(非路由:AppNav 只 owns 登录门;非 Dialog:态在壳域存续)。
-    // 系统返回 = 关页不弹壳(BackHandler 门在开合位)。
+    // 系统返回 = 关页不弹壳——BackHandler 在 ClipboardScreen **页内**(评审
+    // Fix1 #1:壳级注册早于 tab 屏,BrowseScreen/ProfileScreen 等后组局的
+    // 处理器会反超优先级,页开着按返回反而命中被遮屏的处理器;页内注册 =
+    // 页挂载期间恒最后组局 = 恒最优先,关页即随页卸载,零残缝)。
     var clipOpen by rememberSaveable { mutableStateOf(false) }
-    BackHandler(enabled = clipOpen) { clipOpen = false }
 
     val bootError = bootErrorText(engine)
     val reconnecting = bootError == null &&
