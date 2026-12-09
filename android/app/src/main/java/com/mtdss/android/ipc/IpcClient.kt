@@ -1,5 +1,7 @@
 package com.mtdss.android.ipc
 
+import com.mtdss.android.clipboard.ClipPage
+import com.mtdss.android.clipboard.ClipboardModels
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -336,6 +338,61 @@ class IpcClient(
     /** 预览回环句柄关闭(幂等;result = {},剥壳收 Unit)。 */
     suspend fun previewClose(handle: String): Result<Unit> =
         call(Op(Ops.PREVIEW_CLOSE), Contract.previewCloseParams(handle)) { it.asObject(); Unit }
+
+    // ── 超级剪切板面(V4-2m 移动端波;模型/参数构造/解析面在
+    // clipboard.ClipboardModels,op 常量在 Contract.Ops)────────────────────
+
+    /**
+     * 历史列表(tab = current|history、filter = all|text|files、q = 不区分
+     * 大小写子串)。条目 = list 页投影:text 有 4 KiB 预览帽(截断条目
+     * textTruncated=true),展开全文走 [clipGet];分页 total = 过滤后计数
+     * (分页不减,offset 越界 = 空窗)。
+     */
+    suspend fun clipList(tab: String, filter: String, q: String, offset: Long, limit: Long): Result<ClipPage> =
+        call(Op(Ops.CLIP_LIST), ClipboardModels.clipListParams(tab, filter, q, offset, limit)) {
+            ClipboardModels.parseClipPage(it)
+        }
+
+    /** 条目全文(get 臂 text 无预览帽;文件条目整键缺省 = 契约违规,UI 只
+     * 对文字/位图条目启用本臂)。 */
+    suspend fun clipGet(id: String): Result<String> =
+        call(Op(Ops.CLIP_GET), ClipboardModels.clipIdParams(id)) { it.req("text").asString() }
+
+    /**
+     * 条目缩略图(index 落在 thumbs_n 内):成功 = JPEG 原样字节;result 无
+     * jpeg_b64 键或空串 → null(调用方回退类型图标)。blob 缺席(退役/
+     * 悬空引用)、下标越界、未知 id = daemon 业务错 → Result.failure。
+     * base64 解码走 java.util.Base64(JVM 单测/实机同缝;minSdk 29 ≥ 26)。
+     */
+    suspend fun clipThumb(id: String, index: Int): Result<ByteArray?> =
+        call(Op(Ops.CLIP_THUMB), ClipboardModels.clipThumbParams(id, index)) { v ->
+            val b64 = v.opt("jpeg_b64").asStringOrNull()
+            if (b64.isNullOrEmpty()) null else java.util.Base64.getDecoder().decode(b64)
+        }
+
+    /** 删除条目(墓碑 + 广播 + 清粘贴缓存;幂等,条目不在场恒 ok)。 */
+    suspend fun clipDelete(id: String): Result<Unit> =
+        call(Op(Ops.CLIP_DELETE), ClipboardModels.clipIdParams(id)) { ClipboardModels.parseClipOk(it) }
+
+    /** 置顶(「设为最新」:只翻 last_copied_ms 纯换序,不翻卡面归属;不写
+     * 系统剪切板,写入面 = clipboard.copy / 自动同步引擎)。 */
+    suspend fun clipMakeNewest(id: String): Result<Unit> =
+        call(Op(Ops.CLIP_MAKE_NEWEST), ClipboardModels.clipIdParams(id)) { ClipboardModels.parseClipOk(it) }
+
+    /** 自动同步开关读(settings 权威,默认关)。 */
+    suspend fun clipSyncGet(): Result<Boolean> =
+        call(Op(Ops.CLIP_SYNC_GET), Contract.emptyParams()) { ClipboardModels.parseClipSyncEnabled(it) }
+
+    /** 自动同步开关写(落 settings 持久化;引擎逐变更读权威值)。 */
+    suspend fun clipSyncSet(enabled: Boolean): Result<Unit> =
+        call(Op(Ops.CLIP_SYNC_SET), ClipboardModels.clipSyncSetParams(enabled)) { ClipboardModels.parseClipOk(it) }
+
+    /** 前台文字捕获入库(id = sha256(text) 同文折叠;空串 = 参数错,超帽 =
+     * 业务错拒收不截断——调用方先行钳制)。 */
+    suspend fun clipCaptureText(text: String): Result<Unit> =
+        call(Op(Ops.CLIP_CAPTURE_TEXT), ClipboardModels.clipCaptureTextParams(text)) {
+            ClipboardModels.parseClipOk(it)
+        }
 
     /** 关停:断开全部连接、取消读循环/自愈/补拉协程、失败一切在飞调用。幂等。 */
     override fun close() {

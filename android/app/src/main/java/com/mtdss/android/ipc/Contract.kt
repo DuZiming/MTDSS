@@ -120,6 +120,41 @@ object Ops {
     /** 授权根热注册(daemon api.rs roots_set;V3-4 §4.1——整单替换授权根
      * 集并即时生效,空数组 = 恢复直通;消费面 T14 RootsSync)。 */
     const val ROOTS_SET = "roots.set"
+
+    // ── 超级剪切板客户端面(V4-2m 移动端波;daemon api.rs clipboard.* 八臂)──
+    // 条目模型/参数构造/解析面在 com.mtdss.android.clipboard.ClipboardModels
+    // (模型不膨胀 Contract.kt);事件面 event.clipboard_changed 已在册,
+    // golden 目录 crates/ipc/contract/clipboard.* 同源。
+
+    /** 历史列表 {tab, filter, q, offset, limit} → {entries:[…], total}(tab
+     * = current|history;filter = all|text|files;limit 缺省 60 帽 200)。
+     * 条目 = list 页投影:text 有 4 KiB 预览帽,展开全文走 [CLIP_GET]。 */
+    const val CLIP_LIST = "clipboard.list"
+
+    /** 条目全文 {id} → 条目 JSON(text 完整无预览帽;文件条目整键缺省)。 */
+    const val CLIP_GET = "clipboard.get"
+
+    /** 缩略图 {id, index} → {jpeg_b64}(下标须 < thumbs_n;blob 缺席/越界
+     * /未知 id = 业务错,UI 回退类型图标)。 */
+    const val CLIP_THUMB = "clipboard.thumb"
+
+    /** 删除 {id} → {ok:true}(墓碑 + 广播;条目不在场也录墓碑,幂等恒 ok)。 */
+    const val CLIP_DELETE = "clipboard.delete"
+
+    /** 置顶 {id} → {ok:true}(「设为最新」:只翻 last_copied_ms,不翻
+     * last_device——R4s 卡面归属不动;不写系统剪切板,R1 拆分)。 */
+    const val CLIP_MAKE_NEWEST = "clipboard.make_newest"
+
+    /** 自动同步开关读 {} → {enabled}(settings 权威,默认关;newest 变更
+     * 边沿触发自动写系统剪切板)。 */
+    const val CLIP_SYNC_GET = "clipboard.sync_get"
+
+    /** 自动同步开关写 {enabled} → {ok:true}(落 settings 持久化)。 */
+    const val CLIP_SYNC_SET = "clipboard.sync_set"
+
+    /** 前台文字捕获入库 {text} → {ok:true}(v4p2m 移动端捕获面:id =
+     * sha256(text) 同文折叠;空串 -32602,超帽业务错拒收不截断)。 */
+    const val CLIP_CAPTURE_TEXT = "clipboard.capture_text"
 }
 
 // ── 数据模型(字段名与 golden 契约一一对应)────────────────────────────────

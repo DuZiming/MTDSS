@@ -46,11 +46,15 @@ class ContractGoldenTest {
     /** 客户端面不移植的 req 形态(V4-2 裁定:超级剪切板为 PC-only 波,
      * 移动端 UI/方法随移动端波实装;内嵌 daemon 已被动接收/合并,仅不
      * 暴露客户端调用面。R1 重裁定:confirm 改名 make_newest、copy/
-     * sync_get/sync_set 新增、import 摘除。golden 仅解析校验)。 */
+     * sync_get/sync_set 新增、import 摘除。golden 仅解析校验)。v4p2m
+     * 增补:capture_text 入列——客户端类型化方法 clipCaptureText 已实装
+     * (ClipboardModels 参数构造字节面由 ClipboardModelsTest 锁),golden
+     * 走解析校验,不占 forms 逐字节锚。 */
     private val notPortedForms = setOf(
         "set_recv_dir",
         "clipboard.capture_get",
         "clipboard.capture_set",
+        "clipboard.capture_text",
         "clipboard.copy",
         "clipboard.copy.missing",
         "clipboard.delete",
