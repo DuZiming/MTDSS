@@ -60,6 +60,23 @@ struct MTDSSApp: App {
                 .environment(model.account)
                 .environment(model.trusted)
                 .task { await model.bootEngine() }
+                // 悬浮球工具入口(V4-2m T2,android AppTabView 同位 z 序顶层):
+                // 登录后壳级叠加(全 tab 覆盖但 app 级,非系统层窗);显隐 =
+                // 登录门 + FloatingToolBall 内 @AppStorage 档(tools_ball_enabled,
+                // T7 设置面接线,缺省开)。菜单首枚「剪切板」(key "clipboard"
+                // 逐字 = 导航契约;开合态归 T3,本任务 placeholder)。
+                .overlay {
+                    if model.session.loggedIn == true {
+                        FloatingToolBall(
+                            menu: [ToolSpec(key: "clipboard", icon: "doc.on.doc", label: "剪切板")],
+                            onTool: { spec in
+                                if spec.key == "clipboard" {
+                                    // T3:剪切板页开合接线落点(brief 钉 placeholder)
+                                }
+                            }
+                        )
+                    }
+                }
                 // 传输进行中亮屏(spec §5.5;Android KEEP_SCREEN_ON 同象);
                 // field r25 移动端 #1:App 前台恒不熄屏(用户裁定,预览/传
                 // 输长时面不锁屏;退后台系统自管复位)。
