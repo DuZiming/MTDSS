@@ -76,7 +76,7 @@ final class ClipboardViewModelTests: XCTestCase {
             "origin_device": .string("dev-a"),
             "last_device": .string("dev-a"),
             "last_copied_ms": .int(ms),
-            "thumbs_n": .int(thumbs),
+            "thumbs_n": .int(Int64(thumbs)),
         ]
         if kind == "text" {
             obj["chars"] = .int(Int64(chars))
@@ -125,13 +125,14 @@ final class ClipboardViewModelTests: XCTestCase {
         }
     }
 
-    /// 已收 clipboard.list 帧中 tab=history 的 offset 序列(续载游标断言)。
+    /// 已收 clipboard.list 帧中 tab=history 的 offset 序列(续载游标断言;
+    /// JSONValue 整型 = .number 原文面,.int 是静态工厂非 case)。
     private nonisolated static func histOffsets(_ frames: [JSONValue]) -> [Int64] {
         frames.compactMap { f in
             guard f["method"] == .string("clipboard.list") else { return nil }
             guard case .object(let p)? = f["params"] else { return nil }
             guard case .string(let t)? = p["tab"], t == "history" else { return nil }
-            guard case .int(let o)? = p["offset"] else { return nil }
+            guard case .number(let raw)? = p["offset"], let o = Int64(raw) else { return nil }
             return o
         }
     }
