@@ -84,6 +84,9 @@ struct CurrentStackView: View {
                     cardView(card, side: side)
                 }
             }
+            // 铺满叠位区(GeometryReader 子项默认 topLeading 贴顶——铺满后
+            // 卡组自然垂直居中,R6e#3 用户钦定)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             // 翻面动画:几何值(rot/dx/dy/alpha)随游标变化平滑过渡
             // (android animate*AsState spring 240ms 同象)
             .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vm.flip)
