@@ -178,16 +178,27 @@ class ForegroundCapture(
      */
     fun readOnce() {
         if (!loggedIn() || !captureEnabled()) return
+        attemptCapture()
+        // R6j#2 根修:onResume 瞬间 ClipboardManager 可能尚未拿到窗口
+        // 焦点上下文(后台回前台的系统时序——首次冷启动恰走 onHostResumed
+        // 补读已过焦点窗,后台回切走本函数在焦点边缘)。800ms 后重试一
+        // 次:若首次已捕获(shouldCapture 返回 null=同文跳过),重试零
+        // 开销;若首次 null(焦点未就绪),重试补上。
+        scope.launch {
+            kotlinx.coroutines.delay(800)
+            attemptCapture()
+        }
+    }
+
+    /** 单次读板→门→发(读板 null/门跳 = 静默零 RPC)。 */
+    private fun attemptCapture() {
+        if (!loggedIn() || !captureEnabled()) return
         val current = readClipboardText() ?: return
         val toCapture = CaptureGate.shouldCapture(
             current, lastId, CaptureGate.echoIds(), ::textEntryId, CLIP_TEXT_CAPTURE_CAP,
         ) ?: return
         Log.i(TAG, "前台捕获文字 ${toCapture.length} chars lastId=${lastId ?: "null"}")
         scope.launch {
-            // R6i#2 根修:引擎闸从「同步即拒」改「RPC 自行重试」——后台
-            // 回前台时引擎可能在 STARTING/BACKOFF(此前此态静默跳过=
-            // 「首次生效后续不生效」根因);capture_text 走 IPC 面不依赖
-            // 引擎 phase,失败静默(引擎侧同 id 折叠,重发幂等)。
             ipc().clipCaptureText(toCapture).fold(
                 onSuccess = { lastId = textEntryId(toCapture) },
                 onFailure = { Log.w(TAG, "capture_text 失败(静默降级): ${it.message}") },

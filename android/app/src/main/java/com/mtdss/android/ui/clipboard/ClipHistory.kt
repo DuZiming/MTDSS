@@ -411,8 +411,10 @@ private fun HistRow(
     // 定宽(68dp)揭示删除钮**停驻**,不滑到最左;点钮才删,点内容先合
     // 滑面(两击误删/fling 全滑直达两类事故一并根除;SwipeToDismissBox
     // 退役——其 fling 落位+红底整幅可点=「点两下就删除」根因)。
+    // R6j#1b 用户钦定:展开态禁左滑(actions 空 = SwipeRevealRow 退化
+    // 纯 Box,拖拽面不挂)
     SwipeRevealRow(
-        actions = listOf(
+        actions = if (expanded) emptyList() else listOf(
             SwipeActionSpec(
                 label = "删除",
                 tint = SynshuSemantic.Fail,

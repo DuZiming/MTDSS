@@ -522,21 +522,10 @@ fun SwipeRevealRow(
                 },
         ) {
             content()
-            // 揭示态透明拦截层:点内容先合左滑(iOS 同构;不复触行点按)
-            if (settled) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures {
-                                // R6i:收口时上报(拦截层此前漏报 → revealedId
-                                // 滞留陈值,后续互斥面失真)
-                                onRevealChange?.invoke(false)
-                                scope.launch { offsetX.animateTo(0f, tween(200)) }
-                            }
-                        },
-                )
-            }
+            // R6j 用户钦定:撤拦截层——点行 = 行自身 clickable(展开)直接触
+            // 发 + 滑面经 HistList 哨兵收口(onToggle → revealedId="" →
+            // collapseSignal → LaunchedEffect 收)。旧拦截层「先合滑不复触
+            // 行点按」= 点行只收不展的根因。
         }
     }
 }
