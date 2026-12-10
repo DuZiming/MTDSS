@@ -81,8 +81,13 @@ struct MTDSSApp: App {
                 }
                 // 剪切板页(V4-2m T3):全屏覆盖面(非导航推入,控制器裁定);
                 // 返回 = dismiss,页内数据面归 ClipboardScreen/VM。
+                // 封面内显式重注 AppModel(iOS 26 sim 实测:主链 .environment
+                // 不透入 fullScreenCover 内容——Environment+Objects fatal
+                // 「No Observable object of type AppModel found」;同源单实例
+                // 重注,非复制面)。
                 .fullScreenCover(isPresented: $clipboardOpen) {
                     ClipboardView()
+                        .environment(model)
                 }
                 #if DEBUG
                 .task {
