@@ -80,7 +80,8 @@ final class ClipboardViewModelTests: XCTestCase {
                 if !listErrors.isEmpty {
                     let msg = listErrors.removeFirst()
                     conn.sendLine(Data((replyError(id, code: 1, message: msg) + "\n").utf8))
-                } else if let (entries, total) = next(listPages, &listAt) {
+                } else if let (entries, total) = next(listPages, &listAt) ?? listPages.last {
+                    // 队列耗尽 = 复读末页(幂等重拉面,免限时闸拖慢用例)
                     conn.sendLine(Data((reply(id, .object([
                         "entries": .array(entries),
                         "total": .int(total),
@@ -90,7 +91,7 @@ final class ClipboardViewModelTests: XCTestCase {
                 if !deviceErrors.isEmpty {
                     let msg = deviceErrors.removeFirst()
                     conn.sendLine(Data((replyError(id, code: 1, message: msg) + "\n").utf8))
-                } else if let devices = next(deviceSets, &deviceAt) {
+                } else if let devices = next(deviceSets, &deviceAt) ?? deviceSets.last {
                     conn.sendLine(Data((reply(id, .object([
                         "devices": .array(devices.map(deviceJSON)),
                         "stale": .bool(false),

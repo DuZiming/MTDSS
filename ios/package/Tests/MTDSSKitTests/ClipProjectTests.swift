@@ -9,15 +9,22 @@ import MTDSSKit
 /// 日历断言一律由 Calendar.current 现算期望值,不硬编码日期串。
 final class ClipProjectTests: XCTestCase {
 
-    /// 条目构造助手(测试面最小字段;text 形;last 在 ms 前——调用序即声明序)。
+    /// 条目构造助手(测试面最小字段;text 形;last 在 ms 前——调用序即声明序。
+    /// files 形按 kind.count 造足真实成员——clipSubtitle 数的是 files.count)。
     private func entry(
         id: String, origin: String, last: String? = nil, ms: Int64,
         kind: ClipKind = .text(chars: 1), totalSize: Int64 = 0,
         truncatedTotal: Int? = nil,
     ) -> ClipEntry {
-        ClipEntry(
+        let files: [ClipFile]
+        if case .files(let n) = kind {
+            files = (0..<n).map { ClipFile(name: "f\($0)", size: 0, path: nil, isDir: false) }
+        } else {
+            files = []
+        }
+        return ClipEntry(
             id: id, kind: kind, text: "样本", textTruncated: false,
-            files: [], totalSize: totalSize, truncatedTotal: truncatedTotal,
+            files: files, totalSize: totalSize, truncatedTotal: truncatedTotal,
             originDevice: origin, lastDevice: last ?? origin, lastCopiedMs: ms, thumbsN: 0)
     }
 
