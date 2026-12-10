@@ -2,6 +2,9 @@
 /// clip* 八方法)。薄封装:每方法一调用一类型化解析(信封由 IpcClient 剥,
 /// 错误帧转 RpcError)。线格式与 crates/daemon/src/api.rs clipboard_* 臂
 /// 对齐,golden crates/ipc/contract/clipboard.* 同源锁定。
+
+import Foundation
+
 extension IpcClient {
 
     /// clipboard.list {tab, filter, q, offset, limit} → ``ClipPage``。tab =

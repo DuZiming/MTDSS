@@ -184,7 +184,7 @@ public enum ClipboardModels {
     public static func clipThumbParams(id: String, index: Int) -> JSONValue {
         .object([
             "id": .string(id),
-            "index": .int(index),
+            "index": .int(Int64(index)),
         ])
     }
 
