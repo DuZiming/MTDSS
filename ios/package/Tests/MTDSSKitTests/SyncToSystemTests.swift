@@ -1,5 +1,5 @@
 import XCTest
-import MTDSSKit
+@testable import MTDSSKit
 
 /// 同步写回决策矩阵 + 写回空转闸(V4-2m iOS Task 7;android
 /// SyncToSystemTest/WriteBackGateTest 同构):``SyncAction`` 纯决策面
