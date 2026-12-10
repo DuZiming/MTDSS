@@ -471,8 +471,8 @@ fn decode_frames(bytes: &[u8]) -> Result<Vec<ClipboardBatch>, String> {
 
 /// 尾推装配(阻塞池内跑):本机条目中比对端 max_last_copied_ms **严格更
 /// 新**者(独有/置顶翻新的并集子集;≤HISTORY_KEEP,轮换帽已收敛),全量
-/// 载荷(缩略图 blob 现读,悬空引用 → 空字节与 serve 同口径)。无推面
-/// 返回 None(零往返)。墓碑不随尾推(漏面见模块注)。
+/// 载荷(缩略图/位图 DIB blob 现读,悬空引用 → 空字节与 serve 同口径)。
+/// 无推面返回 None(零往返)。墓碑不随尾推(漏面见模块注)。
 fn build_tail_push(store: &crate::clipboard::ClipboardStore, max_peer: u64) -> Option<ClipboardPush> {
     let tail: Vec<ClipEntry> = store
         .entries()
@@ -490,7 +490,9 @@ fn build_tail_push(store: &crate::clipboard::ClipboardStore, max_peer: u64) -> O
                 .iter()
                 .map(|r| store.thumb_bytes(r).unwrap_or_default())
                 .collect();
-            to_proto(e, &jpegs)
+            // 位图 DIB 同法现读(终审修;悬空 → 空字节,线上照发)
+            let dib = store.entry_dib_bytes(e).unwrap_or_default();
+            to_proto(e, &jpegs, &dib)
         })
         .collect();
     Some(ClipboardPush {
@@ -500,7 +502,7 @@ fn build_tail_push(store: &crate::clipboard::ClipboardStore, max_peer: u64) -> O
 }
 
 /// 增量推一程(广播 spawn 任务体内):按 id 从 store 现读载荷——在场 =
-/// 条目全量(thumb blob 现读,阻塞池收口);不在场且墓碑在场 = 墓碑
+/// 条目全量(thumb/DIB blob 现读,阻塞池收口);不在场且墓碑在场 = 墓碑
 /// (删除 id 的传播面);双缺(已被轮换退役)静默跳过。空载荷零往返。
 async fn push_ids_to(
     state: &Arc<DaemonState>,
@@ -523,7 +525,9 @@ async fn push_ids_to(
                         .iter()
                         .map(|r| store2.thumb_bytes(r).unwrap_or_default())
                         .collect();
-                    entries.push(to_proto(&e, &jpegs));
+                    // 位图 DIB 同法现读(终审修;悬空 → 空字节,线上照发)
+                    let dib = store2.entry_dib_bytes(&e).unwrap_or_default();
+                    entries.push(to_proto(&e, &jpegs, &dib));
                 } else if let Some(t) = all_tombs.iter().find(|t| &t.id == id) {
                     tombs.push(mtdss_proto::ctrl::ClipboardTombstone::from(t));
                 }

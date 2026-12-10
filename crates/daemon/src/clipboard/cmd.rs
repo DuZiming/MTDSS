@@ -20,7 +20,7 @@
 use mtdss_ipc::EventFrame;
 use std::sync::Arc;
 
-use crate::clipboard::ClipEntry;
+use crate::clipboard::{ClipEntry, ClipboardStore};
 use crate::state::DaemonState;
 
 /// 通道容量:写/开关都是人手速事件,32 深度远超背压需要;满即弃
@@ -88,19 +88,28 @@ pub(crate) struct ClipDirectClaim {
 }
 
 /// 条目 → 写系统剪切板命令(R1 装配单点,按 kind:文字
-/// [`ClipCmd::SetText`] / 文件 [`ClipCmd::SetDeferredFiles`] 延迟渲染壳)。
-/// clipboard.copy 臂与 autosync 引擎共用——同一写入口,防回声表自动覆盖
-/// 两面的回声(clipwin.rs 防回声节)。
-pub(crate) fn write_cmd_for(entry: &ClipEntry) -> ClipCmd {
+/// [`ClipCmd::SetText`] / 文件 [`ClipCmd::SetDeferredFiles`] 延迟渲染壳 /
+/// 位图 [`ClipCmd::SetImage`])。clipboard.copy 臂与 autosync 引擎共用
+/// ——同一写入口,防回声表自动覆盖两面的回声(clipwin.rs 防回声节)。
+/// **None = 位图臂 DIB blob 缺失**(终审修:DIB 载荷住 blob,悬空/落败
+/// 不可写回)——调用方静默跳过本写(写空 DIB 无意义,也不得覆写用户现
+/// 行板);文字/文件臂恒 Some。
+pub(crate) fn write_cmd_for(store: &ClipboardStore, entry: &ClipEntry) -> Option<ClipCmd> {
     if entry.is_files {
-        ClipCmd::SetDeferredFiles {
+        Some(ClipCmd::SetDeferredFiles {
             entry_id: entry.id.clone(),
-        }
+        })
     } else if entry.is_image {
-        // R5:位图条目 = DIB 原样写回(零转换保真)。
-        ClipCmd::SetImage(entry.image_dib.clone())
+        // R5:位图条目 = DIB 原样写回(零转换保真);字节住 blob 现读。
+        match store.entry_dib_bytes(entry) {
+            Some(dib) if !dib.is_empty() => Some(ClipCmd::SetImage(dib)),
+            _ => {
+                tracing::warn!(id = %entry.id, "位图条目 DIB blob 缺失,写回跳过");
+                None
+            }
+        }
     } else {
-        ClipCmd::SetText(entry.text.clone())
+        Some(ClipCmd::SetText(entry.text.clone()))
     }
 }
 

@@ -40,8 +40,10 @@ pub(crate) const HISTORY_KEEP: usize = 200; // R5 用户钦定:保留最近 200 
 pub(crate) const HISTORY_TTL_MS: u64 = 90 * 24 * 3600 * 1000;
 /// 墓碑 TTL(30 天;过期即忘,对端迟到的旧删除不再压制条目)。
 pub(crate) const TOMB_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
-/// 剪切板存储熔断字节(spec §2):store 快照序列化超过即放弃本次落盘
-/// (熔断保活力,内存面不受影响)。
+/// 剪切板存储熔断字节(spec §2;终审修口径):条目面核算 = 镜像 JSON
+/// 序列化 + 位图 DIB 有效负载(blob 在盘,估算仍按真实字节计——诚实面,
+/// 见 merge::dib_payload_bytes)超过即按最老退役直至线下(内存面不受
+/// 影响)。
 pub(crate) const STORE_FUSE_BYTES: u64 = 32 * 1024 * 1024;
 /// store 写去抖窗(ms):高频复制下合并落盘,250ms 内只写一次盘。
 pub(crate) const WRITE_DEBOUNCE_MS: u64 = 250;
@@ -69,6 +71,31 @@ pub(crate) struct ThumbRef {
     pub file: String,
 }
 
+/// 位图条目的 DIB blob 面(终审修):DIB 原始字节住 blob 文件
+/// (`{home}/clipboard-thumbs/` 下的 `.dib` 件,与缩略图同目录同命名/安全
+/// 纪律),条目只持引用。untagged 双形态只为旧镜像兼容——历史落盘的
+/// `imageDib` 是内联字节数组,反序列化落 [`DibBlob::Inline`](store 载入
+/// 迁移面即落 blob 换引用),序列化恒引用形态(Inline 构造面只在反序列
+/// 化,落盘镜像不再内联)。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub(crate) enum DibBlob {
+    /// blob 引用形态(序列化恒此形态)。
+    Ref(ThumbRef),
+    /// 旧镜像内联字节形态(仅反序列化兼容面;load 后由 store 迁移清零)。
+    Inline(Vec<u8>),
+}
+
+impl DibBlob {
+    /// 引用形态的 blob 引用(Inline 残留 = None,不持盘上件)。
+    pub(crate) fn file(&self) -> Option<&ThumbRef> {
+        match self {
+            Self::Ref(r) => Some(r),
+            Self::Inline(_) => None,
+        }
+    }
+}
+
 /// 剪切板条目(文字或文件;id 见 [`text_entry_id`]/[`files_entry_id`])。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
@@ -85,11 +112,13 @@ pub(crate) struct ClipEntry {
     pub files: Vec<ClipFile>,
     /// R5 位图条目标记(截图/画图拷图;CF_DIB 捕获)。三态:is_files=
     /// 文件 / is_image=位图 / 双 false=文字。渲染走 thumbs[0](JPEG),
-    /// 写回走 image_dib。
+    /// 写回走 DIB blob 现读。
     pub is_image: bool,
-    /// 位图条目的原始 DIB 字节(写回 CF_DIB 零转换;≤24 MiB 捕获帽)。
-    /// 非位图条目恒空。
-    pub image_dib: Vec<u8>,
+    /// 位图条目的 DIB 存储(终审修:载荷住 blob 文件,与缩略图同目录同
+    /// 纪律;≤24 MiB 捕获帽)。None = 非位图,或引用未立(对端悬空/落败
+    /// ——写回/推线降级臂照常)。旧镜像的内联字节数组形态仅存续于反序
+    /// 列化兼容([`DibBlob::Inline`]),store 载入迁移面落 blob 换引用。
+    pub image_dib: Option<DibBlob>,
     /// 缩略图本地 blob 引用(≤[`THUMBS_PER_ENTRY`];线上是 JPEG 字节,
     /// 转换见模块注)。文字条目恒空。
     pub thumbs: Vec<ThumbRef>,
@@ -157,8 +186,14 @@ pub(crate) fn files_entry_id(origin_device: &str, files: &[ClipFile]) -> String 
 }
 
 /// `ClipEntry → proto::ClipboardEntry`:thumbs 由调用方读出 blob 的
-/// JPEG 字节传入(数量应与条目引用一致;本层不校验,纪律归 store)。
-pub(crate) fn to_proto(entry: &ClipEntry, thumb_jpegs: &[Vec<u8>]) -> mtdss_proto::ctrl::ClipboardEntry {
+/// JPEG 字节传入(数量应与条目引用一致;本层不校验,纪律归 store);
+/// 位图 DIB 同法(终审修:载荷住 blob)——调用方经 store 现读传入,空
+/// = 引用悬空(线上照发空字节,对端渲染面照常)。
+pub(crate) fn to_proto(
+    entry: &ClipEntry,
+    thumb_jpegs: &[Vec<u8>],
+    dib_bytes: &[u8],
+) -> mtdss_proto::ctrl::ClipboardEntry {
     mtdss_proto::ctrl::ClipboardEntry {
         id: entry.id.clone(),
         is_files: entry.is_files,
@@ -173,15 +208,17 @@ pub(crate) fn to_proto(entry: &ClipEntry, thumb_jpegs: &[Vec<u8>]) -> mtdss_prot
         origin_ms: entry.origin_ms,
         truncated_total: entry.truncated_total.unwrap_or(0),
         is_image: entry.is_image,
-        image_dib: entry.image_dib.clone(),
+        image_dib: dib_bytes.to_vec(),
     }
 }
 
 /// `proto::ClipboardEntry → ClipEntry`:thumbs 由调用方落 blob 后传入
-/// 已物化的引用(数量应与线上字节一致;本层不校验,纪律归 store)。
+/// 已物化的引用;位图 DIB 同法(终审修:线上字节先落 blob 拿引用)——
+/// 空字节/非位图传 None。数量/字节一致性由 store 纪律保证,本层不校验。
 pub(crate) fn from_proto(
     entry: mtdss_proto::ctrl::ClipboardEntry,
     thumb_refs: Vec<ThumbRef>,
+    dib_ref: Option<ThumbRef>,
 ) -> ClipEntry {
     ClipEntry {
         id: entry.id,
@@ -197,7 +234,7 @@ pub(crate) fn from_proto(
         origin_ms: entry.origin_ms,
         truncated_total: (entry.truncated_total != 0).then_some(entry.truncated_total),
         is_image: entry.is_image,
-        image_dib: entry.image_dib,
+        image_dib: dib_ref.map(DibBlob::Ref),
     }
 }
 
@@ -355,6 +392,37 @@ mod tests {
         assert_eq!(WRITE_DEBOUNCE_MS, 250);
     }
 
+    /// 旧镜像内联 imageDib 数组兼容(终审修):反序列化落 Inline(内联
+    /// 数组不误判引用);引用对象落 Ref;序列化恒引用/null 面(落盘镜像
+    /// 不再内联)。
+    #[test]
+    fn dib_blob_serde_dual_form() {
+        // 旧形态:内联数组 → Inline(store 载入迁移面的原料)
+        let inline: ClipEntry = serde_json::from_str(
+            r#"{"id":"i","isImage":true,"totalSize":4,"imageDib":[1,2,3,4]}"#,
+        )
+        .expect("旧内联形态可载");
+        assert_eq!(inline.image_dib, Some(DibBlob::Inline(vec![1, 2, 3, 4])));
+        assert!(inline.image_dib.as_ref().and_then(DibBlob::file).is_none(), "Inline 不持盘上件");
+        // 新形态:引用对象 → Ref
+        let refd: ClipEntry = serde_json::from_str(
+            r#"{"id":"i","isImage":true,"imageDib":{"file":"a.dib"}}"#,
+        )
+        .expect("引用形态可载");
+        assert_eq!(
+            refd.image_dib,
+            Some(DibBlob::Ref(ThumbRef { file: "a.dib".into() }))
+        );
+        // 序列化:Ref 形态输出引用对象;None 输出 null。
+        let j = serde_json::to_string(&refd).unwrap();
+        assert!(j.contains("\"imageDib\":{\"file\":\"a.dib\"}"), "引用形态落盘: {j}");
+        let none = serde_json::to_string(&ClipEntry::default()).unwrap();
+        assert!(none.contains("\"imageDib\":null"), "缺省 = null: {none}");
+        // Inline 形态序列化为数组(仅迁移失败残留的理论面,保真不丢字节)。
+        let ij = serde_json::to_string(&inline).unwrap();
+        assert!(ij.contains("\"imageDib\":[1,2,3,4]"), "Inline 残留保真: {ij}");
+    }
+
     /// proto 双向转换:字段逐一对齐(Task 1 的 proto 形态);thumbs 走
     /// 参数面(调用方供给字节/引用),ClipFile/ClipTomb 走 From 纯映射。
     #[test]
@@ -380,7 +448,7 @@ mod tests {
             ..Default::default()
         };
         let jpegs = vec![vec![0xFFu8, 0xD8], vec![0xFF, 0xD9]];
-        let wire = to_proto(&entry, &jpegs);
+        let wire = to_proto(&entry, &jpegs, &[]);
         assert_eq!(wire.id, entry.id);
         assert!(wire.is_files);
         assert_eq!(wire.thumbs.len(), 2);
@@ -390,10 +458,33 @@ mod tests {
         // Some 值原样过线往返。
         assert_eq!(wire.truncated_total, 7);
         // 反向:落 blob 后的引用传入,本地形态恢复引用(不含字节)。
-        let back = from_proto(wire, entry.thumbs.clone());
+        let back = from_proto(wire, entry.thumbs.clone(), None);
         assert_eq!(back, entry);
         assert_eq!(back.thumbs[1].file, "t1.jpg", "本地 = blob 引用");
         assert_eq!(back.truncated_total, Some(7), "截断面往返同值");
+        // 位图条目(终审修):线上 DIB = 真实字节(调用方 blob 现读),
+        // 本地 = blob 引用;跨端字节保真往返。
+        let dib = vec![1u8, 2, 3, 4, 5];
+        let img = ClipEntry {
+            id: "img".into(),
+            is_image: true,
+            total_size: dib.len() as u64,
+            origin_device: "dev-a".into(),
+            last_device: "dev-a".into(),
+            last_copied_ms: 3,
+            origin_ms: 3,
+            thumbs: vec![ThumbRef { file: "cover.jpg".into() }],
+            image_dib: Some(DibBlob::Ref(ThumbRef { file: "a.dib".into() })),
+            ..Default::default()
+        };
+        let wire_img = to_proto(&img, &[b"jpeg".to_vec()], &dib);
+        assert_eq!(wire_img.image_dib, dib, "线上 = DIB 真实字节");
+        let back_img = from_proto(
+            wire_img,
+            img.thumbs.clone(),
+            Some(ThumbRef { file: "a.dib".into() }),
+        );
+        assert_eq!(back_img, img, "跨端往返字节保真(引用形态恢复)");
         // 文字条目:thumbs 恒空,两侧一致;未截断 = 0 = None(双形态等价)。
         let text = ClipEntry {
             id: text_entry_id("hi"),
@@ -406,10 +497,10 @@ mod tests {
             origin_ms: 1,
             ..Default::default()
         };
-        let wire_text = to_proto(&text, &[]);
+        let wire_text = to_proto(&text, &[], &[]);
         assert!(wire_text.thumbs.is_empty());
         assert_eq!(wire_text.truncated_total, 0, "未截断线上 = 0");
-        let back_text = from_proto(wire_text, Vec::new());
+        let back_text = from_proto(wire_text, Vec::new(), None);
         assert_eq!(back_text, text);
         assert_eq!(back_text.truncated_total, None);
         // 墓碑 From 纯映射。

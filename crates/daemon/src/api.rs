@@ -2451,11 +2451,14 @@ async fn clipboard_make_newest(state: &Arc<DaemonState>, params: Value) -> Resul
 /// 事件可看,copy 永不被自动同步波及)。未知 id = 业务错(状态相关)。
 async fn clipboard_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let id = need_str(&params, "id")?;
-    let entry = state
-        .clipboard()
+    let store = state.clipboard();
+    let entry = store
         .get(&id)
         .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
-    state.clip_cmd_send(write_cmd_for(&entry));
+    // 位图臂 DIB blob 缺失 → None = 静默跳过(不覆写用户现行板,cmd 注)
+    if let Some(cmd) = write_cmd_for(&store, &entry) {
+        state.clip_cmd_send(cmd);
+    }
     Ok(json!({ "ok": true }))
 }
 
@@ -3293,7 +3296,7 @@ mod tests {
             origin_ms: 7,
             truncated_total: Some(7),
             is_image: false,
-            image_dib: Vec::new(),
+            image_dib: None,
         };
         let v = clipboard_entry_json(&f);
         assert_eq!(

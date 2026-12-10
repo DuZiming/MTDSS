@@ -47,8 +47,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{
-    files_entry_id, text_entry_id, ClipEntry, ClipFile, ThumbRef, FILES_PER_ENTRY_CAP,
-    TEXT_CAPTURE_CAP, THUMB_MAX_BYTES, THUMB_WIDTH, THUMBS_PER_ENTRY,
+    files_entry_id, text_entry_id, ClipEntry, ClipFile, DibBlob, ThumbRef,
+    FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES, THUMB_WIDTH, THUMBS_PER_ENTRY,
 };
 use super::ClipboardStore;
 use crate::state::DaemonState;
@@ -191,7 +191,7 @@ pub(crate) fn build_files_entry_with_thumbs(
         origin_ms: 0,
         truncated_total: None,
         is_image: false,
-        image_dib: Vec::new(),
+        image_dib: None,
     }
 }
 
@@ -200,8 +200,9 @@ pub(crate) fn build_files_entry_with_thumbs(
 /// 同量级,单条目不破面。
 pub(crate) const IMAGE_DIB_CAP: usize = 24 * 1024 * 1024;
 
-/// R5 位图条目装配(CF_DIB 捕获;纯函数 + store 落缩略 blob,FFI 读字
-/// 节归 clipwin)。DIB 前置 BM 头借 `image` 的 bmp 解码器出真图(24/32
+/// R5 位图条目装配(CF_DIB 捕获;纯函数 + store 落缩略/DIB blob(终审
+/// 修:载荷住 blob,条目持引用),FFI 读字节归 clipwin)。DIB 前置 BM 头
+/// 借 `image` 的 bmp 解码器出真图(24/32
 /// bpp 未压缩/RLE 均解),缩略走既有 encode_budgeted 管线(≤64 KiB 恒
 /// 收口);id=sha256(DIB) 同图幂等。解不开/超帽 = None(不入库,按
 /// 「无可捕获」落空)。
@@ -229,12 +230,15 @@ pub(crate) fn build_image_entry(
         IMAGE_RENDER_MAX_BYTES,
     )?;
     let tref = store.put_thumb(&thumb);
+    // 终审修:DIB 载荷住 blob(与缩略图同纪律),条目只持引用——内联
+    // 单截图 ~15MiB 会把镜像撑爆 32MiB 保险丝。
+    let dref = store.put_dib(&dib);
     let total = dib.len() as u64;
     Some(crate::clipboard::ClipEntry {
         id: crate::clipboard::image_entry_id(&dib),
         is_files: false,
         is_image: true,
-        image_dib: dib,
+        image_dib: Some(DibBlob::Ref(dref)),
         text: String::new(),
         chars: 0,
         files: Vec::new(),
@@ -402,6 +406,13 @@ mod tests {
         assert_eq!(e1.id, crate::clipboard::image_entry_id(&dib), "id=sha256(DIB)");
         assert_eq!(e1.total_size, dib.len() as u64);
         assert_eq!(e1.thumbs.len(), 1, "渲染缩略图恰一张");
+        // 终审修:DIB 载荷住 blob(引用形态),写回取面读回同字节
+        assert!(
+            matches!(&e1.image_dib, Some(DibBlob::Ref(_))),
+            "DIB 须引用形态: {:?}",
+            e1.image_dib
+        );
+        assert_eq!(store.entry_dib_bytes(&e1).unwrap(), dib, "blob 字节保真");
         let e2 = build_image_entry(&store, "dev-b", dib.clone(), 99).expect("再建");
         assert_eq!(e1.id, e2.id, "同字节幂等同 id");
         // 超帽:None(不放大为错误)

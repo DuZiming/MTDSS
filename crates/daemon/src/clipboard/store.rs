@@ -1,22 +1,24 @@
 //! clipboard.json 本地存储(V4-2 T3):内存权威 + 去抖原子写 + 轮换/保险丝 + blob。
 //!
-//! **形态拆分**(spec §2):条目元数据+文字内容 = `{home}/clipboard.json`
-//! (`{"entries":[…],"tombstones":[…]}`);缩略图 = blob 目录
-//! `{home}/clipboard-thumbs/`(条目持 [`ThumbRef`] 文件名引用);文件
-//! 粘贴缓存 = `{home}/clip-cache/<entry_id>/`(本机粘贴面,随条目退役/
-//! 墓碑删除清理)。
+//! **形态拆分**(spec §2;终审修扩面):条目元数据+文字内容 =
+//! `{home}/clipboard.json`(`{"entries":[…],"tombstones":[…]}`);缩略图
+//! 与位图 DIB 载荷 = blob 目录 `{home}/clipboard-thumbs/`(条目持
+//! [`ThumbRef`] 文件名引用,DIB 为 `.dib` 件;绝不内联进 JSON——单截图
+//! ~15MiB 内联会把镜像撑爆保险丝);文件粘贴缓存 = `{home}/clip-cache/
+//! <entry_id>/`(本机粘贴面,随条目退役/墓碑删除清理)。
 //!
 //! **写面**:内存 `Mutex<StoreInner>` 为权威;专属写线程
 //! (`std::thread` + mpsc 定时等待,**非 tokio worker**——store 由 async
 //! 调用但不得占用 worker;brief 的「park_timeout 去抖」语义以 mpsc 原生
 //! `recv_timeout` 承载:同为无忙等定时挂起,免 park/unpark 跨线程簿记)
-//! 承担落盘:变更把整镜像序列化后投递,线程按 [`WRITE_DEBOUNCE_MS`]
-//! **前沿去抖**合并(首个变更定窗,窗内后续变更覆盖式并入,一窗一写,
-//! 捕获风暴不逐条刷盘),落盘复用 [`crate::session::write_atomic`](同
-//! 目录临时件 fsync 后 rename,半写不可见)。[`ClipboardStore::flush`]
-//! 是同步屏障:Flush 与 Dirty 同队列 FIFO,应答即此前全部变更已落盘
-//! (daemon shutdown 调;store 弃时写线程写尽待写体再退,尽力而为的临终
-//! 补写)。
+//! 承担落盘:变更投递**整镜像快照**(克隆面,持锁只做确定性整形),线
+//! 程在锁外完成序列化(终审修:整镜像序列化最坏 32MiB 级 CPU,持锁会
+//! 堵死快照读面)后按 [`WRITE_DEBOUNCE_MS`] **前沿去抖**合并(首个变更
+//! 定窗,窗内后续变更覆盖式并入,一窗一写,捕获风暴不逐条刷盘),落盘
+//! 复用 [`crate::session::write_atomic`](同目录临时件 fsync 后 rename,
+//! 半写不可见)。[`ClipboardStore::flush`] 是同步屏障:Flush 与 Dirty 同
+//! 队列 FIFO,应答即此前全部变更已落盘(daemon shutdown 调;store 弃时
+//! 写线程写尽待写体再退,尽力而为的临终补写)。
 //!
 //! **损坏面**(沿 [`crate::taskstore`] 先例):解析失败/非 UTF-8 → 改名
 //! `clipboard.json.bad-<ts>` 留底后从空重开 + warn。与任务记录口径的
@@ -25,7 +27,7 @@
 //!
 //! **轮换/清扫**(写路径收口):每次变更调 [`super::merge::rotate`]
 //! (200 条帽(R5 用户钦定)/90 天 TTL/32 MiB 保险丝三闸,按 last_copied_ms 退役最老,
-//! merge 纯函数承载),退役条目同步清 thumbs blob 与
+//! merge 纯函数承载),退役条目同步清 thumbs/DIB blob 与
 //! clip-cache;墓碑 30 天([`TOMB_TTL_MS`])过期同路径清扫。退役与墓碑
 //! 清扫都是本地策略,不传播(spec §1#2)。
 //!
@@ -52,12 +54,14 @@ use crate::session::write_atomic;
 
 use super::merge;
 use super::{
-    ClipEntry, ClipFile, ClipTomb, ThumbRef, STORE_FUSE_BYTES, TOMB_TTL_MS, WRITE_DEBOUNCE_MS,
+    ClipEntry, ClipFile, ClipTomb, DibBlob, ThumbRef, STORE_FUSE_BYTES, TOMB_TTL_MS,
+    WRITE_DEBOUNCE_MS,
 };
 
 /// home 下剪切板镜像文件名。
 const STORE_FILE: &str = "clipboard.json";
-/// 缩略图 blob 目录名(存 `{home}/clipboard-thumbs/`)。
+/// blob 目录名(存 `{home}/clipboard-thumbs/`;缩略图 `.jpg` 与位图 DIB
+/// `.dib` 同目录同纪律,终审修)。
 const THUMBS_DIR: &str = "clipboard-thumbs";
 /// 文件粘贴缓存根目录名(条目子目录 = `{home}/clip-cache/<id>/`)。
 const CLIP_CACHE_DIR: &str = "clip-cache";
@@ -66,8 +70,9 @@ const CLIP_CACHE_DIR: &str = "clip-cache";
 /// 锁下经 schedule_write_locked 投递,flush 锁外投递——写线程侧零锁(不
 /// 碰 inner),锁内发送只是入队,不等写线程,与生产者无锁序交互面。
 enum WriteMsg {
-    /// 已序列化的最新镜像体(窗内覆盖式并入:只落最新)。
-    Dirty(String),
+    /// 最新镜像快照(窗内覆盖式并入:只落最新;序列化在写线程锁外收口,
+    /// 终审修)。
+    Dirty(StoreDump),
     /// 屏障:先把待写体落盘再应答(flush 同步语义)。
     Flush(Sender<()>),
 }
@@ -233,7 +238,12 @@ impl ClipboardStore {
             .is_some_and(|e| t.deleted_ms >= e.last_copied_ms);
         if tomb_wins_locally {
             if let Some(e) = inner.entries.remove(&t.id) {
-                purge_artifacts(&self.home, &e.id, &e.thumbs);
+                purge_artifacts(
+                    &self.home,
+                    &e.id,
+                    &e.thumbs,
+                    e.image_dib.as_ref().and_then(DibBlob::file),
+                );
                 changed = true;
             }
         }
@@ -251,18 +261,7 @@ impl ClipboardStore {
     /// [`write_atomic`] 形状的二进制变体);失败不拦调用方——引用悬空,
     /// 取图侧 None(UI 无封面,条目照常)。
     pub(crate) fn put_thumb(&self, jpeg: &[u8]) -> ThumbRef {
-        let dir = self.home.join(THUMBS_DIR);
-        let _ = std::fs::create_dir_all(&dir);
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let name = format!(
-            "{:x}-{:x}.jpg",
-            now_ms(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        if let Err(err) = write_blob_atomic(&dir.join(&name), jpeg) {
-            tracing::warn!(%err, file = %name, "缩略图 blob 落盘失败(引用悬空,取图 None)");
-        }
-        ThumbRef { file: name }
+        put_blob(&self.home, jpeg, "jpg")
     }
 
     /// 取缩略图字节(退役/悬空/路径不安全引用 → None)。
@@ -273,6 +272,32 @@ impl ClipboardStore {
         std::fs::read(self.home.join(THUMBS_DIR).join(&r.file)).ok()
     }
 
+    /// 落一张位图 DIB blob(终审修:image_dib 载荷出 JSON 入盘,条目持
+    /// 引用;`.dib` 件与缩略图同目录同命名/安全纪律)。失败不拦调用方
+    /// ——引用悬空,取侧 None(写回/推线降级臂,条目照常)。
+    pub(crate) fn put_dib(&self, dib: &[u8]) -> ThumbRef {
+        put_blob(&self.home, dib, "dib")
+    }
+
+    /// 取位图 DIB 字节(退役/悬空/路径不安全引用 → None)。
+    pub(crate) fn dib_bytes(&self, r: &ThumbRef) -> Option<Vec<u8>> {
+        if !safe_blob_name(&r.file) {
+            return None;
+        }
+        std::fs::read(self.home.join(THUMBS_DIR).join(&r.file)).ok()
+    }
+
+    /// 条目 DIB 字节现读(写回/推线装配的统一取面):引用臂读 blob;迁
+    /// 移落败残留的 Inline 臂回内存字节(兜底,常规不可达);None = 非位
+    /// 图或引用未立。
+    pub(crate) fn entry_dib_bytes(&self, e: &ClipEntry) -> Option<Vec<u8>> {
+        match &e.image_dib {
+            Some(DibBlob::Ref(r)) => self.dib_bytes(r),
+            Some(DibBlob::Inline(bytes)) => (!bytes.is_empty()).then(|| bytes.clone()),
+            None => None,
+        }
+    }
+
     /// 撤一张 blob(V4-2 T5 评审修:serve push 臂对被压制/无变更条目的
     /// 本调用新落件即撤,孤儿稳态泄漏半边收口;put_thumb 恒换新名,撤
     /// 的是调用方刚拿到的引用,不伤已存条目)。尽力而为(NotFound/竞态
@@ -281,6 +306,12 @@ impl ClipboardStore {
         if safe_blob_name(&r.file) {
             let _ = std::fs::remove_file(self.home.join(THUMBS_DIR).join(&r.file));
         }
+    }
+
+    /// 撤一张 DIB blob(push 压制臂;与 [`Self::remove_thumb`] 同撤面
+    /// ——同目录同纪律,撤的是调用方刚拿到的引用,不伤已存条目)。
+    pub(crate) fn remove_dib(&self, r: &ThumbRef) {
+        self.remove_thumb(r);
     }
 
     /// 同步屏障:排干写线程——此前全部变更已落盘后返回(daemon shutdown
@@ -305,21 +336,26 @@ impl ClipboardStore {
         self.writes.load(Ordering::Relaxed)
     }
 
-    /// 孤儿缩略图清扫(V4-2 T6 缓债②的余下半边):枚举
-    /// `clipboard-thumbs/` 盘上文件,删除**无活条目引用**的(名称差集)
-    /// ——serve push 臂只收口了「被压制/无变更条目本次新落件即撤」的
-    /// 一半;「upsert true 走折叠臂时既有条目保留旧 refs、本次新落 refs
-    /// 被弃」的另一半是 store 级缓债,差集清扫一并收口(全量对账收口
-    /// 处调一次,sync 消费;测试直驱)。返回删除数。尽力而为(读目录
-    /// 失败 = 目录未建,零孤儿;单件删除失败不拦)。竞态面:并发
-    /// put_thumb(捕获/对端应用)刚落未挂引用的窗内可被误扫——后果 =
-    /// 引用悬空取图 None(UI 无封面,条目照常),store 注既定口径,
-    /// 可丢便利数据下不成比例防御。
+    /// 孤儿缩略图/DIB 清扫(V4-2 T6 缓债②的余下半边;终审修扩面 DIB):
+    /// 枚举 `clipboard-thumbs/` 盘上文件,删除**无活条目引用**的(名称
+    /// 差集;活引用面 = thumbs refs + 位图 DIB refs)——serve push 臂只收
+    /// 口了「被压制/无变更条目本次新落件即撤」的一半;「upsert true 走折
+    /// 叠臂时既有条目保留旧 refs、本次新落 refs 被弃」的另一半是 store 级
+    /// 缓债,差集清扫一并收口(全量对账收口处调一次,sync 消费;测试直
+    /// 驱)。返回删除数。尽力而为(读目录失败 = 目录未建,零孤儿;单件删
+    /// 除失败不拦)。竞态面:并发 put(捕获/对端应用/载入迁移)刚落未挂
+    /// 引用的窗内可被误扫——后果 = 引用悬空取图 None(UI 无封面,条目照
+    /// 常),store 注既定口径,可丢便利数据下不成比例防御。
     pub(crate) fn sweep_orphan_thumbs(&self) -> usize {
         let referenced: std::collections::HashSet<String> = lock_ok(&self.inner)
             .entries
             .values()
-            .flat_map(|e| e.thumbs.iter().map(|t| t.file.clone()))
+            .flat_map(|e| {
+                e.thumbs
+                    .iter()
+                    .map(|t| t.file.clone())
+                    .chain(e.image_dib.iter().filter_map(|d| d.file().map(|r| r.file.clone())))
+            })
             .collect();
         let dir = self.home.join(THUMBS_DIR);
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -339,25 +375,31 @@ impl ClipboardStore {
     }
 
     /// 写路径收口:轮换三闸(条数/TTL/保险丝,经 [`merge::rotate`])+
-    /// 墓碑 30 天清扫;退役条目同步清 thumbs blob 与 clip-cache(差集
-    /// 面识别退役者,不 clone 全量)。返回是否发生轮换/清扫(并入本次
+    /// 墓碑 30 天清扫;退役条目同步清 thumbs/DIB blob 与 clip-cache(差
+    /// 集面识别退役者,不 clone 全量)。返回是否发生轮换/清扫(并入本次
     /// 变更面)。**持 inner 锁调用**。
     fn rotate_and_gc_locked(&self, inner: &mut StoreInner) -> bool {
         let now = now_ms();
         let tombs_swept = sweep_expired_tombs(&mut inner.tombs, now);
         // 轮换走 Vec 面(merge 纯函数签名);退役 = 前后差集,清产物
         let mut entries: Vec<ClipEntry> = inner.entries.values().cloned().collect();
-        let before: Vec<(String, Vec<ThumbRef>)> = entries
+        let before: Vec<(String, Vec<ThumbRef>, Option<ThumbRef>)> = entries
             .iter()
-            .map(|e| (e.id.clone(), e.thumbs.clone()))
+            .map(|e| {
+                (
+                    e.id.clone(),
+                    e.thumbs.clone(),
+                    e.image_dib.as_ref().and_then(DibBlob::file).cloned(),
+                )
+            })
             .collect();
         merge::rotate(&mut entries, now, STORE_FUSE_BYTES);
         let survivors: std::collections::HashSet<&str> =
             entries.iter().map(|e| e.id.as_str()).collect();
         let mut purged = 0usize;
-        for (id, thumbs) in &before {
+        for (id, thumbs, dib) in &before {
             if !survivors.contains(id.as_str()) {
-                purge_artifacts(&self.home, id, thumbs);
+                purge_artifacts(&self.home, id, thumbs, dib.as_ref());
                 purged += 1;
             }
         }
@@ -368,22 +410,18 @@ impl ClipboardStore {
         purged > 0 || tombs_swept
     }
 
-    /// 内存面 → 镜像体序列化并投递写线程(去抖合并落盘)。**持 inner
-    /// 锁调用**(确定性快照,无撕裂面):条目按 last_copied_ms 降序、墓
-    /// 碑按 deleted_ms 升序整形,文件内容确定(人读/排障/对账原料稳定)。
-    /// 序列化失败(理论不可达:纯数据面)跳过本次投递,不写半个文件。
+    /// 内存面 → 镜像快照投递写线程(去抖合并落盘)。**持 inner 锁调用**,
+    /// 只做确定性快照整形(克隆面;终审修:序列化挪出锁——整镜像序列化
+    /// 最坏 32MiB 级 CPU,持锁会堵死快照/读者,改由写线程锁外收口):
+    /// 条目按 last_copied_ms 降序、墓碑按 deleted_ms 升序整形,文件内容
+    /// 确定(人读/排障/对账原料稳定)。投递失败(写线程已死,store 弃
+    /// 中)静默——内存权威面不受影响。
     fn schedule_write_locked(&self, inner: &StoreInner) {
         let mut entries: Vec<ClipEntry> = inner.entries.values().cloned().collect();
         sort_entries_desc(&mut entries);
         let mut tombstones: Vec<ClipTomb> = inner.tombs.values().cloned().collect();
         sort_tombs(&mut tombstones);
-        let dump = StoreDump { entries, tombstones };
-        match serde_json::to_string(&dump) {
-            Ok(body) => {
-                let _ = self.tx.send(WriteMsg::Dirty(body));
-            }
-            Err(err) => tracing::warn!(%err, "clipboard.json 序列化失败,跳过本次落盘"),
-        }
+        let _ = self.tx.send(WriteMsg::Dirty(StoreDump { entries, tombstones }));
     }
 }
 
@@ -418,6 +456,9 @@ fn load_state(home: &Path) -> (HashMap<String, ClipEntry>, HashMap<String, ClipT
                     .into_iter()
                     .map(|mut e| {
                         canonicalize_files(&mut e.files);
+                        // 存量迁移(终审修):旧镜像内联 imageDib 数组 →
+                        // blob 换引用(下一次去抖写持久化引用形态)
+                        migrate_inline_dib(home, &mut e);
                         (e.id.clone(), e)
                     })
                     .collect();
@@ -432,6 +473,22 @@ fn load_state(home: &Path) -> (HashMap<String, ClipEntry>, HashMap<String, ClipT
         },
     }
     (HashMap::new(), HashMap::new())
+}
+
+/// 存量迁移(终审修):旧镜像的 `imageDib` 内联字节数组 → blob 文件换
+/// 引用(`.dib` 件,与缩略图同纪律)。Ref/None 形态原样过(幂等);落
+/// 盘失败持悬空引用(同 put_blob 纪律,取侧 None 降级——不保留内联面
+/// 防镜像再被 15MiB 级载荷撑爆)。下次去抖写起,落盘镜像恒引用形态。
+fn migrate_inline_dib(home: &Path, e: &mut ClipEntry) {
+    // take 后按形态还回:仅 Inline 臂换引用,Ref/None 原样保留(if-let
+    // 挂 take 会把不匹配臂的值吞成 None——重开面即丢引用,此坑勿踩)。
+    match e.image_dib.take() {
+        Some(DibBlob::Inline(dib)) => {
+            tracing::debug!(id = %e.id, bytes = dib.len(), "存量内联 DIB 迁移:落 blob 换引用");
+            e.image_dib = Some(DibBlob::Ref(put_blob(home, &dib, "dib")));
+        }
+        other => e.image_dib = other,
+    }
 }
 
 /// 损坏兜底(taskstore 同款):改名 `.bad-<ts>` 留底后从空开始(毫秒戳
@@ -474,10 +531,11 @@ fn wait_flush_ack(rx: &mpsc::Receiver<()>, bound: Duration) -> bool {
 
 /// 写线程主体(模块内唯一磁盘写者):**前沿去抖**——首个变更定窗
 /// ([`WRITE_DEBOUNCE_MS`]),窗内新体覆盖并入,窗到点一写;flush 屏障
-/// 即时落盘后应答。无待写体时阻塞等信(零忙等);发送端全弃(store 已
-/// 弃)时写尽待写体再退(临终补写)。
+/// 即时落盘后应答。序列化在本线程锁外收口(终审修,见
+/// schedule_write_locked 注)。无待写体时阻塞等信(零忙等);发送端全
+/// 弃(store 已弃)时写尽待写体再退(临终补写)。
 fn writer_loop(rx: mpsc::Receiver<WriteMsg>, path: PathBuf, writes: Arc<AtomicU64>) {
-    let mut pending: Option<String> = None;
+    let mut pending: Option<StoreDump> = None;
     let mut deadline: Option<Instant> = None;
     let mut last_err: Option<String> = None;
     loop {
@@ -486,15 +544,15 @@ fn writer_loop(rx: mpsc::Receiver<WriteMsg>, path: PathBuf, writes: Arc<AtomicU6
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => {
                     // 去抖窗到点且无新变更并入:落盘最新体,清窗
-                    if let Some(body) = pending.take() {
-                        write_once(&path, &body, &writes, &mut last_err);
+                    if let Some(dump) = pending.take() {
+                        write_once(&path, &dump, &writes, &mut last_err);
                     }
                     deadline = None;
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(body) = pending.take() {
-                        write_once(&path, &body, &writes, &mut last_err);
+                    if let Some(dump) = pending.take() {
+                        write_once(&path, &dump, &writes, &mut last_err);
                     }
                     return;
                 }
@@ -505,15 +563,15 @@ fn writer_loop(rx: mpsc::Receiver<WriteMsg>, path: PathBuf, writes: Arc<AtomicU6
             },
         };
         match msg.expect("两分支返回必为 Some(其余路径已 return/continue)") {
-            WriteMsg::Dirty(body) => {
+            WriteMsg::Dirty(dump) => {
                 if deadline.is_none() {
                     deadline = Some(Instant::now() + Duration::from_millis(WRITE_DEBOUNCE_MS));
                 }
-                pending = Some(body); // 窗内覆盖式合并:只落最新
+                pending = Some(dump); // 窗内覆盖式合并:只落最新
             }
             WriteMsg::Flush(ack) => {
-                if let Some(body) = pending.take() {
-                    write_once(&path, &body, &writes, &mut last_err);
+                if let Some(dump) = pending.take() {
+                    write_once(&path, &dump, &writes, &mut last_err);
                 }
                 deadline = None;
                 let _ = ack.send(()); // 排干后应答(屏障语义)
@@ -522,11 +580,26 @@ fn writer_loop(rx: mpsc::Receiver<WriteMsg>, path: PathBuf, writes: Arc<AtomicU6
     }
 }
 
-/// 单次落盘(写线程唯一磁盘触点):成功计数 + 恢复 info;失败不驻留重
-/// 试(不空转)——限频 warn(错误文案变化才记),镜像自愈走下一次变更
-/// 全量补写 + 对端对账(模块注「写失败活力面」)。
-fn write_once(path: &Path, body: &str, writes: &AtomicU64, last_err: &mut Option<String>) {
-    match write_atomic(path, body) {
+/// 单次落盘(写线程唯一磁盘触点):先序列化(终审修:序列化在写线程
+/// ——出锁收口,见 schedule_write_locked 注),成功计数 + 恢复 info;
+/// 序列化/落盘失败不驻留重试(不空转)——限频 warn(错误文案变化才
+/// 记),镜像自愈走下一次变更全量补写 + 对端对账(模块注「写失败活力
+/// 面」)。
+fn write_once(path: &Path, dump: &StoreDump, writes: &AtomicU64, last_err: &mut Option<String>) {
+    // 纯数据面序列化理论不可达;失败按落盘失败同口径(限频 warn,不写
+    // 半个文件)
+    let body = match serde_json::to_string(dump) {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = err.to_string();
+            if last_err.as_deref() != Some(msg.as_str()) {
+                tracing::warn!(%err, "clipboard.json 序列化失败,跳过本次落盘");
+                *last_err = Some(msg);
+            }
+            return;
+        }
+    };
+    match write_atomic(path, &body) {
         Ok(()) => {
             if last_err.take().is_some() {
                 tracing::info!("clipboard.json 落盘恢复(全量补写已愈合镜像)");
@@ -586,9 +659,10 @@ fn safe_blob_name(name: &str) -> bool {
         && name != ".."
 }
 
-/// 清退役/被删条目的本地产物:clip-cache 条目目录 + thumbs blob 文件
-/// (尽力而为:NotFound/竞态无害,不拦内存面)。
-fn purge_artifacts(home: &Path, id: &str, thumbs: &[ThumbRef]) {
+/// 清退役/被删条目的本地产物:clip-cache 条目目录 + thumbs/DIB blob 文件
+/// (尽力而为:NotFound/竞态无害,不拦内存面;dib 引用经
+/// [`DibBlob::file`] 面,Inline 残留无盘上件)。
+fn purge_artifacts(home: &Path, id: &str, thumbs: &[ThumbRef], dib: Option<&ThumbRef>) {
     if safe_blob_name(id) {
         let _ = std::fs::remove_dir_all(home.join(CLIP_CACHE_DIR).join(id));
     }
@@ -597,6 +671,29 @@ fn purge_artifacts(home: &Path, id: &str, thumbs: &[ThumbRef]) {
             let _ = std::fs::remove_file(home.join(THUMBS_DIR).join(&t.file));
         }
     }
+    if let Some(r) = dib {
+        if safe_blob_name(&r.file) {
+            let _ = std::fs::remove_file(home.join(THUMBS_DIR).join(&r.file));
+        }
+    }
+}
+
+/// blob 落盘公共体(终审修:缩略图 `.jpg` 与位图 DIB `.dib` 同目录同纪
+/// 律):唯一名(毫秒戳+序号,不共享——删一条不误伤他条)原子写;失败
+/// 不拦调用方——引用悬空,取侧 None。
+fn put_blob(home: &Path, bytes: &[u8], ext: &str) -> ThumbRef {
+    let dir = home.join(THUMBS_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = format!(
+        "{:x}-{:x}.{ext}",
+        now_ms(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    if let Err(err) = write_blob_atomic(&dir.join(&name), bytes) {
+        tracing::warn!(%err, file = %name, "blob 落盘失败(引用悬空,取图 None)");
+    }
+    ThumbRef { file: name }
 }
 
 /// blob 原子写([`write_atomic`] 的二进制变体:同目录唯一临时件写全
@@ -748,23 +845,30 @@ mod tests {
     }
 
     /// ② 轮换(brief):1001 条 → 盘上 ≤1000,最老(最小 last_copied_ms)
-    /// 被退役,且其 thumbs blob 与 clip-cache 同步清(不待落盘窗)。
+    /// 被退役,且其 thumbs/DIB blob(终审修)与 clip-cache 同步清(不待
+    /// 落盘窗)。
     #[test]
     fn rotation_caps_entries_and_purges_artifacts() {
         let dir = tempfile::tempdir().unwrap();
         let store = ClipboardStore::start(dir.path());
         let base = now_ms();
-        // 最老条目带 blob 与 clip-cache 产物,退役时必须一并清
+        // 最老条目带 blob/DIB blob 与 clip-cache 产物,退役时必须一并清
         let oldest = text_entry("oldest", base, "dev-a");
         let thumb = store.put_thumb(b"old-jpeg");
+        let dib = store.put_dib(b"old-dib-bytes");
         let mut with_thumb = oldest.clone();
         with_thumb.thumbs = vec![thumb.clone()];
+        with_thumb.is_image = true;
+        with_thumb.image_dib = Some(DibBlob::Ref(dib.clone()));
+        // total_size 钉小值:本测试钉条数闸,不受位图载荷核算干扰
+        with_thumb.total_size = 14;
         store.upsert(&with_thumb);
         let thumb_path = dir.path().join(THUMBS_DIR).join(&thumb.file);
+        let dib_path = dir.path().join(THUMBS_DIR).join(&dib.file);
         let cache_dir = dir.path().join(CLIP_CACHE_DIR).join(&oldest.id);
         std::fs::create_dir_all(&cache_dir).unwrap();
         std::fs::write(cache_dir.join("payload.bin"), b"x").unwrap();
-        assert!(thumb_path.exists());
+        assert!(thumb_path.exists() && dib_path.exists());
         for i in 1..=1000u64 {
             store.upsert(&text_entry(&format!("t{i}"), base + i, "dev-a"));
         }
@@ -775,6 +879,7 @@ mod tests {
         assert!(store.get(&oldest.id).is_none(), "最老条目被退役");
         assert!(store.get(&newest.id).is_some(), "最新条目保留");
         assert!(!thumb_path.exists(), "退役条目 blob 同步清");
+        assert!(!dib_path.exists(), "退役条目 DIB blob 同步清(终审修)");
         assert!(!cache_dir.exists(), "退役条目 clip-cache 同步清");
         // 落盘镜像一致:flush 后重开读回,盘上 ≤1000 且退役不在场
         store.flush();
@@ -1001,15 +1106,40 @@ mod tests {
                 .any(|t| t.id == e.id && t.deleted_ms == base + 20),
             "较新墓碑覆盖"
         );
-        // 持久:flush 后重开读回
+        // 位图条目臂(终审修):DIB blob 随条目摘除同清(镜像 thumbs 生命周期)
+        let dib = store.put_dib(b"del-dib-bytes");
+        let img = ClipEntry {
+            id: "img-del".into(),
+            is_image: true,
+            total_size: 12,
+            origin_device: "dev-a".into(),
+            last_device: "dev-a".into(),
+            last_copied_ms: base,
+            origin_ms: base,
+            image_dib: Some(DibBlob::Ref(dib.clone())),
+            ..Default::default()
+        };
+        store.upsert(&img);
+        let dib_path = dir.path().join(THUMBS_DIR).join(&dib.file);
+        assert!(dib_path.exists(), "DIB blob 在场");
+        assert!(store.delete(&ClipTomb {
+            id: img.id.clone(),
+            deleted_ms: base + 30,
+            deleted_by: "dev-b".into(),
+        }));
+        assert!(store.get(&img.id).is_none());
+        assert!(!dib_path.exists(), "删除条目 DIB blob 同步清");
+        // 持久:flush 后重开读回(墓碑面:e+ghost+img = 3)
         store.flush();
         let reopened = ClipboardStore::start(dir.path());
-        assert_eq!(reopened.tombstones().len(), 2, "墓碑随镜像持久");
+        assert_eq!(reopened.tombstones().len(), 3, "墓碑随镜像持久");
         assert!(reopened.get(&e.id).is_none(), "删除随镜像持久");
+        assert!(reopened.get(&img.id).is_none(), "位图删除随镜像持久");
     }
 
     /// blob 面:put/thumb_bytes 往返;重 put 换名(不共享,删一条不误伤
-    /// 他条封面);盘上手改形态的路径不安全引用拒读。
+    /// 他条封面);盘上手改形态的路径不安全引用拒读。DIB blob 面(终审
+    /// 修)同纪律:put_dib/dib_bytes 往返 + 不安全引用拒读。
     #[test]
     fn thumb_blob_roundtrip_and_guards() {
         let dir = tempfile::tempdir().unwrap();
@@ -1034,6 +1164,32 @@ mod tests {
                 "拒不安全引用: {evil}"
             );
         }
+        // DIB blob 面:字节往返 + 同目录纪律 + 不安全引用拒读 + remove
+        let d1 = store.put_dib(b"dib-bytes-1");
+        assert!(d1.file.ends_with(".dib"), "DIB 件扩展名面: {}", d1.file);
+        assert_eq!(store.dib_bytes(&d1).unwrap(), b"dib-bytes-1");
+        assert_eq!(store.entry_dib_bytes(&ClipEntry {
+            id: "i".into(),
+            is_image: true,
+            image_dib: Some(DibBlob::Ref(d1.clone())),
+            ..Default::default()
+        }).unwrap(), b"dib-bytes-1", "条目级取面(引用臂)");
+        assert_eq!(
+            store.entry_dib_bytes(&ClipEntry {
+                id: "i".into(),
+                is_image: true,
+                image_dib: Some(DibBlob::Inline(vec![9, 9])),
+                ..Default::default()
+            })
+            .unwrap(),
+            vec![9u8, 9],
+            "条目级取面(Inline 残留臂回内存字节)"
+        );
+        assert!(store.entry_dib_bytes(&ClipEntry::default()).is_none(), "None 臂");
+        assert!(store.dib_bytes(&ThumbRef { file: "../x.dib".into() }).is_none());
+        assert!(store.dib_bytes(&ThumbRef { file: "missing.dib".into() }).is_none());
+        store.remove_dib(&d1);
+        assert!(store.dib_bytes(&d1).is_none(), "remove_dib 撤件");
     }
 
     /// 快照面:entries 按 last_copied_ms 降序;get 命中/缺失。
@@ -1218,5 +1374,72 @@ mod tests {
         // 目录未建的空 home:零孤儿零错
         let empty = ClipboardStore::start(tempfile::tempdir().unwrap().path());
         assert_eq!(empty.sweep_orphan_thumbs(), 0);
+    }
+
+    /// 存量迁移(终审修):旧镜像内联 imageDib 数组 → 启动载入即落 blob
+    /// 换引用;字节保真(写回取面读回同字节 = paste-back 等价);flush 后
+    /// 落盘镜像恒引用形态(内联数组消亡),重开仍读回同字节;孤儿清扫不
+    /// 误扫迁移件(活引用面含 DIB)。
+    #[test]
+    fn inline_dib_migration_writes_blob_and_drops_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = now_ms();
+        let dib: Vec<u8> = (0..=63u8).collect();
+        // 旧形态条目手造:Inline 序列化 = 历史落盘的 `"imageDib":[…]` 数组
+        let old = ClipEntry {
+            id: "img-old".into(),
+            is_image: true,
+            total_size: dib.len() as u64,
+            origin_device: "dev-a".into(),
+            last_device: "dev-a".into(),
+            last_copied_ms: base,
+            origin_ms: base,
+            image_dib: Some(DibBlob::Inline(dib.clone())),
+            ..Default::default()
+        };
+        let dump = StoreDump {
+            entries: vec![old],
+            tombstones: Vec::new(),
+        };
+        let raw = serde_json::to_string(&dump).unwrap();
+        assert!(
+            raw.contains("\"imageDib\":["),
+            "夹具须为历史内联形态: {raw}"
+        );
+        std::fs::write(dir.path().join(STORE_FILE), &raw).unwrap();
+
+        let store = ClipboardStore::start(dir.path());
+        let got = store.get("img-old").expect("条目载入");
+        let r = match &got.image_dib {
+            Some(DibBlob::Ref(r)) => r.clone(),
+            other => panic!("载入迁移后须引用形态: {other:?}"),
+        };
+        assert!(
+            dir.path().join(THUMBS_DIR).join(&r.file).exists(),
+            "迁移 blob 文件在场"
+        );
+        assert_eq!(
+            store.entry_dib_bytes(&got).unwrap(),
+            dib,
+            "paste-back 取面字节保真"
+        );
+        // 下一次去抖写持久化引用形态(load 不写,写路径收口——任一变更
+        // 触发):内联数组不再落盘
+        assert!(store.upsert(&text_entry("trigger", base + 1, "dev-a")));
+        store.flush();
+        let body = std::fs::read_to_string(dir.path().join(STORE_FILE)).unwrap();
+        assert!(
+            !body.contains("\"imageDib\":["),
+            "落盘镜像不得再内联数组: {body}"
+        );
+        assert!(
+            body.contains("\"imageDib\":{\"file\""),
+            "落盘镜像 = 引用形态: {body}"
+        );
+        // 重开仍读回同字节(持久面);迁移件不被孤儿清扫误扫
+        let reopened = ClipboardStore::start(dir.path());
+        let got2 = reopened.get("img-old").unwrap();
+        assert_eq!(reopened.entry_dib_bytes(&got2).unwrap(), dib, "重开字节保真");
+        assert_eq!(reopened.sweep_orphan_thumbs(), 0, "活引用 DIB 不误扫");
     }
 }

@@ -39,7 +39,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::clipboard::cmd::{write_cmd_for, ClipCmd};
+use crate::clipboard::cmd::write_cmd_for;
+// 测试缝断言面(matches! 按变体收口)——生产装配经 write_cmd_for 返回,
+// 变体名不再出现在本模块生产面。
+#[cfg(test)]
+use crate::clipboard::cmd::ClipCmd;
 use crate::state::DaemonState;
 
 /// store 变更来源(R1 重裁定:自动同步的写入面按来源收口;判别面 =
@@ -150,9 +154,16 @@ pub(crate) fn note_store_change(
             // 空表无副作用,真正的拉取只在 Ctrl+V 那一刻(不预取)。
             // 文件与文字同臂:write_cmd_for 按 kind 分派(文件=
             // SetDeferredFiles 远端臂空壳+pending;本机条目=真实 HDROP)。
-            let cmd: ClipCmd = write_cmd_for(&entry);
-            tracing::info!(id = %entry.id, origin = ?origin, files = entry.is_files, "自动同步:最新条目写入系统剪切板");
-            state.clip_cmd_send(cmd);
+            // 位图 DIB blob 缺失 → None = 静默跳过(引擎入账不受扰)。
+            match write_cmd_for(&state.clipboard(), &entry) {
+                Some(cmd) => {
+                    tracing::info!(id = %entry.id, origin = ?origin, files = entry.is_files, "自动同步:最新条目写入系统剪切板");
+                    state.clip_cmd_send(cmd);
+                }
+                None => {
+                    tracing::debug!(id = %entry.id, "自动同步:位图 DIB blob 缺失,写板跳过")
+                }
+            }
         }
     }
 }

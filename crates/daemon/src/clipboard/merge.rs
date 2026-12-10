@@ -57,7 +57,8 @@ pub(crate) fn tomb_wins(tomb: &ClipTomb, e: &ClipEntry) -> bool {
 }
 
 /// 轮换三闸(写路径收口,spec §2):①90 天 TTL 超龄退役;②条数帽
-/// [`HISTORY_KEEP`] 超限退役最老;③总额保险丝——条目面序列化超过
+/// [`HISTORY_KEEP`] 超限退役最老;③总额保险丝——条目面核算(镜像
+/// JSON 序列化 + 位图 DIB 有效负载,终审修口径)超过
 /// `budget_bytes` 时按最老退役直至线下(条数远小于帽也触发)。一律按
 /// last_copied_ms 最老退役(平局按 id,确定性)。退役是本地策略,调用
 /// 方(store 差集面)清产物 blob/clip-cache,不传播。
@@ -84,8 +85,11 @@ pub(crate) fn rotate(entries: &mut Vec<ClipEntry>, now_ms: u64, budget_bytes: u6
     if total > budget_bytes / FUSE_EXACT_WATERMARK_DIV {
         for (sz, e) in sizes.iter_mut().zip(entries.iter()) {
             // 纯数据面序列化不可失败;失败(理论不可达)记 u64::MAX,
-            // 方向安全:保险丝宁全退,不超线
-            *sz = serde_json::to_vec(e).map_or(u64::MAX, |v| v.len() as u64);
+            // 方向安全:保险丝宁全退,不超线。位图条目另加 DIB 有效负载
+            // (blob 在盘、镜像只持引用——精算含载荷,与估算同口径,防
+            // 精算段把位图条目算小回估,终审修)。
+            *sz = serde_json::to_vec(e).map_or(u64::MAX, |v| v.len() as u64)
+                + dib_payload_bytes(e);
         }
         total = mirror_bytes(DUMP_ENVELOPE_BYTES, &sizes);
     }
@@ -148,9 +152,12 @@ fn mirror_bytes(envelope: u64, sizes: &[u64]) -> u64 {
 
 /// 单条目镜像字节估算(廉价面算术式,避免逐条序列化的 O(总量) 开销):
 /// 标量/键名基座富余 + 字符串字段线性计(id 64 hex、text、设备名、文件
-/// 表、blob 引用)。对常规内容估算 ≥ 实际(键名与标量开销全在基座内);
-/// 转义密集内容会低估(控制字符 `\u00XX` 1B→6B)——低估面由 [`rotate`]
-/// 的精确水位切换兜住,本估算只在水位以下的常规件面作准。
+/// 表、blob 引用)。**位图条目的 DIB 按真实字节长计入**(终审修:载荷
+/// 住 blob、镜像只持引用,但保险丝预算核算「镜像 JSON + 位图 DIB 载荷」
+/// 的总量,见 [`dib_payload_bytes`]——此前估算全盲于内联 DIB,单截图
+/// 可把镜像静默撑到 ~55MiB)。对常规内容估算 ≥ 实际(键名与标量开销全
+/// 在基座内);转义密集内容会低估(控制字符 `\u00XX` 1B→6B)——低估面
+/// 由 [`rotate`] 的精确水位切换兜住,本估算只在水位以下的常规件面作准。
 fn entry_bytes_estimate(e: &ClipEntry) -> u64 {
     128 + e.id.len() as u64
         + e.text.len() as u64
@@ -161,6 +168,16 @@ fn entry_bytes_estimate(e: &ClipEntry) -> u64 {
             .map(|f| 64 + 2 * (f.path.len() + f.name.len()) as u64)
             .sum::<u64>()
         + e.thumbs.iter().map(|t| 32 + t.file.len() as u64).sum::<u64>()
+        + dib_payload_bytes(e)
+}
+
+/// 位图条目的 DIB 有效负载字节(真实面;非位图恒 0):blob 虽在盘、镜
+/// 像只持引用,但 32MiB 保险丝预算按「镜像 JSON + 位图 DIB 载荷」总量
+/// 核算(终审修口径)。total_size 在位图条目恒 = DIB 字节长(捕获
+/// build_image_entry 与入线 from_proto 同源落定),估算与精算两段共用本
+/// 基元,口径恒一致。
+fn dib_payload_bytes(e: &ClipEntry) -> u64 {
+    if e.is_image { e.total_size } else { 0 }
 }
 
 #[cfg(test)]
@@ -168,7 +185,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use crate::clipboard::text_entry_id;
+    use crate::clipboard::{text_entry_id, DibBlob, ThumbRef};
 
     /// 文字条目速造(id 随文;merge 测试面共用)。
     fn text_entry(text: &str, ts: u64, dev: &str) -> ClipEntry {
@@ -327,6 +344,49 @@ mod tests {
         let ct = ClipTomb { id: "x".into(), deleted_ms: 7, deleted_by: String::new() };
         assert_ne!(fold_hash(from_ref(&ce), &[]), fold_hash(&[], from_ref(&ct)), "域分离");
         assert_ne!(fold_hash(&[ce], &[ct]), fold_hash(&[], &[]), "同值不互消");
+    }
+
+    /// 位图 DIB 有效负载计入保险丝核算(终审修):估算含 DIB 真实字节
+    /// (此前全盲——单个 ~15MiB 截图静默把镜像撑到 ~55MiB 无人过问);
+    /// 保险丝闸按含载荷的核算退役最老、最新保留;文字条目不受位图载荷
+    /// 影响(非位图恒 0)。
+    #[test]
+    fn fuse_counts_dib_payload() {
+        let now = 1u64 << 44;
+        let dib_len = 15u64 * 1024 * 1024; // 常规窗口截图量级
+        let mk_img = |ts: u64| ClipEntry {
+            id: format!("img-{ts:x}"),
+            is_image: true,
+            total_size: dib_len,
+            origin_device: "dev-a".into(),
+            last_device: "dev-a".into(),
+            last_copied_ms: ts,
+            origin_ms: ts,
+            image_dib: Some(DibBlob::Ref(ThumbRef { file: "a.dib".into() })),
+            ..Default::default()
+        };
+        // 估算面:位图条目 ≥ DIB 真实字节;文字条目同字节不涨。
+        let img = mk_img(now);
+        let estimate = entry_bytes_estimate(&img);
+        assert!(
+            estimate >= dib_len,
+            "估算必须计入 DIB 真实字节: {estimate} < {dib_len}"
+        );
+        let plain = text_entry("plain", now, "dev-a");
+        let mut with_size = plain.clone();
+        with_size.total_size = 9_999_999;
+        assert_eq!(
+            entry_bytes_estimate(&plain),
+            entry_bytes_estimate(&with_size),
+            "非位图条目核算不受 total_size 影响(载荷基元只看 is_image 位)"
+        );
+        // 保险丝闸:两张 15MiB 位图 + budget 20MiB(预算收紧钉闸面;
+        // STORE_FUSE_BYTES 32MiB 下两图恰线下,同语义)→ 最老退役、最新
+        // 保留(载荷住 blob 不豁免核算)。
+        let mut es = vec![mk_img(now), mk_img(now + 1)];
+        rotate(&mut es, now + 2, 20 * 1024 * 1024);
+        assert_eq!(es.len(), 1, "超预算最老位图退役: {}", es.len());
+        assert_eq!(es[0].id, format!("img-{:x}", now + 1), "最新保留");
     }
 
     /// 保险丝转义缺口(T3 评审携带收口):控制字符密集的文本被 serde_json

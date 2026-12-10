@@ -13,7 +13,8 @@
 //! - **digest**(单帧):store digest 直取(count/fold/max_last_copied_ms,
 //!   `clipboard::store::digest`);
 //! - **push**(单帧):逐条应用——条目先把线上 thumbs(真实 JPEG 字节)
-//!   落本地 blob([`put_thumb`])拿引用再 `from_proto` 转**本地形态**
+//!   与位图 DIB(终审修)落本地 blob([`put_thumb`]/[`put_dib`])拿引用
+//!   再 `from_proto` 转**本地形态**
 //!   (upsert 前必物化,条目绝不引用不存在的 blob),`store.upsert`
 //!   (max-wins 折叠 + 墓碑压制 + 轮换三闸全在 store 边界内收口);墓碑
 //!   `store.delete`(产物同步清);applied = 变更条数(无变更不计数);
@@ -157,7 +158,11 @@ fn apply_batch(
         // 再转本地形态——upsert 前必物化(条目绝不引用不存在的 blob)。
         // 单张落败不拦条目(引用悬空 = 取图 None,UI 无封面,store 注)。
         let refs: Vec<_> = entry.thumbs.iter().map(|jpeg| store.put_thumb(jpeg)).collect();
-        let mut local: ClipEntry = from_proto(entry, refs.clone());
+        // 位图 DIB 同法物化(终审修:线上字节 → blob 换引用;空字节 =
+        // 对端引用悬空,不落,本地条目照常——写回/推线降级臂)。
+        let dib_ref = (entry.is_image && !entry.image_dib.is_empty())
+            .then(|| store.put_dib(&entry.image_dib));
+        let mut local: ClipEntry = from_proto(entry, refs.clone(), dib_ref.clone());
         // 应用侧回声对采纳(R4b 归属双向抑制的另半边):本地 3s 内刚捕获
         // 过同 id 且归属相异 = 近同时双捕(向日葵转写比推送快,本地先建
         // 了转写条目)→ 采纳推送方归属(=真复制者)。时刻面取 max(壳序
@@ -182,15 +187,18 @@ fn apply_batch(
             applied_ids.push(local.id);
         } else {
             // 压制/无变更(upsert false:墓碑胜或时刻不更新)→ 本调用
-            // 刚落的 blob 必无人引用,即撤(孤儿稳态泄漏半边收口,评审
-            // 修 4;put_thumb 恒换新名,撤的是本次新件,不伤已存条目的
-            // 引用)。**余下半边为 store 级缓债**:upsert true 但走
-            // fold_entry 更新臂时,既有条目保留自己的旧 refs、本次新落
-            // refs 被弃成孤儿——serve 侧无法区分「新插入」与「折叠弃
-            // ref」,须 store 接口面(如 upsert 返回 refs 去留)承载,
-            // 归 sync 波一并清。
+            // 刚落的 blob(thumbs 与 DIB,终审修)必无人引用,即撤(孤儿
+            // 稳态泄漏半边收口,评审修 4;put 恒换新名,撤的是本次新件,
+            // 不伤已存条目的引用)。**余下半边为 store 级缓债**:upsert
+            // true 但走 fold_entry 更新臂时,既有条目保留自己的旧 refs、
+            // 本次新落 refs 被弃成孤儿——serve 侧无法区分「新插入」与「折
+            // 叠弃 ref」,须 store 接口面(如 upsert 返回 refs 去留)承载,
+            // 归 sync 波一并清(sweep_orphan_thumbs 差集面已收)。
             for r in &refs {
                 store.remove_thumb(r);
+            }
+            if let Some(r) = &dib_ref {
+                store.remove_dib(r);
             }
         }
     }
@@ -300,7 +308,9 @@ fn build_batch(
             .iter()
             .map(|r| store.thumb_bytes(r).unwrap_or_default())
             .collect();
-        let wire = to_proto(e, &jpegs);
+        // 位图 DIB 同法现读(终审修;悬空引用 → 空字节,条目照常)
+        let dib = store.entry_dib_bytes(e).unwrap_or_default();
+        let wire = to_proto(e, &jpegs, &dib);
         batch.entries.push(wire);
         let total = batch.entries.len() + batch.tombstones.len();
         if batch.encoded_len() > BATCH_TARGET_BYTES && total > 1 {

@@ -56,10 +56,11 @@ pub(crate) mod autosync;
 pub(crate) mod echo;
 
 // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
-// 与存储常量。
+// 与存储常量(DibBlob 终审修:位图 DIB blob 引用面,store/capture/serve
+// 消费)。
 pub(crate) use model::{
-    ClipEntry, ClipFile, ClipTomb, ThumbRef, HISTORY_KEEP, HISTORY_TTL_MS, STORE_FUSE_BYTES,
-    TOMB_TTL_MS, WRITE_DEBOUNCE_MS,
+    ClipEntry, ClipFile, ClipTomb, DibBlob, ThumbRef, HISTORY_KEEP, HISTORY_TTL_MS,
+    STORE_FUSE_BYTES, TOMB_TTL_MS, WRITE_DEBOUNCE_MS,
 };
 pub(crate) use store::ClipboardStore;
 
