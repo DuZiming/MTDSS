@@ -132,9 +132,10 @@ internal fun ClipCardFace(
                 ),
             )
             Spacer(Modifier.width(8.dp))
+            // R6d#2:NEW 紧跟设备名(PC 同位——名字自适应宽,时间被
+            // weight 推右;此前移动端名字 weight(1f) 把 NEW 顶到最右)。
             Text(
                 deviceName,
-                Modifier.weight(1f),
                 color = MaterialTheme.colorScheme.onSurface,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -151,6 +152,7 @@ internal fun ClipCardFace(
                     letterSpacing = 1.sp,
                 )
             }
+            Spacer(Modifier.weight(1f))
             Text(
                 relTime(entry.lastCopiedMs, now),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

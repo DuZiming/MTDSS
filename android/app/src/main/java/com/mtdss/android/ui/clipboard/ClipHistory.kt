@@ -496,7 +496,9 @@ private fun HistRow(
                     // 文件剪贴板,spec §4 口径)+ 全行「设为最新」。在途全钮
                     // 禁用(hub 单槽);成功收起展开+回顶(HistList 收口)
                     Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp), // R6d:与正文拉开净距,防浏览性点按误触钮
                         horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.End),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
