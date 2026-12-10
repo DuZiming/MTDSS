@@ -5,9 +5,11 @@ import android.util.Log
 import android.widget.Toast
 import com.mtdss.android.ipc.IpcClient
 import com.mtdss.android.ipc.MtdssEvent
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -117,7 +119,8 @@ class WriteBackGate {
     }
 }
 
-// ── 平台接线面(lifecycle/IPC/toast;android 面无 JVM 单测,决策已被矩阵钉死)──
+// ── 平台接线面(lifecycle/IPC/toast;决策已被矩阵钉死,执行端写板效果缝
+//    注入,JVM 单测可测取消路径,iOS SyncWriteBack 同构)──────────────────────
 
 /**
  * 同步写回环(V4-2m Task 8;spec §4 链路的 App 端执行端,app 级常驻,
@@ -129,15 +132,21 @@ class WriteBackGate {
  *   线程亲和)→ 成功 [CaptureGate.noteEcho](echo 抑制防前台自捕回环,
  *   spec §3;文字条目 id 与 sha256(text) 同域,门表同键);
  * - WriteImage:clipThumb 取 thumbs[0] → writeImage(线程自包:IO 组装 +
- *   落板 Main,终审 F5 补齐——本环宿主 appScope=Default 亦正位)→ 成功
- *   noteEcho;失败 toast [SyncToSystem.TOAST_IMAGE_DEGRADED](尽力降级,
- *   条目已在册不重试风暴);
+ *   落板 Main,终审 F5 补齐——本环宿主 appScope=Default 亦正位)→ 成功仅
+ *   记空转闸(**不挂 echo**——echo 域 sha256(text) 文字专属,图像 id 恒
+ *   不入域 = 死键占 [CaptureGate.ECHO_TABLE_CAP] 帽环可挤掉活文字键;前台
+ *   捕获仅文字,图像写回永不被再捕获,小轮 A F4 iOS 孪生对齐);失败 toast
+ *   [SyncToSystem.TOAST_IMAGE_DEGRADED](尽力降级,条目已在册不重试风暴);
  * - ToastOnly:toast 透传(Main);None:零动作。
  * - 空转闸(终审修复波):同 id 条目已在本会话成功写入过([WriteBackGate])
  *   的重复「写」事件静默跳过(无写/toast/echo);记忆随登出/开关翻关清。
  *
  * 去抖 latest-wins:突发多事件取消旧在飞拉取,只写最终最新(单 Job 取消
- * 模式,控制器裁定);开关缓存 = clipSyncGet 读一次(启动)+ 设置面回填
+ * 模式,控制器裁定);**取消收口**(iOS 小轮 A 评审 Important #1 孪生对齐):
+ * 取消使在飞 IPC 挂起立抛,但已回值续跑的同步段不加闸会一路推进到副作用
+ * ——每个 await 之后、写板/toast/记档/echo 之前 ensureActive 闸收口,败者
+ * 零副作用(否则截断预览入板 + gate 记档毒化胜者同 id 误跳 + 位图伪降级
+ * toast);开关缓存 = clipSyncGet 读一次(启动)+ 设置面回填
  * ([onSyncSetApplied]),缓存缺席时事件路径现读自愈(冷启动 IPC 未就绪窗)。
  *
  * 前台旗缝([foreground]):宿主 = [ForegroundCapture.isForeground](Task 8
@@ -157,6 +166,19 @@ class SyncWriteBack(
     private val scope: CoroutineScope,
     /** 事件源(hub.clipboardChanged 分接流)。 */
     events: Flow<MtdssEvent.ClipboardChanged>,
+    /**
+     * 文字写板效果缝(iOS SyncWriteBack 同构;缺省 = Main 直发
+     * [ClipboardWriter.writeText]——ClipboardManager 主线程亲和,实机口径
+     * 不变;JVM 单测注入收口缝,取消路径可测)。true = 写入成功。
+     */
+    private val writeText: suspend (String) -> Boolean =
+        { text -> withContext(Dispatchers.Main) { ClipboardWriter.writeText(context, text) } },
+    /**
+     * 位图写板效果缝(iOS 同构;缺省 = [ClipboardWriter.writeImage] 线程
+     * 自包,实机口径不变;JVM 单测注入收口缝)。true = 写入成功。
+     */
+    private val writeImage: suspend (ByteArray) -> Boolean =
+        { bytes -> ClipboardWriter.writeImage(context, bytes) },
 ) {
 
     /** 开关缓存(null = 未读到权威值;事件路径现读补齐)。 */
@@ -214,15 +236,30 @@ class SyncWriteBack(
         job = scope.launch { pullAndWrite() }
     }
 
-    /** 双闸 → 拉最新 → 决策 → 执行(全静默降级,零异常外泄)。 */
+    /**
+     * 双闸 → 拉最新 → 决策 → 执行(全静默降级,零异常外泄;取消路径例外
+     * ——CancellationException 即取消本体,launch 正常收口非异常泄漏)。
+     *
+     * **取消收口(latest-wins 败者尸身,iOS 小轮 A 评审 Important #1 孪生
+     * 对齐)**:取消使在飞 IPC 挂起立抛(kotlin 取消语义),但已回值续跑的
+     * 同步段不加闸会一路推进到副作用——每个 await 之后、任何副作用(写板/
+     * toast/noteWritten/noteEcho)之前 [ensureActive] 闸收口,败者零副作用:
+     * - 文字臂:clipGet 取消续走则回退**截断预览**写板 + gate 记档(胜者
+     *   同 id 被 shouldSkip 误跳,板恒留 4KiB 预览违「复制必须全量」;echo
+     *   环持全文 id 而板持预览 → 前台读板把预览当新条目收进,垃圾重卡);
+     * - 位图臂:clipThumb 取消续走则 jpeg nil 落降级口径,**伪「图片已同步」
+     *   toast**。
+     */
     private suspend fun pullAndWrite() {
         if (!loggedIn()) return
         val enabled = syncEnabledCache ?: ipc().clipSyncGet().getOrNull()?.also {
             syncEnabledCache = it
         }
+        coroutineContext.ensureActive() // 取消收口:缓存读后(败者不续走)
         if (enabled != true) return
         val entry = ipc().clipList(TAB_CURRENT, FILTER_ALL, Q_NONE, OFFSET_HEAD, LIMIT_ONE)
             .getOrNull()?.entries?.firstOrNull() ?: return
+        coroutineContext.ensureActive() // 取消收口:current 首条拉取后
         when (val action = SyncToSystem.apply(entry, foreground(), CAN_COPY_IMAGE)) {
             is SyncToSystem.Action.WriteText -> {
                 // 空转闸(终审修复波 Finding 2):同 id 已成功写入过的重复
@@ -234,9 +271,10 @@ class SyncWriteBack(
                 } else {
                     action.text
                 }
-                val ok = text.isNotEmpty() && withContext(Dispatchers.Main) {
-                    ClipboardWriter.writeText(context, text)
-                }
+                // 取消收口(文字臂):败者不写板/不记档/不挂 echo——防「截断
+                // 预览入板 + gate 记档毒化胜者误跳 + echo 板面错位垃圾重卡」
+                coroutineContext.ensureActive()
+                val ok = text.isNotEmpty() && writeText(text)
                 if (ok) {
                     gate.noteWritten(entry.id) // 空转闸记档(下一轮同 id 跳过)
                     CaptureGate.noteEcho(entry.id) // echo 抑制(spec §3,防自捕回环)
@@ -250,10 +288,14 @@ class SyncWriteBack(
                 // 空转闸(同上;位图重复事件同内容不重写不重弹降级 toast)
                 if (gate.shouldSkip(entry.id, action)) return
                 val bytes = ipc().clipThumb(entry.id, 0).getOrNull()
-                val ok = bytes != null && ClipboardWriter.writeImage(context, bytes)
+                // 取消收口(位图臂):败者不写板/不记档/不弹伪降级 toast
+                coroutineContext.ensureActive()
+                val ok = bytes != null && writeImage(bytes)
                 if (ok) {
                     gate.noteWritten(entry.id)
-                    CaptureGate.noteEcho(entry.id)
+                    // 不挂 echo(F4:echo 域 sha256(text) 文字专属,图像 id
+                    // 恒不入域 = 死键占 32 帽环可挤掉活文字键;前台捕获仅
+                    // 文字,图像写回永不被再捕获)
                     Log.i(TAG, "同步写回位图")
                 } else {
                     Log.w(TAG, "同步写回位图失败(尽力降级)")
