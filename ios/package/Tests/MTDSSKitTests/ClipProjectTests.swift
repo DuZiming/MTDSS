@@ -9,9 +9,9 @@ import MTDSSKit
 /// 日历断言一律由 Calendar.current 现算期望值,不硬编码日期串。
 final class ClipProjectTests: XCTestCase {
 
-    /// 条目构造助手(测试面最小字段;text 形)。
+    /// 条目构造助手(测试面最小字段;text 形;last 在 ms 前——调用序即声明序)。
     private func entry(
-        id: String, origin: String, ms: Int64, last: String? = nil,
+        id: String, origin: String, last: String? = nil, ms: Int64,
         kind: ClipKind = .text(chars: 1), totalSize: Int64 = 0,
         truncatedTotal: Int? = nil,
     ) -> ClipEntry {
