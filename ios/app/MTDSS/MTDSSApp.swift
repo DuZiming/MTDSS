@@ -84,6 +84,16 @@ struct MTDSSApp: App {
                 .fullScreenCover(isPresented: $clipboardOpen) {
                     ClipboardView()
                 }
+                #if DEBUG
+                .task {
+                    // MTDSS_DEBUG_CLIP=1:冒烟/截图钩子——启动即开剪切板页
+                    // (sim 无触点驱动;登录门照走:未登录封面落 repo 门占位,
+                    // sim 冒烟经 smoke-login 预置登录态。真机/产线不编译,特此报备)
+                    if ProcessInfo.processInfo.environment["MTDSS_DEBUG_CLIP"] == "1" {
+                        clipboardOpen = true
+                    }
+                }
+                #endif
                 // 传输进行中亮屏(spec §5.5;Android KEEP_SCREEN_ON 同象);
                 // field r25 移动端 #1:App 前台恒不熄屏(用户裁定,预览/传
                 // 输长时面不锁屏;退后台系统自管复位)。
