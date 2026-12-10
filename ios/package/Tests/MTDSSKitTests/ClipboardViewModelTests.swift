@@ -155,7 +155,6 @@ final class ClipboardViewModelTests: XCTestCase {
         var newestOk: [Bool] = []
         var newestErrors: [String] = []
         var deleteOk: [Bool] = []
-        var deleteErrors: [String] = []
 
 
         /// 逐方法应答(伪 daemon 读线程上执行)。
@@ -220,12 +219,13 @@ final class ClipboardViewModelTests: XCTestCase {
                     conn.sendLine(Data((reply(id, .object(["ok": .bool(ok)])) + "\n").utf8))
                 }
             case "clipboard.delete":
-                if let msg = deleteErrors.first {
-                    deleteErrors.removeFirst()
-                    conn.sendLine(Data((replyError(id, code: 1, message: msg) + "\n").utf8))
+                // 失败 = 错误帧(ok:false 的 result 不构成失败——parseClipOk
+                // 只剥壳不断言,android 测试同手法发 error 帧)
+                let ok = deleteOk.isEmpty ? false : deleteOk.removeFirst()
+                if ok {
+                    conn.sendLine(Data((reply(id, .object(["ok": .bool(true)])) + "\n").utf8))
                 } else {
-                    let ok = deleteOk.isEmpty ? false : deleteOk.removeFirst()
-                    conn.sendLine(Data((reply(id, .object(["ok": .bool(ok)])) + "\n").utf8))
+                    conn.sendLine(Data((replyError(id, code: 1, message: "删除失败注入") + "\n").utf8))
                 }
             default:
                 break
