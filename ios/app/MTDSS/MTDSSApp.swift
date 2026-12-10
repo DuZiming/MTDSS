@@ -62,6 +62,10 @@ struct MTDSSApp: App {
                 .environment(model.account)
                 .environment(model.trusted)
                 .task { await model.bootEngine() }
+                // 冷启补读(V4-2m T6):scenePhase 初值 .active 不触发
+                // onChange(只报变化),首启前台读一次 = android 冷启
+                // onResume 同象;门内闸现查,引擎未就绪静默跳过。
+                .task { model.foregroundCapture.onEnterForeground() }
                 // 悬浮球工具入口(V4-2m T2,android AppTabView 同位 z 序顶层):
                 // 登录后壳级叠加(全 tab 覆盖但 app 级,非系统层窗);显隐 =
                 // 登录门 + FloatingToolBall 内 @AppStorage 档(tools_ball_enabled,
@@ -109,6 +113,13 @@ struct MTDSSApp: App {
                     UIApplication.shared.isIdleTimerDisabled = phase == .active
                     if phase == .active {
                         Task { await model.realignOnActive() }
+                        // 前台捕获(V4-2m T6):.active 边沿读一次系统剪切板
+                        // (+800ms R6j 焦点重试;双闸在门内现查,未登录/未
+                        // 开闸零 RPC)+ 置前台旗(Task 7 同步写回消费)
+                        model.foregroundCapture.onEnterForeground()
+                    } else {
+                        // inactive/background:清前台旗(读侧零动作)
+                        model.foregroundCapture.onExitForeground()
                     }
                 }
         }
@@ -165,6 +176,11 @@ final class AppModel {
     /// 拉取在 ``refreshStatus``,data_changed 增量在 ``runFavoritesWatcher``
     /// (T15 接线;store 本体不持会话概念)。
     let favorites = FavoritesStore()
+    /// 前台文字捕获(V4-2m T6):scenePhase .active 读一次 UIPasteboard
+    /// (双闸 loggedIn+captureEnabled + echo/lastId 门,android
+    /// ForegroundCapture 同象);旗面 isForeground 与 reset 供 Task 7 同步
+    /// 写回/登出链消费。
+    let foregroundCapture: ForegroundCapture
 
     /// 显示隐藏项(spec §4.6,App 侧开关——引擎不参与,daemon list 本就
     /// 不滤 dotfiles;浏览面经 BrowseViewModel.showHidden 输入消费)。
@@ -222,6 +238,14 @@ final class AppModel {
         self.showHidden = defaults.bool(forKey: Self.showHiddenKey)
         self.allowRemoteDelete = defaults.bool(forKey: Self.allowRemoteDeleteKey)
         trusted.load()
+        // 前台捕获装配(V4-2m T6;缝面闭包 [weak self] 防环):ipc = 引擎
+        // 就绪后的活跃 client(repository 换实例随取随新,未 boot nil =
+        // 闸内静默跳过);loggedIn = SessionModel 权威态(nil 未知视同未
+        // 登录)。captureEnabled 缺省恒开,Task 7 接设置开关回填。
+        self.foregroundCapture = ForegroundCapture(
+            ipc: { [weak self] in self?.repository?.ipc },
+            loggedIn: { [weak self] in self?.session.loggedIn == true },
+        )
     }
 
     private static let showHiddenKey = "mtdss.browse.showHidden"
@@ -388,6 +412,11 @@ final class AppModel {
                     // android ApprovalSheetHost 同口径)
                     pendingApproval = nil
                     approvalRespondError = nil
+                    // 前台捕获会话清场(V4-2m T6):lastId 复位 + echo 表
+                    // 清空——旧会话幂等闸/echo 记忆不带入新会话,重登录后
+                    // 同文首捕不被误拦(android 登出分支同口径)
+                    foregroundCapture.reset()
+                    CaptureGate.clearEchoes()
                     // SWR 缓存清场(§16.4 失效钩子②,ProfileView.logout 同款)
                     MixedViewModel.clearFavCache()
                 }
