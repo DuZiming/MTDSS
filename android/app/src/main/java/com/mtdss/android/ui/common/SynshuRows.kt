@@ -434,6 +434,8 @@ fun SwipeRevealRow(
     actions: List<SwipeActionSpec>,
     onAction: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    /** R6k:外部 Animatable 注入(直控收口面;缺省自建=浏览行零改)。 */
+    externalOffsetX: Animatable<Float, *>? = null,
     /** R6f#3 互斥面:他行在场揭示时本行应收起(外驱收口——HistList 单
      * 揭示槽;浏览行缺省不参与)。真 = 有人揭示且不是自己 → 收。 */
     collapseSignal: Boolean = false,
@@ -447,7 +449,7 @@ fun SwipeRevealRow(
     }
     val density = LocalDensity.current
     val revealWidthPx = with(density) { (SwipeButtonWidth * actions.size).toPx() }
-    val offsetX = remember(actions.size) { Animatable(0f) }
+    val offsetX = externalOffsetX ?: remember(actions.size) { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val settled = offsetX.value != 0f
     // 外驱收口:collapseSignal 翻真即收(已在收位零动作)

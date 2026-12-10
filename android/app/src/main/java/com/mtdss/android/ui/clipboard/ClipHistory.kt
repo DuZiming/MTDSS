@@ -2,6 +2,8 @@ package com.mtdss.android.ui.clipboard
 
 import android.widget.Toast
 import androidx.compose.foundation.Image
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -283,6 +285,9 @@ private fun HistList(
     var expandedId by remember { mutableStateOf<String?>(null) }
     // R6f#3 左滑互斥槽:单揭示(新揭示/点他行翻 展开 即收前行的滑面)
     var revealedId by remember { mutableStateOf<String?>(null) }
+    // R6k 直控收口槽:当前揭示行的 Animatable 收缩动作(揭示行注册/
+    // 收口时清;点任何行 → HistList 直调——零信号传播链,确定性行为)
+    var collapseRevealAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     // 设为最新收口(Task 6):hub 单槽在途防重发;成功 = 回顶(PC
     // onMakeNewest 整单重拉后 scrollTo top 同构)+ onSettled(HistRow 收起)
     val settleScope = rememberCoroutineScope()
@@ -322,14 +327,15 @@ private fun HistList(
                         ?: MaterialTheme.colorScheme.onSurfaceVariant,
                     expanded = expandedId == e.id,
                     onToggle = { id ->
-                        // R6g#1 根修:置哨兵空串而非 null——collapseSignal 判
-                        // revealedId != null && != 自 id,null 会把所有行的信号
-                        // 同时熄灭(收不起来);哨兵恒不配任何行 id = 除揭示
-                        // 行外全部翻真,揭示行收起后经 onRevealChange(false)
-                        // 归 null。
-                        revealedId = ""
+                        // R6k 直控收口:先调当前揭示行的收缩动作(确定
+                        // 性——零信号传播链),再清哨兵+翻展开。
+                        collapseRevealAction?.invoke()
+                        collapseRevealAction = null
+                        revealedId = null
                         expandedId = if (expandedId == id) null else id
                     },
+                    onRegisterCollapse = { action -> collapseRevealAction = action },
+
                     onMakeNewest = ::onMakeNewest,
                     collapseSignal = revealedId != null && revealedId != e.id,
                     onRevealChange = { showing -> revealedId = if (showing) e.id else null },
@@ -391,6 +397,8 @@ private fun HistRow(
     onMakeNewest: (ClipEntry, (Boolean) -> Unit) -> Unit,
     collapseSignal: Boolean = false,
     onRevealChange: (Boolean) -> Unit = {},
+    /** R6k:直控收口注册面(揭示时注册收缩动作/收口时清)。 */
+    onRegisterCollapse: ((() -> Unit)?) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -407,12 +415,27 @@ private fun HistRow(
             }
         }
     }
+    // R6k:Animatable 上提到 HistRow——onToggle 可直控收口(绕信号面,
+    // 信号机制保留为兜底层)。
+    val revealOffsetX = remember(entry.id) { Animatable(0f) }
+    val revealScope = rememberCoroutineScope()
+    // R6k 直控注册包装:揭示(true)→ 注册收缩动作;收口(false)→ 清槽
+    val handleRevealChange: (Boolean) -> Unit = { showing ->
+        onRevealChange(showing)
+        if (showing) {
+            onRegisterCollapse {
+                revealScope.launch {
+                    revealOffsetX.animateTo(0f, tween(200))
+                }
+            }
+        } else {
+            onRegisterCollapse(null)
+        }
+    }
+
     // R6e 用户钦定:换 [SwipeRevealRow](浏览行同款自绘皮肤)——左滑
-    // 定宽(68dp)揭示删除钮**停驻**,不滑到最左;点钮才删,点内容先合
-    // 滑面(两击误删/fling 全滑直达两类事故一并根除;SwipeToDismissBox
-    // 退役——其 fling 落位+红底整幅可点=「点两下就删除」根因)。
-    // R6j#1b 用户钦定:展开态禁左滑(actions 空 = SwipeRevealRow 退化
-    // 纯 Box,拖拽面不挂)
+    // 定宽(68dp)揭示删除钮**停驻**,不滑到最左;点钮才删。
+    // R6j#1b:展开态禁左滑(actions 空 = 拖拽面不挂)。
     SwipeRevealRow(
         actions = if (expanded) emptyList() else listOf(
             SwipeActionSpec(
@@ -423,8 +446,8 @@ private fun HistRow(
         ),
         onAction = { /* 点按钮 */ if (it == 0 && !deleting) delete() },
         modifier = Modifier,
-        collapseSignal = collapseSignal,
-        onRevealChange = onRevealChange,
+        externalOffsetX = revealOffsetX,
+        onRevealChange = handleRevealChange,
     ) {
 
         // R6#5 根修:前景行铺 surface 底——SwipeToDismissBox 的红删底
