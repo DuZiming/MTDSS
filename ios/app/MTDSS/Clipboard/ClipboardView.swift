@@ -20,7 +20,15 @@ struct ClipboardView: View {
 
     var body: some View {
         if let repo = model.repository {
+            #if DEBUG
+            // MTDSS_DEBUG_CLIP_TAB=1:冒烟直落历史页(sim 无触点驱动,
+            // T4 截图面;登录门照走,DEBUG 档——MTDSS_DEBUG_CLIP 同例报备)
+            ClipboardScreen(
+                repo: repo, onClose: { dismiss() },
+                initialTab: ProcessInfo.processInfo.environment["MTDSS_DEBUG_CLIP_TAB"] == "1" ? 1 : 0)
+            #else
             ClipboardScreen(repo: repo, onClose: { dismiss() })
+            #endif
         } else {
             VStack(spacing: 0) {
                 ClipTopBar(onBack: { dismiss() })
@@ -41,14 +49,16 @@ struct ClipboardScreen: View {
 
     @StateObject private var vm: ClipboardViewModel
     /// 页签:0 = 当前(T3)/ 1 = 历史(T4)。
-    @State private var tab = 0
+    @State private var tab: Int
     /// 动作反馈单槽(置顶 toast;T5 动作矩阵同槽复用)。
     @State private var toast: String?
 
-    init(repo: MtdssRepository, onClose: @escaping () -> Void) {
+    /// initialTab = 冒烟钩子落点(DEBUG;产线缺省 0 = 当前页)。
+    init(repo: MtdssRepository, onClose: @escaping () -> Void, initialTab: Int = 0) {
         self.repo = repo
         self.onClose = onClose
         _vm = StateObject(wrappedValue: ClipboardViewModel(repo: repo))
+        _tab = State(initialValue: initialTab)
     }
 
     var body: some View {
