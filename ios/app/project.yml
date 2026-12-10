@@ -70,6 +70,9 @@ targets:
         # 照片图库权限(R5c 方案 A;只读浏览+导出所选照片——请求时机归
         # 首次进入图库页,App 启动不弹)
         NSPhotoLibraryUsageDescription: "Synshu 需要访问照片图库,以便浏览与发送你选择的照片。"
+        # 相册写入权限(V4-2m T5 剪切板位图「保存到相册」addOnly 臂;缺失时
+        # PHPhotoLibrary 保存静默拒。请求时机 = 首次点保存,App 启动不弹)
+        NSPhotoLibraryAddUsageDescription: "Synshu 需要保存图片到你的照片图库。"
         # 相机权限(V3-1 扫码登录;请求时机归扫码页,App 启动不弹;缺失时
         # AVCaptureSession 静默不可用)
         NSCameraUsageDescription: "Synshu 需要使用相机,扫描 PC 端「扫码登录」二维码。"

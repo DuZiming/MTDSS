@@ -13,8 +13,9 @@
 /// 卡面归属设备恒显 **origin_device**(内容真正来源;last_device 是叠堆
 /// 分组/置顶排序机制面,不得进显示——PC R4r 同裁定),点名/点色由调用侧
 /// 投影(设备快照缺该设备 → 裸 id/中性点色)。
-/// **T5 接线落点**:copy/gallery/download 三钮回调在本任务为空实现(骨架
-/// 铺位;矩阵字形已按 kind 分支出齐)——T5 以 ClipActions 收口填充。
+/// T5 已接线:copy/gallery/download 三钮经 ``ClipCardAction`` 回调上行,
+/// 平台写入面 = ``ClipActions`` 收口(UIPasteboard/PHPhotoLibrary/下载落
+/// 收件箱)。
 
 import MTDSSKit
 import SwiftUI
@@ -61,8 +62,8 @@ struct ClipCardFace: View {
     /// origin_device 投影点色(色板缺 = 中性点色,调用侧兜底)。
     let dotColor: Color
     let ipc: IpcClient
-    /// 动作在途(单槽;在途全钮禁用,T5 ClipActions.busy 同构,本任务
-    /// 由叠堆面置顶臂喂数)。
+    /// 动作在途(单槽;在途全钮禁用,T5 起由 ``ClipActions/busy`` 喂数
+    /// ——hub 单槽跨四动作)。
     var busy: Bool = false
     /// R6b:顶卡若非叠堆原始顶(j>0)可置顶(PC canMakeNewest 同构)。
     var canNewest: Bool = false
@@ -207,18 +208,18 @@ struct ClipCardFace: View {
             switch entry.kind {
             case .text:
                 ClipIconButton(icon: "doc.on.doc", label: "复制", enabled: !busy) {
-                    onAction(.copy) // T5 接线落点(写 UIPasteboard)
+                    onAction(.copy) // hub:UIPasteboard 写板(截断取全文)
                 }
             case .image:
                 ClipIconButton(icon: "doc.on.doc", label: "复制", enabled: !busy) {
-                    onAction(.copy) // T5 接线落点(UIPasteboard setImage)
+                    onAction(.copy) // hub:UIPasteboard setImage(thumbs JPEG)
                 }
                 ClipIconButton(icon: "photo.on.rectangle.ios", label: "保存到相册", enabled: !busy) {
-                    onAction(.gallery) // T5 接线落点(PHPhotoLibrary)
+                    onAction(.gallery) // hub:PHPhotoLibrary 落相册
                 }
             case .files:
                 ClipIconButton(icon: "arrow.down.circle", label: "保存", enabled: !busy) {
-                    onAction(.download) // T5 接线落点(下载落收件箱)
+                    onAction(.download) // hub:下载落收件箱
                 }
             }
         }
@@ -253,8 +254,9 @@ private struct ClipIconButton: View {
 }
 
 /// 进程级缩略图缓存(android rememberThumb #T4c 同语义:翻卡 wrap 往返
-/// 重进组合零重发;NSCache 内存压力自逐)。
-private enum ClipThumbCache {
+/// 重进组合零重发;NSCache 内存压力自逐。T5 ClipActions 动作取图同缓存——
+/// 同 id 同键复用,复制/保存零重发)。
+enum ClipThumbCache {
     static let value = NSCache<NSString, CGImage>()
 }
 

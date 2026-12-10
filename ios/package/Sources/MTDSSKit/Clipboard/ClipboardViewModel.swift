@@ -45,6 +45,9 @@ public final class ClipboardViewModel: ObservableObject {
 
     /// 单次 RPC 限时(秒;DevicesViewModel 同值余量)。
     static let callTimeout: TimeInterval = 10
+    /// transfer.start 受理限时(秒;= ``SendService/transferStartTimeout``,
+    /// 冷对端首跳握手 25–35s 实测窗,30s 默认会在「对端真收下作业」时先到)。
+    static let transferStartTimeout: TimeInterval = 90
 
     // MARK: 只读状态(UI 订阅)
 
@@ -327,6 +330,35 @@ public final class ClipboardViewModel: ObservableObject {
             await reload()
             if histStarted {
                 await histReload()
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: 卡片动作(T5 动作矩阵 IPC 臂)
+
+    /// 文件卡「保存」= 下载到收件箱(android ClipboardViewModel
+    /// saveFilesToInbox 移动端镜像,现有 transfer.start download 链):
+    /// paths = 成员真实路径,合成面「不可得」成员(path null,R4n)摘除,
+    /// 全空 = 无从拉取按失败收口(调用方 toast);bytes_total_hint = 条目
+    /// 已知总量(R6f 进度修——download 起卡 meta 恒 0,hint 托起快照/活动
+    /// 帧分母,清单到达后取真值;0 = 未知不携键);dir = 收件箱哨兵
+    /// (``SendService/inboxSentinel``,iOS 引擎移动端家族放行,send/mixed
+    /// 远端臂同口径);skip/overwrite 双空、cut 恒 false。发起成功即回
+    /// (进度 = 传输列表既有行,卡面零进度,spec §2.1);busy 门归 UI 层
+    /// 动作单槽(T5 ClipActions)。transfer.start 受理限时 90s
+    /// (``SendService/transferStartTimeout`` 同值,冷对端握手窗)。
+    public func saveFilesToInbox(_ entry: ClipEntry) async -> Bool {
+        let paths = entry.files.compactMap(\.path)
+        guard !paths.isEmpty else { return false }
+        do {
+            _ = try await RpcGuard.withTimeout(seconds: Self.transferStartTimeout) { [repo] in
+                try await repo.transferStartDownload(
+                    device: entry.originDevice, paths: paths, dir: SendService.inboxSentinel,
+                    bytesTotalHint: entry.totalSize > 0 ? entry.totalSize : nil,
+                )
             }
             return true
         } catch {

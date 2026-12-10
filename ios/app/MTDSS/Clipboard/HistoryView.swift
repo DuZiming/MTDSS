@@ -11,9 +11,9 @@
 ///   跨会话保持——控制器裁定);
 /// - 行展开 = 文字全文(clipGet 仅截断条目发,LRU 50 会话缓存,预览文本恒
 ///   兜底)/ 文件清单(全名单内滚 + 前 4 缩略格共享 ``ClipThumbImage``)/
-///   位图居中渲染(thumbs[0],限高 contain);展开行钮排「设为最新」已接线
-///   VM IPC 臂(成功收起展开 + 回顶 + toast),「复制」/「保存到相册」=
-///   T5 ClipActions 接线落点(平台写入面,本任务铺位,卡面同语言);
+///   位图居中渲染(thumbs[0],限高 contain);展开行钮排(复制/保存到相册/
+///   设为最新)T5 已全走 ``ClipActions`` 收口(单槽在途 busy,在途全钮
+///   禁用;成功收起展开 + 回顶 + toast)——android ClipActionHub 同构;
 /// - 左滑删除 = 自绘定宽揭示(68pt 停驻不滑到最左,DragGesture + snap,
 ///   控制器裁定——SwiftUI .swipeActions 即揭即散无定宽停驻面):点揭示钮
 ///   才删(确认直达无确认框,PC 同裁),clipDelete 成功本地摘行 + toast
@@ -59,11 +59,14 @@ private let histFullTextTimeout: TimeInterval = 10
 // MARK: - 页面
 
 /// 历史页(壳内剪切板页「历史」签调用;VM 由屏面持有,ipc = 展开行全文/
-/// 缩略图取数缝,toast 单槽由屏面共槽复用——置顶/删除反馈同槽)。
+/// 缩略图取数缝,动作收口 ``ClipActions`` 壳持单实例——busy/toast 单槽
+/// 两页共槽,置顶/删除/动作反馈同槽)。
 struct HistoryView: View {
     @ObservedObject var vm: ClipboardViewModel
     let ipc: IpcClient
-    @Binding var toast: String?
+    /// 动作收口(壳持有单实例;busy/toast 单槽在 hub——android hub.busy
+    /// 同构,T5)。
+    @ObservedObject var actions: ClipActions
 
     /// 展开单行互斥(页面态;PC expandedId 同构)。
     @State private var expandedId: String?
@@ -72,8 +75,6 @@ struct HistoryView: View {
     /// R6k 直控收口槽:当前揭示行的收缩动作(揭示行注册/收口时清;点任何
     /// 行 → 本面直调——零信号传播链,确定性行为)。
     @State private var collapseReveal: (() -> Void)?
-    /// 置顶动作在途单槽(在途全钮禁用,新点按吞;android hub.busy 同构)。
-    @State private var newestBusy = false
     /// 折叠组集(@AppStorage 跨会话保持;换行分隔——组标签无换行字)。
     @AppStorage("clip.history.collapsedGroups") private var collapsedRaw = ""
 
@@ -170,9 +171,11 @@ struct HistoryView: View {
                                         ipc: ipc,
                                         expanded: expandedId == entry.id,
                                         nearTail: tailIds.contains(entry.id),
-                                        busy: newestBusy,
+                                        busy: actions.busy,
                                         onToggle: { handleRowTap(entry.id) },
                                         onDelete: { handleDelete(entry) },
+                                        onCopy: { actions.dispatch(.copy, entry: entry) },
+                                        onGallery: { actions.dispatch(.gallery, entry: entry) },
                                         onNewest: {
                                             handleNewest(entry) {
                                                 proxy.scrollTo(
@@ -249,26 +252,21 @@ struct HistoryView: View {
         Task {
             let (ok, attempted) = await vm.deleteHist(entry.id)
             if ok {
-                toast = "已删除"
+                actions.toast = "已删除"
             } else if attempted {
-                toast = "删除失败"
+                actions.toast = "删除失败"
             }
         }
     }
 
-    /// 置顶(「设为最新」,展开行钮):单槽在途防重发;成功 = 收起展开 +
-    /// 回顶(PC onMakeNewest 整单重拉后 scrollTo top 同构)+ toast。
+    /// 置顶(「设为最新」,展开行钮):走 ``ClipActions`` hub 单槽(在途
+    /// 新点按吞,toast 归 hub);成功收起展开 + 回顶(PC onMakeNewest
+    /// 整单重拉后 scrollTo top 同构,onSettled 回调收口)。
     private func handleNewest(_ entry: ClipEntry, scrollTop: @escaping () -> Void) {
-        guard !newestBusy else { return }
-        newestBusy = true
-        Task {
-            let ok = await vm.makeNewest(entry.id)
-            newestBusy = false
-            if ok {
-                expandedId = nil
-                scrollTop()
-            }
-            toast = ok ? "剪切板已更新" : "设为最新失败"
+        actions.makeNewest(entry) { ok in
+            guard ok else { return }
+            expandedId = nil
+            scrollTop()
         }
     }
 
@@ -388,10 +386,14 @@ private struct HistRow: View {
     let expanded: Bool
     /// 倒数 2 行触发续载(可见即拉;VM 闸防重发)。
     let nearTail: Bool
-    /// 置顶在途(全钮禁用;android hub.busy 同构)。
+    /// 动作在途(全钮禁用;hub 单槽——android hub.busy 同构)。
     let busy: Bool
     let onToggle: () -> Void
     let onDelete: () -> Void
+    /// 「复制」(文字/位图行;hub .copy 按 kind 分文写板/图写板)。
+    let onCopy: () -> Void
+    /// 「保存到相册」(位图行)。
+    let onGallery: () -> Void
     let onNewest: () -> Void
     /// 本行揭示/收起上报(互斥槽登记面)。
     let onRevealChange: (Bool) -> Void
@@ -496,23 +498,24 @@ private struct HistRow: View {
     /// 行动动作钮(icon-only 右下,卡面同语言 ⧉复制/⤒置顶):文字/位图行
     /// 「复制」(文件行无——手机无文件剪贴板,spec §4 口径)+ 位图行
     /// 「保存到相册」(R6h#4 用户钦定,卡面同款)+ 全行「设为最新」。在途
-    /// 全钮禁用(单槽);复制/保存到相册 = T5 ClipActions 接线落点。
+    /// 全钮禁用(hub 单槽);T5 已接线——复制/保存走 ``ClipActions``
+    /// hub(平台写入面:UIPasteboard/PHPhotoLibrary)。
     private var actionRow: some View {
         HStack(spacing: 7) {
             Spacer(minLength: 0)
             switch entry.kind {
             case .text:
                 ClipHistIconButton(icon: "doc.on.doc", label: "复制", enabled: !busy) {
-                    // T5 接线落点(UIPasteboard 写板)
+                    onCopy()
                 }
             case .image:
                 ClipHistIconButton(icon: "doc.on.doc", label: "复制", enabled: !busy) {
-                    // T5 接线落点(UIPasteboard setImage)
+                    onCopy()
                 }
                 ClipHistIconButton(
                     icon: "photo.on.rectangle.ios", label: "保存到相册", enabled: !busy
                 ) {
-                    // T5 接线落点(PHPhotoLibrary 落相册)
+                    onGallery()
                 }
             case .files:
                 EmptyView()
@@ -676,8 +679,9 @@ private struct ClipSwipeReveal<Content: View>: View {
 
 /// 展开行文字全文缓存(clipGet 结果;PC fullTextCache 同炉:同 id 文字条目
 /// 全文不可变,成功才入缓,帽 50 访问序 LRU,展开往返不重取;失败不入缓
-/// ——传输错重试可得,负缓存只该给缩略图的防风暴面)。
-private final class ClipFullTextLoader: @unchecked Sendable {
+/// ——传输错重试可得,负缓存只该给缩略图的防风暴面。T5 ClipActions 截断
+/// 文字复制同一取数面(复制必须是全量,模块级共享)。
+final class ClipFullTextLoader: @unchecked Sendable {
     static let shared = ClipFullTextLoader()
     private let lock = NSLock()
     private var order: [String] = []

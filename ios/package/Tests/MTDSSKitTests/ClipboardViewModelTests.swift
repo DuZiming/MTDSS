@@ -1,14 +1,16 @@
 import XCTest
 import MTDSSKit
 
-/// 剪切板视图模型单测(V4-2m iOS T3 当前页 + T4 历史页;android
-/// ClipboardViewModelTest 镜像,伪 daemon 直驱):装载投影(currentCards
-/// 管道/devices 快照失败不拖累)、翻面游标(wrap/钳制/≤1 卡不响应)、卡组
-/// 缩水游标归位、首拉失败错误面(复拉成功收口/复拉失败保旧)、置顶(成功
-/// 回顶重拉/失败保序/历史已启动随两页整拉)、请求帧形状、历史装载投影分组
-/// 与请求面(limit 50/filter=all verbatim)、惰性装载闸、kind 片客户端过滤
-/// 零 RPC、搜索去抖 300ms 落参整拉、续载 offset 位置游标推进/拼接去重/
-/// 耗尽闸/失败复位装载面、删除成功摘行 total 减/失败保行/在途单槽闸。
+/// 剪切板视图模型单测(V4-2m iOS T3 当前页 + T4 历史页 + T5 卡片动作;
+/// android ClipboardViewModelTest 镜像,伪 daemon 直驱):装载投影
+/// (currentCards 管道/devices 快照失败不拖累)、翻面游标(wrap/钳制/≤1
+/// 卡不响应)、卡组缩水游标归位、首拉失败错误面(复拉成功收口/复拉失败
+/// 保旧)、置顶(成功回顶重拉/失败保序/历史已启动随两页整拉)、请求帧
+/// 形状、历史装载投影分组与请求面(limit 50/filter=all verbatim)、惰性
+/// 装载闸、kind 片客户端过滤零 RPC、搜索去抖 300ms 落参整拉、续载 offset
+/// 位置游标推进/拼接去重/耗尽闸/失败复位装载面、删除成功摘行 total 减/
+/// 失败保行/在途单槽闸、文件落收件箱(transfer.start download 帧逐字段
+/// + R6f 总量提示/合成面摘除/全合成面零外发/受理失败 false)。
 @MainActor
 final class ClipboardViewModelTests: XCTestCase {
 
@@ -155,6 +157,8 @@ final class ClipboardViewModelTests: XCTestCase {
         var newestOk: [Bool] = []
         var newestErrors: [String] = []
         var deleteOk: [Bool] = []
+        /// transfer.start 失败注入(错误帧;空 = 恒 ok 回 job_id)。
+        var transferErrors: [String] = []
 
 
         /// 逐方法应答(伪 daemon 读线程上执行)。
@@ -226,6 +230,14 @@ final class ClipboardViewModelTests: XCTestCase {
                     conn.sendLine(Data((reply(id, .object(["ok": .bool(true)])) + "\n").utf8))
                 } else {
                     conn.sendLine(Data((replyError(id, code: 1, message: "删除失败注入") + "\n").utf8))
+                }
+            case "transfer.start":
+                // T5 saveFilesToInbox 臂:受理回 job_id;失败注入 = 错误帧
+                if let msg = transferErrors.first {
+                    transferErrors.removeFirst()
+                    conn.sendLine(Data((replyError(id, code: 1, message: msg) + "\n").utf8))
+                } else {
+                    conn.sendLine(Data((reply(id, .object(["job_id": .string("t-clip-1")])) + "\n").utf8))
                 }
             default:
                 break
@@ -435,6 +447,102 @@ final class ClipboardViewModelTests: XCTestCase {
             ($0["method"] == .string("clipboard.list"))
         }.count
         XCTAssertEqual(listCalls, 1, "失败不重拉")
+    }
+
+    // MARK: 卡片动作(T5:文件落收件箱 IPC 臂)
+
+    /// 文件条目(混合成员:一真实路径 + 一合成面 path null——R4n「不可得」
+    /// 摘除口径的断言面)。
+    private nonisolated static func filesEntry(totalSize: Int64) -> ClipEntry {
+        ClipEntry(
+            id: "f-entry", kind: .files(count: 2), text: nil, textTruncated: false,
+            files: [
+                ClipFile(name: "契约文档.pdf", size: 1_200, path: "/远端/契约文档.pdf", isDir: false),
+                ClipFile(name: "合成面.bin", size: 34, path: nil, isDir: false),
+            ],
+            totalSize: totalSize, truncatedTotal: nil,
+            originDevice: "dev-a", lastDevice: "dev-a", lastCopiedMs: 100, thumbsN: 0)
+    }
+
+    /// 已收 transfer.start 帧 params(帧过滤;无帧 = 空 dict)。
+    private nonisolated static func transferStartParams(_ frames: [JSONValue])
+        -> [String: JSONValue] {
+        for f in frames {
+            guard f["method"] == .string("transfer.start"),
+                case .object(let p)? = f["params"] else { continue }
+            return p
+        }
+        return [:]
+    }
+
+    /// 文件「保存」发起:transfer.start download(受理即回,进度归传输
+    /// 列表——spec §2.1)帧逐字段 + R6f 总量提示。
+    func testSaveFilesToInboxStartsDownloadWithHint() async throws {
+        let box = ScriptBox()
+        seedStandard(box)
+        let vm = makeVM(box)
+        await vm.reload()
+
+        let ok = await vm.saveFilesToInbox(Self.filesEntry(totalSize: 1_234))
+        XCTAssertTrue(ok, "受理成功即回")
+        let calls = box.frames.filter { $0["method"] == .string("transfer.start") }
+        XCTAssertEqual(calls.count, 1, "单发不重试")
+        let params = Self.transferStartParams(box.frames)
+        XCTAssertEqual(params["kind"], .string("download"), "download 形态")
+        XCTAssertEqual(params["device"], .string("dev-a"), "device = origin_device(路径坐标系)")
+        XCTAssertEqual(params["dir"], .string("inbox"), "dir = 收件箱哨兵(移动端家族放行)")
+        XCTAssertEqual(params["cut"], .bool(false), "cut 恒 false")
+        XCTAssertEqual(params["skip"], .array([]), "skip 双空(键恒在)")
+        XCTAssertEqual(params["overwrite"], .array([]), "overwrite 双空(键恒在)")
+        let paths = try XCTUnwrap(params["paths"], "paths 键缺失")
+            .asArray().map { try $0.asString() }
+        XCTAssertEqual(paths, ["/远端/契约文档.pdf"], "真实路径成员,合成面 path null 摘除")
+        XCTAssertEqual(params["bytes_total_hint"], .int(1_234), "R6f 总量提示(条目已知精确总量)")
+    }
+
+    /// 总量未知(total_size 0)→ bytes_total_hint 不携键(daemon 缺省面,
+    /// golden 无提示键形态同形)。
+    func testSaveFilesToInboxOmitsHintWhenSizeUnknown() async throws {
+        let box = ScriptBox()
+        seedStandard(box)
+        let vm = makeVM(box)
+        await vm.reload()
+
+        let ok = await vm.saveFilesToInbox(Self.filesEntry(totalSize: 0))
+        XCTAssertTrue(ok)
+        let params = Self.transferStartParams(box.frames)
+        XCTAssertNil(params["bytes_total_hint"], "总量未知不携提示键")
+    }
+
+    /// 全合成面成员(path 全 null,远端 meta 合成形态)→ 无从拉取按失败
+    /// 收口,零 transfer.start 帧(android saveFilesToInbox 同裁)。
+    func testSaveFilesToInboxAllSyntheticFailsWithoutRpc() async {
+        let box = ScriptBox()
+        seedStandard(box)
+        let vm = makeVM(box)
+        await vm.reload()
+
+        let entry = ClipEntry(
+            id: "f-synth", kind: .files(count: 1), text: nil, textTruncated: false,
+            files: [ClipFile(name: "合成面.bin", size: 34, path: nil, isDir: false)],
+            totalSize: 34, truncatedTotal: nil,
+            originDevice: "dev-a", lastDevice: "dev-a", lastCopiedMs: 100, thumbsN: 0)
+        let ok = await vm.saveFilesToInbox(entry)
+        XCTAssertFalse(ok, "全合成面 = 无从拉取按失败收口")
+        let calls = box.frames.filter { $0["method"] == .string("transfer.start") }
+        XCTAssertEqual(calls.count, 0, "零外发")
+    }
+
+    /// 受理失败(daemon 错误帧)→ false(调用方 toast「下载发起失败」)。
+    func testSaveFilesToInboxFailureReturnsFalse() async {
+        let box = ScriptBox()
+        seedStandard(box)
+        box.transferErrors = ["下载受理失败"]
+        let vm = makeVM(box)
+        await vm.reload()
+
+        let ok = await vm.saveFilesToInbox(Self.filesEntry(totalSize: 1_234))
+        XCTAssertFalse(ok, "错误帧 → RpcError → false")
     }
 
     // MARK: 请求帧形状(clipboard.list 首页帧)

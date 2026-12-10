@@ -1,10 +1,11 @@
-/// 剪切板页壳(V4-2m iOS T3/T4,spec §2.1;android ui/clipboard/
+/// 剪切板页壳(V4-2m iOS T3/T4/T5,spec §2.1;android ui/clipboard/
 /// ClipboardScreen.kt 骨架镜像):顶栏(‹ 返回 + 标题「超级剪切板」)+
 /// 页签(当前/历史)+ 当前页叠堆(``CurrentStackView``)+ 历史页
 /// (``HistoryView``:过滤/搜索/按天分组折叠/展开/左滑删除/续载)。开合态
 /// 由壳(MTDSSApp fullScreenCover)持有——球工具回调置 clipboardOpen,本页
-/// 返回 = dismiss(控制器裁定:全屏覆盖面,非导航推入)。toast 单槽由壳
-/// 持有,两页共槽(置顶/删除反馈)。
+/// 返回 = dismiss(控制器裁定:全屏覆盖面,非导航推入)。动作收口
+/// ``ClipActions`` 壳持单实例(T5;busy/toast 单槽两页共槽,android
+/// ClipActionHub 同构),toast 单槽在 hub,壳 .toast 呈现。
 ///
 /// ⚙ 设置面不落本页(R6f#2 追认:双开关迁主设置页,T7 接线
 /// SettingsView)。
@@ -41,23 +42,26 @@ struct ClipboardView: View {
     }
 }
 
-/// 剪切板页屏面(壳 + 页签 + 当前页;VM 随屏生命周期,StateObject 首建
-/// 持有——repo 换实例随屏重建,DevicesView 同款)。
+/// 剪切板页屏面(壳 + 页签 + 当前页;VM/动作收口随屏生命周期,StateObject
+/// 首建持有——repo 换实例随屏重建,DevicesView 同款)。
 struct ClipboardScreen: View {
     let repo: MtdssRepository
     let onClose: () -> Void
 
     @StateObject private var vm: ClipboardViewModel
+    /// 动作收口(单实例跨两页;busy/toast 单槽——android ClipActionHub
+    /// 同构,T5。与 vm 同 init 内建,共享实例进 hub)。
+    @StateObject private var actions: ClipActions
     /// 页签:0 = 当前(T3)/ 1 = 历史(T4)。
     @State private var tab: Int
-    /// 动作反馈单槽(置顶 toast;T5 动作矩阵同槽复用)。
-    @State private var toast: String?
 
     /// initialTab = 冒烟钩子落点(DEBUG;产线缺省 0 = 当前页)。
     init(repo: MtdssRepository, onClose: @escaping () -> Void, initialTab: Int = 0) {
         self.repo = repo
         self.onClose = onClose
-        _vm = StateObject(wrappedValue: ClipboardViewModel(repo: repo))
+        let vm = ClipboardViewModel(repo: repo)
+        _vm = StateObject(wrappedValue: vm)
+        _actions = StateObject(wrappedValue: ClipActions(ipc: repo.ipc, vm: vm))
         _tab = State(initialValue: initialTab)
     }
 
@@ -66,13 +70,13 @@ struct ClipboardScreen: View {
             ClipTopBar(onBack: onClose)
             ClipTabs(selected: tab, onSelect: { tab = $0 })
             if tab == 0 {
-                CurrentStackView(vm: vm, ipc: repo.ipc, toast: $toast)
+                CurrentStackView(vm: vm, ipc: repo.ipc, actions: actions)
             } else {
-                HistoryView(vm: vm, ipc: repo.ipc, toast: $toast)
+                HistoryView(vm: vm, ipc: repo.ipc, actions: actions)
             }
         }
         .background(Color(uiColor: .systemBackground))
-        .toast($toast)
+        .toast($actions.toast)
         .task { await vm.reload() }
     }
 }

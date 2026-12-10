@@ -19,9 +19,8 @@
 /// → SwiftUI DragGesture 全向 + 「纵向位移主导」门(横向拖动不计翻面,
 /// 阈值面同语义);spring 240ms(damping 0.8)≈ SwiftUI spring(response
 /// 0.3, dampingFraction 0.8)。
-/// **T5 接线落点**:copy/gallery/download 动作本任务零动作(骨架铺位),
-/// T5 以 ClipActions 收口;置顶(newest)已接线 VM IPC 臂(单槽在途
-/// busy,在途全钮禁用——android hub.busy 同构)。
+/// T5 已接线:copy/gallery/download/newest 四动作全走 ``ClipActions``
+/// 收口(单槽在途 busy,在途全钮禁用——android hub.busy 同构)。
 
 import MTDSSKit
 import SwiftUI
@@ -30,7 +29,9 @@ struct CurrentStackView: View {
     @ObservedObject var vm: ClipboardViewModel
     /// 缩略图取数缝(顶卡位图/文件格;ipc = repo.ipc)。
     let ipc: IpcClient
-    @Binding var toast: String?
+    /// 动作收口(壳持有单实例;busy/toast 单槽在 hub——android hub.busy
+    /// 同构,T5)。
+    @ObservedObject var actions: ClipActions
 
     // MARK: 几何常量(android ClipboardScreen.kt 同值直译)
 
@@ -45,8 +46,6 @@ struct CurrentStackView: View {
     /// 叠位区水平边距(android fillMaxWidth + padding 12 同值)。
     static let stackHPadding: CGFloat = 12
 
-    /// 置顶动作在途单槽(在途全钮禁用,新点按吞;T5 hub.busy 同构)。
-    @State private var busy = false
     /// 手势累计位移(纵向主导帧起算)。
     @State private var dragAcc: CGFloat = 0
     /// 单手势单翻闩(过阈即闩,松手复位 = 新手势重开)。
@@ -133,7 +132,7 @@ struct CurrentStackView: View {
                     deviceName: nameById[card.entry.originDevice] ?? card.entry.originDevice,
                     dotColor: colorById[card.entry.originDevice] ?? Color(uiColor: .systemGray),
                     ipc: ipc,
-                    busy: busy,
+                    busy: actions.busy,
                     canNewest: card.index > 0,
                     isNewest: card.index == 0,
                     onAction: { handleAction($0, entry: card.entry) })
@@ -196,20 +195,10 @@ struct CurrentStackView: View {
             }
     }
 
-    /// 钮排动作收口(置顶已接线;copy/gallery/download = T5 接线落点)。
+    /// 钮排动作收口(T5 已接线:四动作全走 ``ClipActions`` hub——单槽在
+    /// 途新点按吞,toast 归 hub 单槽)。
     private func handleAction(_ action: ClipCardAction, entry: ClipEntry) {
-        switch action {
-        case .newest:
-            guard !busy else { return } // 单槽:在途新点按吞
-            busy = true
-            Task {
-                let ok = await vm.makeNewest(entry.id)
-                busy = false
-                toast = ok ? "剪切板已更新" : "设为最新失败"
-            }
-        case .copy, .gallery, .download:
-            break // T5 ClipActions 平台写入收口(骨架铺位)
-        }
+        actions.dispatch(action, entry: entry)
     }
 
     // MARK: 分态面(PC CurrentPage 同序:错误/装载中/空组/叠卡)

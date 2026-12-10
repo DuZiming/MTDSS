@@ -1003,12 +1003,15 @@ public enum Contract {
     }
 
     /// transfer.start 下载 {kind:"download", device, paths, dir, skip, overwrite, cut}。
-    /// dir 收件箱哨兵 "inbox"(安卓平台投影)或绝对路径。
+    /// dir 收件箱哨兵 "inbox"(安卓平台投影)或绝对路径。bytesTotalHint =
+    /// 可选总量提示(daemon R6f:发起端已知精确总量时携,seed_total_floor
+    /// 托起传输快照/活动帧分母;nil/≤0 = 不携键,既有 golden 字节面不变)。
     public static func transferStartDownloadParams(
         device: String, paths: [String], dir: String,
         skip: [String] = [], overwrite: [String] = [], cut: Bool = false,
+        bytesTotalHint: Int64? = nil,
     ) -> JSONValue {
-        .object([
+        var params: [String: JSONValue] = [
             "kind": .string("download"),
             "device": .string(device),
             "paths": .array(paths.map { .string($0) }),
@@ -1016,7 +1019,11 @@ public enum Contract {
             "skip": .array(skip.map { .string($0) }),
             "overwrite": .array(overwrite.map { .string($0) }),
             "cut": .bool(cut),
-        ])
+        ]
+        if let hint = bytesTotalHint, hint > 0 {
+            params["bytes_total_hint"] = .int(hint)
+        }
+        return .object(params)
     }
 
     /// transfer.start 远端调度 {kind:"remote_copy", from, paths, to, dir,
