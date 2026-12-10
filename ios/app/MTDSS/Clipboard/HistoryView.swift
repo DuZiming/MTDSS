@@ -694,14 +694,14 @@ private final class ClipFullTextLoader: @unchecked Sendable {
         }
     }
 
-    /// 取全文(命中零 RPC;失败 = nil 不入缓,预览文本兜底)。
+    /// 取全文(命中零 RPC;失败 = nil 不入缓,预览文本兜底)。guard 条件内
+    /// 不挂尾闭包(Swift 解析器不认——条件尾闭包需显式括号,故先赋值再守卫)。
     func load(ipc: IpcClient, id: String) async -> String? {
         if let hit = peek(id) { return hit }
-        guard
-            let text = try? await RpcGuard.withTimeout(seconds: histFullTextTimeout) {
-                try await ipc.clipGet(id: id)
-            }
-        else { return nil }
+        let fetched = try? await RpcGuard.withTimeout(
+            seconds: histFullTextTimeout,
+            { try await ipc.clipGet(id: id) })
+        guard let text = fetched else { return nil }
         lock.withLock {
             if map[id] == nil {
                 map[id] = text
