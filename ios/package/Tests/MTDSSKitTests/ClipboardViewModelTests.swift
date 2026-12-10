@@ -717,7 +717,7 @@ final class ClipboardViewModelTests: XCTestCase {
             box.frames.filter {
                 $0["method"] == .string("clipboard.list")
                     && $0["params"].flatMap { p -> Bool in
-                        guard case .object(let o)? = p,
+                        guard case .object(let o) = p,
                             case .string(let t)? = o["tab"] else { return false }
                         return t == "current"
                     } ?? false
