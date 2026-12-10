@@ -50,6 +50,8 @@ final class NetworkChangeBridge {
 struct MTDSSApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var model = AppModel()
+    /// 剪切板页开合(V4-2m T3;球工具回调置位,返回 = dismiss)。
+    @State private var clipboardOpen = false
 
     var body: some Scene {
         WindowGroup {
@@ -64,18 +66,23 @@ struct MTDSSApp: App {
                 // 登录后壳级叠加(全 tab 覆盖但 app 级,非系统层窗);显隐 =
                 // 登录门 + FloatingToolBall 内 @AppStorage 档(tools_ball_enabled,
                 // T7 设置面接线,缺省开)。菜单首枚「剪切板」(key "clipboard"
-                // 逐字 = 导航契约;开合态归 T3,本任务 placeholder)。
+                // 逐字 = 导航契约;开合态 clipboardOpen → 全屏覆盖面,T3)。
                 .overlay {
                     if model.session.loggedIn == true {
                         FloatingToolBall(
                             menu: [ToolSpec(key: "clipboard", icon: "doc.on.doc", label: "剪切板")],
                             onTool: { spec in
                                 if spec.key == "clipboard" {
-                                    // T3:剪切板页开合接线落点(brief 钉 placeholder)
+                                    clipboardOpen = true
                                 }
                             }
                         )
                     }
+                }
+                // 剪切板页(V4-2m T3):全屏覆盖面(非导航推入,控制器裁定);
+                // 返回 = dismiss,页内数据面归 ClipboardScreen/VM。
+                .fullScreenCover(isPresented: $clipboardOpen) {
+                    ClipboardView()
                 }
                 // 传输进行中亮屏(spec §5.5;Android KEEP_SCREEN_ON 同象);
                 // field r25 移动端 #1:App 前台恒不熄屏(用户裁定,预览/传
