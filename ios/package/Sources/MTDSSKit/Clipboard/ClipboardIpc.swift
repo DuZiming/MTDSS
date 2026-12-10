@@ -1,5 +1,5 @@
 /// IpcClient 超级剪切板类型化调用面(V4-2m iOS 波;镜像 android IpcClient
-/// clip* 八方法)。薄封装:每方法一调用一类型化解析(信封由 IpcClient 剥,
+/// clip* 十方法)。薄封装:每方法一调用一类型化解析(信封由 IpcClient 剥,
 /// 错误帧转 RpcError)。线格式与 crates/daemon/src/api.rs clipboard_* 臂
 /// 对齐,golden crates/ipc/contract/clipboard.* 同源锁定。
 
@@ -62,6 +62,20 @@ extension IpcClient {
     public func clipSyncSet(enabled: Bool) async throws {
         _ = try ClipboardModels.parseClipOk(
             await send(Ops.clipSyncSet, params: ClipboardModels.clipSyncSetParams(enabled: enabled)),
+        )
+    }
+
+    /// 前台自动捕获开关读(settings 权威,**默认开**;R6h 前台捕获第三闸
+    /// 的权威源——App 侧缓存经设置面回填,android clipCaptureGet 同构)。
+    public func clipCaptureGet() async throws -> Bool {
+        try ClipboardModels.parseClipSyncEnabled(await send(Ops.clipCaptureGet))
+    }
+
+    /// 前台自动捕获开关写(落 settings 持久化;请求形 = sync_set 同款
+    /// {enabled},android clipCaptureSet 复用 builder 同口径)。
+    public func clipCaptureSet(enabled: Bool) async throws {
+        _ = try ClipboardModels.parseClipOk(
+            await send(Ops.clipCaptureSet, params: ClipboardModels.clipSyncSetParams(enabled: enabled)),
         )
     }
 

@@ -27,8 +27,10 @@ struct ClipboardView: View {
             ClipboardScreen(
                 repo: repo, onClose: { dismiss() },
                 initialTab: ProcessInfo.processInfo.environment["MTDSS_DEBUG_CLIP_TAB"] == "1" ? 1 : 0)
+                .toast(syncToastBinding)
             #else
             ClipboardScreen(repo: repo, onClose: { dismiss() })
+                .toast(syncToastBinding)
             #endif
         } else {
             VStack(spacing: 0) {
@@ -39,6 +41,17 @@ struct ClipboardView: View {
             }
             .background(Color(uiColor: .systemBackground))
         }
+    }
+
+    /// 同步写回 toast 绑定(V4-2m T7;覆盖面半边——fullScreenCover 恒在壳
+    /// overlay 之上,剪切板页在场期间同步写回的文件指路/位图降级提示须经
+    /// 本面可见,android 系统 Toast 全屏同象;与页内 actions.toast 各占一
+    /// 槽,同显时视觉叠加为罕见边角,android Toast 撞车同象)。
+    private var syncToastBinding: Binding<String?> {
+        Binding(
+            get: { model.syncWriteBack.toast },
+            set: { model.syncWriteBack.toast = $0 },
+        )
     }
 }
 

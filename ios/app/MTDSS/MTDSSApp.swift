@@ -181,6 +181,17 @@ final class AppModel {
     /// ForegroundCapture 同象);旗面 isForeground 与 reset 供 Task 7 同步
     /// 写回/登出链消费。
     let foregroundCapture: ForegroundCapture
+    /// 同步写回(V4-2m T7,spec §4):event.clipboard_changed 分接流 →
+    /// 双闸(loggedIn + syncEnabled 缓存)→ current 首条 → SyncAction 决策
+    /// → 前台写 UIPasteboard(成功 noteEcho 防自捕回环)/toast;空转闸/
+    /// onSyncSetApplied/reset 供设置面与登出链消费(android SyncWriteBack
+    /// 同象)。toast 态经壳层绑定呈现(AppTabView + ClipboardScreen)。
+    let syncWriteBack: SyncWriteBack
+
+    /// 前台捕获开关缓存(设置页「自动发送剪切板内容」;R6h app 级单源,
+    /// ForegroundCapture 第三闸消费;缺省 true = daemon 默认开,设置面权威
+    /// 读/翻转回填,android clipCaptureEnabled 同构)。
+    var clipCaptureEnabled = true
 
     /// 显示隐藏项(spec §4.6,App 侧开关——引擎不参与,daemon list 本就
     /// 不滤 dotfiles;浏览面经 BrowseViewModel.showHidden 输入消费)。
@@ -221,7 +232,8 @@ final class AppModel {
     /// 前台捕获装配盒(init 期 [weak self] 间接面;V4-2m T6):Swift 定
     /// 初始化规则禁止构造器在 foregroundCapture 自身落位前以闭包捕获
     /// self——经盒一次间接(闭包捕盒、盒弱引 AppModel 防环),装配面
-    /// 仍单点(init 尾设 model)。
+    /// 仍单点(init 尾设 model)。T7 起同步写回同盒装配(前台旗缝读
+    /// foregroundCapture.isForeground)。
     private final class CaptureWiring {
         weak var model: AppModel?
     }
@@ -249,11 +261,21 @@ final class AppModel {
         // 前台捕获装配(V4-2m T6):ipc = 引擎就绪后的活跃 client
         // (repository 换实例随取随新,未 boot nil = 闸内静默跳过);
         // loggedIn = SessionModel 权威态(nil 未知视同未登录)。
-        // captureEnabled 缺省恒开,Task 7 接设置开关回填。
+        // captureEnabled = 设置页「自动发送剪切板内容」缓存(T7 接线回填,
+        // 缺省 true = daemon 默认开)。
         let wiring = CaptureWiring()
         self.foregroundCapture = ForegroundCapture(
             ipc: { wiring.model?.repository?.ipc },
             loggedIn: { wiring.model?.session.loggedIn == true },
+            captureEnabled: { wiring.model?.clipCaptureEnabled ?? true },
+        )
+        // 同步写回装配(V4-2m T7):前台旗缝 = ForegroundCapture.isForeground
+        // (.active 置位/.inactive+.background 清位,inactive 窗不写板宁缺
+        // 勿错);开关缓存/空转闸在本件,设置面 onSyncSetApplied 回填。
+        self.syncWriteBack = SyncWriteBack(
+            ipc: { wiring.model?.repository?.ipc },
+            loggedIn: { wiring.model?.session.loggedIn == true },
+            foreground: { wiring.model?.foregroundCapture.isForeground ?? false },
         )
         wiring.model = self
     }
@@ -317,6 +339,12 @@ final class AppModel {
                 // → 整单重拉(他端编辑秒级跟线;其他 key 忽略)
                 let favEvents = hub.subscribe()
                 Task { await runFavoritesWatcher(events: favEvents, repo: repo) }
+                // 同步写回环(V4-2m T7,spec §4):event.clipboard_changed
+                // 分接流消费(环入口先读开关权威值做缓存种子);引擎重启随
+                // 旧 client EOF 自然收口后由 bootEngine 重挂(InboxPublish
+                // 同款)
+                let clipSyncEvents = hub.subscribe()
+                Task { await syncWriteBack.run(events: clipSyncEvents) }
             }
             // 分享队列(T11):设备缓存首写 + 失败行呈现 + 队列消费
             // (登录门在 consumeIfNeeded 内——未登录不动队列,保等待态)
@@ -427,6 +455,10 @@ final class AppModel {
                     // 同文首捕不被误拦(android 登出分支同口径)
                     foregroundCapture.reset()
                     CaptureGate.clearEchoes()
+                    // 同步写回会话清场(V4-2m T7):写回空转闸记忆清——旧
+                    // 会话已写 id 不带入新会话,重登录后同 id 条目可重写板
+                    // (android syncWriteBack.reset 同位)
+                    syncWriteBack.reset()
                     // SWR 缓存清场(§16.4 失效钩子②,ProfileView.logout 同款)
                     MixedViewModel.clearFavCache()
                 }

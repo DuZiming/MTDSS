@@ -6,7 +6,7 @@
 /// 的下次前台自然补捕)。
 ///
 /// 双闸在 ``ForegroundCapture/readOnce()`` 时刻现查(非装配时刻):登录态
-/// (loggedIn,SessionModel 权威)+ 捕获开关(captureEnabled,Task 7 接
+/// (loggedIn,SessionModel 权威)+ 捕获开关(captureEnabled,Task 7 已接
 /// 设置页;未开时前台读板零 RPC)——登录态在后台翻转(登出/被踢)先于
 /// scenePhase 回调到达的窗口由此兜住。
 ///
@@ -115,7 +115,8 @@ public final class ForegroundCapture {
     private let loggedIn: () -> Bool
 
     /// 捕获开关缝(设置页「自动发送剪切板内容」;readOnce 双闸之二,未开
-    /// 时前台读板零 RPC。装配缺省恒开,Task 7 接线设置面回填)。
+    /// 时前台读板零 RPC。装配接线 = 设置页「自动发送剪切板内容」缓存
+    /// 回填(AppModel.clipCaptureEnabled,Task 7 落位)。
     public var captureEnabled: () -> Bool
 
     /// 最近一次成功捕获的文字条目 id(本地幂等闸;同 id 重读跳过,android

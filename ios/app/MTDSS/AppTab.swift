@@ -67,6 +67,15 @@ struct AppTabView: View {
                 .padding(.top, 4)
             }
         }
+        // 同步写回反馈单槽(V4-2m T7,spec §4;文件指路/位图降级两词面由
+        // 决策面携带):壳级呈现(Tab 面半边;ClipboardScreen 覆盖面半边
+        // 同槽另挂——fullScreenCover 恒在壳 overlay 之上,两半齐备 Toast
+        // 全屏可见,android 系统 Toast 同象)。ToastModifier 自动消隐回写
+        // nil。
+        .toast(Binding(
+            get: { model.syncWriteBack.toast },
+            set: { model.syncWriteBack.toast = $0 },
+        ))
         // 受信终端审批弹窗(V3-1):任意屏面期间 event.approval 到达即弹——
         // 候选名/平台 + 审批码 + 同意/拒绝;「稍后」不应答(悬置会话由服务端
         // TTL 收口);应答在飞两键置灰,失败弹层内呈错误可重试。

@@ -51,6 +51,8 @@ public enum Ops {
     public static let clipMakeNewest = "clipboard.make_newest"
     public static let clipSyncGet = "clipboard.sync_get"
     public static let clipSyncSet = "clipboard.sync_set"
+    public static let clipCaptureGet = "clipboard.capture_get"
+    public static let clipCaptureSet = "clipboard.capture_set"
     public static let clipCaptureText = "clipboard.capture_text"
     /// r50 #1:宿主网络变化通知(纯通知面:引擎 kick 信令重连 + ctrl 池
     /// 全量驱逐 + 5s best-effort 等在线;无参幂等)。

@@ -198,7 +198,8 @@ final class ClipboardModelsTests: XCTestCase {
         await client.close()
     }
 
-    /// 其余七方法全链:各自 golden req 逐字节锚 + golden resp 类型化吃下。
+    /// 其余九方法全链:各自 golden req 逐字节锚 + golden resp 类型化吃下
+    /// (V4-2m T7 增 capture_get/capture_set 双件,android 同款两开关臂)。
     func testRemainingClipMethodsRoundTripGoldenBytes() async throws {
         let cases: [(name: String, req: String, resp: String, run: (IpcClient) async throws -> Void)] = [
             (
@@ -247,6 +248,22 @@ final class ClipboardModelsTests: XCTestCase {
                 req: "clipboard.sync_set.req.json",
                 resp: "clipboard.sync_set.resp.json",
                 run: { c in try await c.clipSyncSet(enabled: true) },
+            ),
+            (
+                name: "clipboard.capture_get",
+                req: "clipboard.capture_get.req.json",
+                resp: "clipboard.capture_get.resp.json",
+                run: { c in
+                    let enabled = try await c.clipCaptureGet()
+                    let golden = try self.goldenResult("clipboard.capture_get.resp.json")
+                    XCTAssertEqual(enabled, try golden.req("enabled").asBool(), "capture_get 臂往返漂移")
+                },
+            ),
+            (
+                name: "clipboard.capture_set",
+                req: "clipboard.capture_set.req.json",
+                resp: "clipboard.capture_set.resp.json",
+                run: { c in try await c.clipCaptureSet(enabled: true) },
             ),
             (
                 name: "clipboard.capture_text",
