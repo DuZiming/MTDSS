@@ -102,7 +102,7 @@ final class SyncToSystemTests: XCTestCase {
         let gate = WriteBackGate()
         let write = SyncAction.writeText(text: "你好")
         XCTAssertFalse(gate.shouldSkip(id: "t1", action: write))
-        gate.noteWritten("t1")
+        gate.noteWritten(id: "t1")
         XCTAssertTrue(gate.shouldSkip(id: "t1", action: write))
         XCTAssertFalse(gate.shouldSkip(id: "t2", action: write), "异 id 不受上一轮记忆误杀")
     }
@@ -110,14 +110,14 @@ final class SyncToSystemTests: XCTestCase {
     /// 位图写类同闸(同 id 位图重复事件不重写)。
     func testImageWriteGateSameSemantics() {
         let gate = WriteBackGate()
-        gate.noteWritten("i1")
+        gate.noteWritten(id: "i1")
         XCTAssertTrue(gate.shouldSkip(id: "i1", action: .writeImage))
     }
 
     /// ToastOnly/none 不受闸——文件指路无写板记忆语义,同 id 照常提示。
     func testNonWriteActionsNeverSkipped() {
         let gate = WriteBackGate()
-        gate.noteWritten("f1")
+        gate.noteWritten(id: "f1")
         XCTAssertFalse(gate.shouldSkip(id: "f1", action: .toastOnly(kindLabel: "文件", toast: SyncAction.toastFiles)))
         XCTAssertFalse(gate.shouldSkip(id: "f1", action: .none))
     }
@@ -129,14 +129,14 @@ final class SyncToSystemTests: XCTestCase {
         XCTAssertFalse(gate.shouldSkip(id: "t3", action: .writeText(text: "x")))
         XCTAssertFalse(gate.shouldSkip(id: "t3", action: .writeText(text: "x")))
         // 成功链:noteWritten 后才跳
-        gate.noteWritten("t3")
+        gate.noteWritten(id: "t3")
         XCTAssertTrue(gate.shouldSkip(id: "t3", action: .writeText(text: "x")))
     }
 
     /// reset 清会话记忆(登出/开关翻关两落点):清后同 id 重写不被误跳。
     func testResetClearsSessionMemory() {
         let gate = WriteBackGate()
-        gate.noteWritten("t1")
+        gate.noteWritten(id: "t1")
         XCTAssertTrue(gate.shouldSkip(id: "t1", action: .writeText(text: "x")))
         gate.reset()
         XCTAssertFalse(gate.shouldSkip(id: "t1", action: .writeText(text: "x")))
