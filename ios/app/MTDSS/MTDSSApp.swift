@@ -218,6 +218,14 @@ final class AppModel {
 
     private let defaults: UserDefaults
 
+    /// 前台捕获装配盒(init 期 [weak self] 间接面;V4-2m T6):Swift 定
+    /// 初始化规则禁止构造器在 foregroundCapture 自身落位前以闭包捕获
+    /// self——经盒一次间接(闭包捕盒、盒弱引 AppModel 防环),装配面
+    /// 仍单点(init 尾设 model)。
+    private final class CaptureWiring {
+        weak var model: AppModel?
+    }
+
     init(notifier: any LocalNotifier = UNLocalNotifier(), defaults: UserDefaults = .standard) {
         self.notifier = notifier
         self.defaults = defaults
@@ -238,14 +246,16 @@ final class AppModel {
         self.showHidden = defaults.bool(forKey: Self.showHiddenKey)
         self.allowRemoteDelete = defaults.bool(forKey: Self.allowRemoteDeleteKey)
         trusted.load()
-        // 前台捕获装配(V4-2m T6;缝面闭包 [weak self] 防环):ipc = 引擎
-        // 就绪后的活跃 client(repository 换实例随取随新,未 boot nil =
-        // 闸内静默跳过);loggedIn = SessionModel 权威态(nil 未知视同未
-        // 登录)。captureEnabled 缺省恒开,Task 7 接设置开关回填。
+        // 前台捕获装配(V4-2m T6):ipc = 引擎就绪后的活跃 client
+        // (repository 换实例随取随新,未 boot nil = 闸内静默跳过);
+        // loggedIn = SessionModel 权威态(nil 未知视同未登录)。
+        // captureEnabled 缺省恒开,Task 7 接设置开关回填。
+        let wiring = CaptureWiring()
         self.foregroundCapture = ForegroundCapture(
-            ipc: { [weak self] in self?.repository?.ipc },
-            loggedIn: { [weak self] in self?.session.loggedIn == true },
+            ipc: { wiring.model?.repository?.ipc },
+            loggedIn: { wiring.model?.session.loggedIn == true },
         )
+        wiring.model = self
     }
 
     private static let showHiddenKey = "mtdss.browse.showHidden"
