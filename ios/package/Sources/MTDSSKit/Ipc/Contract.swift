@@ -40,6 +40,18 @@ public enum Ops {
     public static let transferClear = "transfer.clear"
     public static let previewOpen = "preview_open"
     public static let previewClose = "preview_close"
+    /// 超级剪切板 RPC(V4-2m iOS 波;daemon crates/daemon/src/api.rs
+    /// clipboard_* 臂,golden crates/ipc/contract/clipboard.* 同源锁定;
+    /// 类型化调用面 = IpcClient clip* 扩展)。get/delete/make_newest 共用
+    /// {id};thumb {id, index};sync_set {enabled};capture_text {text}。
+    public static let clipList = "clipboard.list"
+    public static let clipGet = "clipboard.get"
+    public static let clipThumb = "clipboard.thumb"
+    public static let clipDelete = "clipboard.delete"
+    public static let clipMakeNewest = "clipboard.make_newest"
+    public static let clipSyncGet = "clipboard.sync_get"
+    public static let clipSyncSet = "clipboard.sync_set"
+    public static let clipCaptureText = "clipboard.capture_text"
     /// r50 #1:宿主网络变化通知(纯通知面:引擎 kick 信令重连 + ctrl 池
     /// 全量驱逐 + 5s best-effort 等在线;无参幂等)。
     public static let networkChanged = "network.changed"
