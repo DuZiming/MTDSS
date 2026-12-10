@@ -280,7 +280,9 @@ private fun HistList(
     modifier: Modifier = Modifier,
 ) {
     // 展开单行互斥(页面态,saveable 旋转不丢;PC expandedId 同构)
-    var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var expandedId by remember { mutableStateOf<String?>(null) }
+    // R6f#3 左滑互斥槽:单揭示(新揭示/点他行翻 展开 即收前行的滑面)
+    var revealedId by remember { mutableStateOf<String?>(null) }
     // 设为最新收口(Task 6):hub 单槽在途防重发;成功 = 回顶(PC
     // onMakeNewest 整单重拉后 scrollTo top 同构)+ onSettled(HistRow 收起)
     val settleScope = rememberCoroutineScope()
@@ -319,8 +321,14 @@ private fun HistList(
                     dotColor = hexById[e.originDevice]?.let { hexColor(it) }
                         ?: MaterialTheme.colorScheme.onSurfaceVariant,
                     expanded = expandedId == e.id,
-                    onToggle = { id -> expandedId = if (expandedId == id) null else id },
+                    onToggle = { id ->
+                        // 点他行(翻展开)= 收当前揭示行(R6f#3)
+                        revealedId = null
+                        expandedId = if (expandedId == id) null else id
+                    },
                     onMakeNewest = ::onMakeNewest,
+                    collapseSignal = revealedId != null && revealedId != e.id,
+                    onRevealChange = { showing -> revealedId = if (showing) e.id else null },
                 )
             }
         }
@@ -377,6 +385,8 @@ private fun HistRow(
     expanded: Boolean,
     onToggle: (String) -> Unit,
     onMakeNewest: (ClipEntry, (Boolean) -> Unit) -> Unit,
+    collapseSignal: Boolean = false,
+    onRevealChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -407,6 +417,8 @@ private fun HistRow(
         ),
         onAction = { /* 点按钮 */ if (it == 0 && !deleting) delete() },
         modifier = Modifier,
+        collapseSignal = collapseSignal,
+        onRevealChange = onRevealChange,
     ) {
 
         // R6#5 根修:前景行铺 surface 底——SwipeToDismissBox 的红删底
@@ -418,32 +430,32 @@ private fun HistRow(
                 Modifier
                     .fillMaxWidth()
                     .clickable(onClickLabel = if (expanded) "收起" else "展开") { onToggle(entry.id) }
-                    .padding(horizontal = 8.dp, vertical = 7.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                VectorGlyph(kindGlyph(entry.kind), 16.dp, MaterialTheme.colorScheme.onSurfaceVariant)
+                VectorGlyph(kindGlyph(entry.kind), 18.dp, MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                     rowSnippet(entry),
                     Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.onSurface,
-                    fontSize = 12.5.sp,
+                    fontSize = 15.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Box(Modifier.size(7.dp).background(dotColor, CircleShape))
                 Text(
                     deviceName,
-                    Modifier.widthIn(max = 96.dp),
+                    Modifier.widthIn(max = 110.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 11.5.sp,
+                    fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     relTime(entry.lastCopiedMs, now),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 11.sp,
+                    fontSize = 12.5.sp,
                     maxLines = 1,
                 )
             }

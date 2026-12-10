@@ -262,8 +262,9 @@ class IpcClient(
         skip: List<String> = emptyList(),
         overwrite: List<String> = emptyList(),
         cut: Boolean = false,
+        bytesTotalHint: Long? = null,
     ): Result<TransferStartResult> =
-        call(Op(Ops.TRANSFER_START), Contract.transferStartDownloadParams(device, paths, dir, skip, overwrite, cut)) {
+        call(Op(Ops.TRANSFER_START), Contract.transferStartDownloadParams(device, paths, dir, skip, overwrite, cut, bytesTotalHint)) {
             Contract.parseTransferStart(it)
         }
 
@@ -380,6 +381,12 @@ class IpcClient(
         call(Op(Ops.CLIP_MAKE_NEWEST), ClipboardModels.clipIdParams(id)) { ClipboardModels.parseClipOk(it) }
 
     /** 自动同步开关读(settings 权威,默认关)。 */
+    suspend fun clipCaptureGet(): Result<Boolean> =
+        call(Op(Ops.CLIP_CAPTURE_GET), Contract.emptyParams()) { ClipboardModels.parseClipSyncEnabled(it) }
+
+    suspend fun clipCaptureSet(enabled: Boolean): Result<Unit> =
+        call(Op(Ops.CLIP_CAPTURE_SET), ClipboardModels.clipSyncSetParams(enabled)) { ClipboardModels.parseClipOk(it) }
+
     suspend fun clipSyncGet(): Result<Boolean> =
         call(Op(Ops.CLIP_SYNC_GET), Contract.emptyParams()) { ClipboardModels.parseClipSyncEnabled(it) }
 

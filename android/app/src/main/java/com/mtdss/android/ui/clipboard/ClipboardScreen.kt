@@ -171,8 +171,6 @@ fun ClipboardScreen(
     val state by vm.state.collectAsState()
     // 页签:0 = 当前(Task 4)/ 1 = 历史(Task 5 填;saveable 旋转不丢)
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    // ⚙ 设置面开合(Task 8;saveable 旋转不丢弹层面)
-    var settingsOpen by rememberSaveable { mutableStateOf(false) }
     // 相对时间基准 = 装载时刻(卡组变化即重算),不逐帧时钟抖动(PC 同构)
     val now = remember(state.entries) { System.currentTimeMillis() }
 
@@ -180,7 +178,7 @@ fun ClipboardScreen(
         // 实体背景(壳内覆盖面:全盖 tab 面;safeDrawing 由 app 根单缝统一垫)
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),
     ) {
-        ClipTopBar(onBack = onClose, onSettings = { settingsOpen = true })
+        ClipTopBar(onBack = onClose)
         ClipTabs(tab, onSelect = { tab = it })
         if (tab == 0) {
             CurrentStackPage(vm, state, now, graph.ipc, actions, Modifier.weight(1f))
@@ -188,21 +186,16 @@ fun ClipboardScreen(
             ClipHistoryPage(vm, state, graph.ipc, actions, Modifier.weight(1f))
         }
     }
-    if (settingsOpen) {
-        ClipSettingsSheet(
-            graph = graph,
-            ballEnabled = ballEnabled,
-            onBallEnabledChange = onBallEnabledChange,
-            onDismissed = { settingsOpen = false },
-        )
-    }
+    // R6f#2:ClipSettingsSheet 退役(双开关迁主设置页;悬浮球开关在设置页
+    // 既有行)。ballEnabled/onBallEnabledChange 参数保留(壳级态仍由外喂)。
 }
 
 // ── 顶栏 / 页签 ─────────────────────────────────────────────────────────────
 
-/** 顶栏:‹ 返回 + 标题「超级剪切板」(绝对居中)+ ⚙ 设置位(Task 8 接开关面)。 */
+/** 顶栏:‹ 返回 + 标题「超级剪切板」(绝对居中)——R6f#2 ⚙ 撤(双开关
+ * 迁主设置页);参数 [onSettings] 留空位防调用链断裂。 */
 @Composable
-private fun ClipTopBar(onBack: () -> Unit, onSettings: () -> Unit) {
+private fun ClipTopBar(onBack: () -> Unit, onSettings: () -> Unit = {}) {
     Box(
         Modifier
             .fillMaxWidth()
@@ -230,17 +223,7 @@ private fun ClipTopBar(onBack: () -> Unit, onSettings: () -> Unit) {
             textAlign = TextAlign.Center,
             maxLines = 1,
         )
-        // ⚙ 设置位(Task 8:同步开关 + 悬浮球显隐弹层)
-        Box(
-            Modifier
-                .align(Alignment.CenterEnd)
-                .size(GearButtonSize)
-                .clip(CircleShape)
-                .clickable(onClickLabel = "设置") { onSettings() },
-            contentAlignment = Alignment.Center,
-        ) {
-            VectorGlyph(AppIcons.settings, 20.dp, MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        // R6f#2:⚙ 撤(设置迁主设置页「我的→设置」);留净空对齐
     }
 }
 

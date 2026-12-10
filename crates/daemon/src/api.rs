@@ -1389,12 +1389,22 @@ async fn transfer_start(state: &Arc<DaemonState>, params: Value) -> Result<Value
                 overwrite: opt_str_list(&params, "overwrite")?,
             };
             let cut = params.get("cut").and_then(Value::as_bool).unwrap_or(false);
+            // R6f:可选 bytes_total_hint(发起端已知精确总量时携——移动端
+            // 剪切板「保存」按条目/claim 大小表回填):download 起卡 meta
+            // 恒 0(路径发起无尺寸),hint 经 seed_total_floor 托起快照/
+            // 活动帧分母,清单到达后取真值(max 语义不回退)。
+            let total_hint = params.get("bytes_total_hint").and_then(Value::as_u64);
             state
                 .jobs()
                 // old_rels 恒空:重发编排携旧 rel 集的入口只在 jobs::
                 // reinitiate(transfer.reinitiate),transfer.start 是首发面
                 .start_download(state, &device, paths, &dir, policy, cut, &[])
-                .map(|id| json!({ "job_id": id }))
+                .map(|id| {
+                    if let Some(h) = total_hint.filter(|v| *v > 0) {
+                        state.jobs().seed_total_floor(&id, h);
+                    }
+                    json!({ "job_id": id })
+                })
                 .map_err(|m| RpcError {
                     code: ERR_BUSINESS,
                     message: m,

@@ -155,6 +155,8 @@ object Ops {
     /** 前台文字捕获入库 {text} → {ok:true}(v4p2m 移动端捕获面:id =
      * sha256(text) 同文折叠;空串 -32602,超帽业务错拒收不截断)。 */
     const val CLIP_CAPTURE_TEXT = "clipboard.capture_text"
+    const val CLIP_CAPTURE_GET = "clipboard.capture_get"
+    const val CLIP_CAPTURE_SET = "clipboard.capture_set"
 }
 
 // ── 数据模型(字段名与 golden 契约一一对应)────────────────────────────────
@@ -563,6 +565,9 @@ object Contract {
         skip: List<String>,
         overwrite: List<String>,
         cut: Boolean,
+        /** R6f:发起端已知精确总量(移动端剪切板保存按条目大小表)——
+         * daemon seed_total_floor 托进度分母(PC R4k 同修的移动端泛化)。 */
+        bytesTotalHint: Long? = null,
     ): JVal.Obj = JVal.Obj(
         "kind" to JVal.str("download"),
         "device" to JVal.str(device),
@@ -571,7 +576,15 @@ object Contract {
         "skip" to JVal.Arr(skip.map { JVal.str(it) }),
         "overwrite" to JVal.Arr(overwrite.map { JVal.str(it) }),
         "cut" to JVal.bool(cut),
-    )
+        // 缺席不携键(golden 帧零漂移——旧调用方字节不变;hint 命名键只对
+        // 新调用方在场)
+    ).let { obj ->
+        if (bytesTotalHint != null && bytesTotalHint > 0) {
+            JVal.Obj(LinkedHashMap<String, JVal>(obj.entries).apply {
+                put("bytes_total_hint", JVal.num(bytesTotalHint))
+            })
+        } else obj
+    }
 
     /** transfer.start 调度直传 {kind:"remote_copy", from, paths, to, dir,
      * skip, overwrite, cut}(转发 = 远端 A → 远端 B,数据不经操作端;dir =

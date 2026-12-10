@@ -55,6 +55,10 @@ import androidx.compose.ui.unit.sp
 import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.VectorGlyph
 import com.mtdss.android.Graph
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import com.mtdss.android.serve.photoPermissionGranted
 import com.mtdss.android.send.StoredRoot
 import com.mtdss.android.ui.common.Hairline
@@ -219,6 +223,23 @@ fun SettingsScreen(graph: Graph, onBack: () -> Unit) {
                         }
                     },
                     toggleLabel = "photo-share-toggle",
+                )
+                // R6f#2 用户钦定:剪切板双开关进主设置页(原剪切板页 ⚙ 弹层
+                // 退役)——「自动发送剪切板内容」=前台捕获入库并广播;
+                // 「自动接收剪切板内容」=远端复制自动写本机系统剪贴板。
+                Hairline(leadingInset = 16.dp)
+                ClipSettingToggle(
+                    label = "自动发送剪切板内容",
+                    sub = "切回 Synshu 时读取复制内容并同步到其他设备",
+                    op = graph.ipc::clipCaptureGet,
+                    set = graph.ipc::clipCaptureSet,
+                )
+                Hairline(leadingInset = 16.dp)
+                ClipSettingToggle(
+                    label = "自动接收剪切板内容",
+                    sub = "其他设备复制时自动写入本机剪贴板",
+                    op = graph.ipc::clipSyncGet,
+                    set = graph.ipc::clipSyncSet,
                 )
                 // 悬浮球显隐(终审修复波 Finding 1「球关锁死」):与剪切板页
                 // ⚙ 面同键同态(BallEnabledState 单源 + BallPosStore
@@ -554,3 +575,33 @@ private fun initialDownloadTreeUri(): Uri =
         "com.android.externalstorage.documents",
         "primary:Download",
     )
+
+/** 剪切板设置开关行(R6f#2:RPC 权威读 + 乐观翻转 + 败回滚;graph.ipc 直连)。 */
+@Composable
+private fun ClipSettingToggle(
+    label: String,
+    sub: String,
+    op: suspend () -> Result<Boolean>,
+    set: suspend (Boolean) -> Result<Unit>,
+) {
+    var checked by remember { mutableStateOf(false) }
+    var loaded by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        op().onSuccess { checked = it; loaded = true }
+    }
+    ToggleRow(
+        label = label,
+        sub = sub,
+        checked = checked && loaded,
+        onToggle = { next ->
+            val prev = checked
+            checked = next
+            CoroutineScope(Dispatchers.Main.immediate).launch {
+                set(next).onFailure {
+                    checked = prev // 败回滚
+                }
+            }
+        },
+        toggleLabel = "clip-" + label,
+    )
+}

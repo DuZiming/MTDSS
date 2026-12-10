@@ -407,7 +407,12 @@ class ClipboardViewModel(
     suspend fun saveFilesToInbox(entry: ClipEntry): Boolean {
         val paths = entry.files.mapNotNull { it.path }
         if (paths.isEmpty()) return false
-        return ipc.transferStartDownload(entry.originDevice, paths, INBOX_DIR).isSuccess
+        return ipc.transferStartDownload(
+            entry.originDevice,
+            paths,
+            INBOX_DIR,
+            bytesTotalHint = entry.totalSize.takeIf { it > 0 },
+        ).isSuccess
     }
 
     companion object {
