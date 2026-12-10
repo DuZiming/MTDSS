@@ -336,13 +336,33 @@ async fn transfer_window_chain_note_copy_claim_start_offline_local() {
             json!({ "entry_id": id }),
         )
         .await;
+        let claim_files: Vec<serde_json::Value> = claim["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| json!({ "name": f["name"], "size": f["size"], "is_dir": f["is_dir"] }))
+            .collect();
         assert_eq!(
-            claim["files"],
-            json!([
-                { "name": "报告 最终.txt", "size": 0 },
-                { "name": "数据.bin", "size": 0 },
-            ]),
-            "远端源 meta 不可得 = size 恒 0(note_copy 远端臂口径): {claim}"
+            claim_files,
+            vec![
+                json!({ "name": "报告 最终.txt", "size": 0, "is_dir": false }),
+                json!({ "name": "数据.bin", "size": 0, "is_dir": false }),
+            ],
+            "远端源 meta 不可得 = size 恒 0(note_copy 远端臂口径;R4n 投影含 path/is_dir): {claim}"
+        );
+        let claim_paths: Vec<String> = claim["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            claim_paths,
+            vec![
+                f1.to_string_lossy().to_string(),
+                f2.to_string_lossy().to_string(),
+            ],
+            "path = 源坐标透传(码点序)"
         );
         assert_eq!(claim["origin_device"], json!(p.dev_a));
         assert_eq!(
