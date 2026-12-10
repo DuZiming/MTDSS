@@ -973,10 +973,11 @@ export default function HistoryPage({
     all: t("cliphist.filterAll"),
     text: t("cliphist.filterText"),
     files: t("cliphist.filterFiles"),
+    image: t("cliphist.filterImage"),
   };
   const toolbar = (
     <div style={toolStyle}>
-      {(["all", "text", "files"] as const).map((f) => (
+      {(["all", "text", "files", "image"] as const).map((f) => (
         <button
           key={f}
           type="button"

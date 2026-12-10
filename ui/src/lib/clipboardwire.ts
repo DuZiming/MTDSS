@@ -67,7 +67,7 @@ export interface ClipListPage {
 /// 双页:current = 每 last_device 最新卡片;history = 全量过滤面。
 export type ClipTab = "current" | "history";
 /// 类型过滤(history 页;current 页投影不作用)。
-export type ClipFilter = "all" | "text" | "files";
+export type ClipFilter = "all" | "text" | "files" | "image";
 
 /// list 缺省页长(daemon CLIP_LIST_LIMIT_DEFAULT 对齐;帽 200 在 daemon
 /// 侧钳制,UI 不设第二把尺)。

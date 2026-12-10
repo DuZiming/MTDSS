@@ -10,12 +10,12 @@ import org.junit.Test
  * 悬浮球几何纯函数 JVM 单测(V4-2m T3;brief
  * .superpowers/sdd/2026-12-09-mtdss-v4p2m-clipboard-android/task-3-brief.md,
  * 评审裁定:brief 的 hitMenu 随「环形菜单 → 竖直弹出列」一并撤除,纯函数
- * 测试面收敛到 snapEdge / clampX·clampY / menuBelow / 位置档编解码):
+ * 测试面收敛到 snapEdge / clampX·clampY / ringNodeOffset / 位置档编解码):
  * - 常量锚:球径 48dp / 吸边净空 8dp / 档名 "tools" / 档键 `tools_ball_pos`
  *   逐字(brief 钉死);
  * - snapEdge:两侧吸附、拖到中线归属右、越界吸附即钳制、窄容器退化居中;
  * - clampY/clampX:越界钳回、区内原样、容器容不下时居中(对称同形);
- * - menuBelow:球心上半 → 菜单向球下方弹出,下半 → 上方,恰在中线归上方;
+ * - ringNodeOffset:单工具恒正上方,多工具自正上方顺时针均布(R6#2 环形菜单);
  * - 位置档:encode/decode 往返,垃圾值(null/空串/段数不对/非数)一律
  *   不猜返回 null。
  * 全部入参/出参为 dp 数值浮点(BallGeometry 单位口径),无 Android 框架依赖。
@@ -28,18 +28,28 @@ class BallGeometryTest {
         assertEquals(8f, BallGeometry.EDGE_INSET)
         assertEquals("tools", BallPosStore.PREFS_FILE)
         assertEquals("tools_ball_pos", BallGeometry.POS_KEY)
-        assertEquals(8f, BallGeometry.MENU_GAP)
     }
 
     @Test
-    fun `menuAnchorY 上弹钉球顶减间距 下弹钉球底加间距`() {
-        // 球心 y=400:上弹锚 = 400−24−8 = 368(菜单底缘钉此处,整层在球顶上
-        // 方 8dp);下弹锚 = 400+24+8 = 432(菜单顶缘钉此处,球底下方 8dp)
-        assertEquals(368f, BallGeometry.menuAnchorY(400f, above = true))
-        assertEquals(432f, BallGeometry.menuAnchorY(400f, above = false))
-        // 另一值抽查:球心 y=100 → 上弹 68 / 下弹 132
-        assertEquals(68f, BallGeometry.menuAnchorY(100f, above = true))
-        assertEquals(132f, BallGeometry.menuAnchorY(100f, above = false))
+    fun `ringNodeOffset 单工具恒在正上方 多工具圆上均布`() {
+        // R6#2 选型 B:count=1 → 正上方 (0, -R);count=2 → 上/下对峙;
+        // count=3 → 0°/120°/240°(自正上方顺时针);count=0 → Zero。
+        val r = BallGeometry.RING_RADIUS
+        val one = BallGeometry.ringNodeOffset(0, 1)
+        assertEquals(0f, one.x, 0.01f)
+        assertEquals(-r, one.y, 0.01f)
+        val two0 = BallGeometry.ringNodeOffset(0, 2)
+        val two1 = BallGeometry.ringNodeOffset(1, 2)
+        assertEquals(0f, two0.x, 0.01f); assertEquals(-r, two0.y, 0.01f)
+        assertEquals(0f, two1.x, 0.01f); assertEquals(r, two1.y, 0.01f)
+        val three1 = BallGeometry.ringNodeOffset(1, 3)
+        // 120°:x = R·cos(30°) = 0.866R;y = R·sin(30°) = 0.5R
+        assertEquals(0.866f * r, three1.x, 0.1f)
+        assertEquals(0.5f * r, three1.y, 0.1f)
+        assertEquals(androidx.compose.ui.geometry.Offset.Zero, BallGeometry.ringNodeOffset(0, 0))
+        // 自定义半径同角度
+        val half = BallGeometry.ringNodeOffset(0, 1, radius = 50f)
+        assertEquals(0f, half.x, 0.01f); assertEquals(-50f, half.y, 0.01f)
     }
 
     @Test
@@ -88,12 +98,6 @@ class BallGeometryTest {
         assertEquals(20f, BallGeometry.clampX(30f, 40f))
     }
 
-    @Test
-    fun `menuBelow 上半球下方弹出 下半球上方弹出 恰中线归上方`() {
-        assertTrue(BallGeometry.menuBelow(100f, 800f))
-        assertFalse(BallGeometry.menuBelow(700f, 800f))
-        assertFalse(BallGeometry.menuBelow(400f, 800f))
-    }
 
     @Test
     fun `位置档 编解码往返`() {

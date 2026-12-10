@@ -3,6 +3,9 @@ package com.mtdss.android.ui.tools
 import android.content.Context
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -48,6 +51,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.VectorGlyph
@@ -158,26 +163,11 @@ private val GlassCapable: Boolean
 
 /** 球径 48dp([BallGeometry.BALL_DP] 同源)。 */
 private val BallSize = BallGeometry.BALL_DP.dp
-/** 菜单间距 8dp(球↔菜单/菜单项间共用,[BallGeometry.MENU_GAP] 同源)。 */
-private val MenuGap = BallGeometry.MENU_GAP.dp
-/** 菜单胶囊圆角 19(高 38 全圆)。 */
-private val PillRadius = 19.dp
+/** 环形节点直径 52dp(选型稿 .node 同形)。 */
+private val RingNodeSize = 52.dp
 
-/**
- * 锚定弹层承载(fix round 2,评审钦定原语):自报 0×0 尺寸的 layout 节点,
- * 子件以**实测尺寸**相对锚点摆放——[above]=true 时子件底缘中点钉锚点
- * (整层上浮于锚点之上,`(-w/2, -h)`),false 时顶缘中点钉锚点(向下弹出,
- * `(-w/2, 0)`);水平恒以子件宽/2 负偏移,中轴过锚点。零 state、placement
- * 同帧精确,子件宽/高任意值下锚点不动(负坐标 place 不裁剪、命中测试
- * 越父界有效,弹层惯例)。
- */
-private fun Modifier.anchoredPopup(above: Boolean): Modifier =
-    layout { measurable, constraints ->
-        val p = measurable.measure(constraints)
-        layout(0, 0) {
-            p.place(x = -p.width / 2, y = if (above) -p.height else 0)
-        }
-    }
+/** 环形中心核心直径 44dp(选型稿 .core 同形)。 */
+private val CoreSize = 44.dp
 
 /** 玻璃描边色(视觉稿 .capsule 同源:浅黑 8% / 深 Hairline)。 */
 private fun glassBorder(dark: Boolean): Color =
@@ -255,16 +245,35 @@ fun FloatingToolBall(
     ) {
         val c = center
         if (c != null) {
-            val below = BallGeometry.menuBelow(c.y, with(density) { container.height.toDp().value })
-
-            // 菜单开着:球外任意点按收菜单(无 scrim 视觉的隐形捕获层;球/
-            // 菜单列声明在后 = z 序更高,自身手势不受影响)
+            // R6#2 用户选型 B:菜单开 = 半透明 scrim(任意点按收菜单;球/
+            // 环节点声明在后 = z 序更高,自身手势不受影响)+ **屏幕居中**
+            // 环形工具盘(与球位置无关)。
             if (menuOpen) {
                 Box(
                     Modifier
                         .matchParentSize()
+                        .background(Color.Black.copy(alpha = 0.28f))
                         .pointerInput(Unit) { detectTapGestures { menuOpen = false } },
                 )
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .offset { IntOffset(0, (-40).dp.roundToPx()) }, // 略高于几何中心(视觉重心)
+                ) {
+                    AnimatedVisibility(
+                        visible = menuOpen,
+                        enter = scaleIn(initialScale = 0.6f, animationSpec = tween(180)) + fadeIn(tween(150)),
+                        exit = scaleOut(targetScale = 0.75f, animationSpec = tween(120)) + fadeOut(tween(100)),
+                    ) {
+                        ToolRing(
+                            menu = menu,
+                            onTool = { spec ->
+                                menuOpen = false
+                                onTool(spec)
+                            },
+                        )
+                    }
+                }
             }
 
             // 球:恒钉球心 [c](锚左上角 = 球心−半径)——球独立于菜单承载
@@ -280,42 +289,69 @@ fun FloatingToolBall(
                 BallFace(menuOpen, toggle, dragDelta, dragEnd)
             }
 
-            // 菜单承载(fix round 2):0×0 锚定弹层节点以 offset 钉在球心轴
-            // 上邻球缘(下弹 = 球底+间距,上弹 = 球顶−间距, BallGeometry.
-            // menuAnchorY),子件经 anchoredPopup 以实测尺寸「中轴过锚点 +
-            // 整层在锚点之下(下弹)/之上(上弹)」摆放——placement 同帧精确,
-            // 零 state 零跨帧位移,菜单宽/高任意值下锚点与球不动。round 1
-            // 的 wrapContentSize 被评审驳证(WrapContentNode 将 placeable
-            // coerce 进 incoming 约束上报、alignment 只拿 leftover=0,任何
-            // align 都不偏移)——撤除。近屏缘时胶囊允许出缘(悬浮球菜单惯例)。
+        }
+    }
+}
+
+/**
+ * 环形工具盘(R6#2 用户选型 B):中心核心(关盘字形)+ 工具节点圆上均布
+ * (自正上方顺时针,[BallGeometry.ringNodeOffset] 同源);节点 = 圆形毛
+ * 玻璃 + 字形 + 下缀标签。单工具恒在正上方——后续工具加枚自动均布。
+ */
+@Composable
+private fun ToolRing(menu: List<ToolSpec>, onTool: (ToolSpec) -> Unit) {
+    val dark = isSystemInDarkTheme()
+    Box(
+        Modifier
+            .size((BallGeometry.RING_RADIUS * 2 + 80).dp), // 环外接方 + 标签余量
+    ) {
+        // 中心核心
+        Box(Modifier.align(Alignment.Center).size(CoreSize), contentAlignment = Alignment.Center) {
             Box(
                 Modifier
-                    .offset {
-                        IntOffset(
-                            c.x.dp.roundToPx(),
-                            BallGeometry.menuAnchorY(c.y, above = !below).dp.roundToPx(),
-                        )
-                    }
-                    .anchoredPopup(above = !below),
+                    .fillMaxSize()
+                    .shadow(4.dp, CircleShape, clip = false)
+                    .background(
+                        if (dark) SynshuColorsDark.CapsuleGlass else SynshuColors.CapsuleGlass,
+                        CircleShape,
+                    )
+                    .border(1.dp, glassBorder(dark), CircleShape),
+            )
+            VectorGlyph(AppIcons.settings, 18.dp, MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        // 工具节点
+        menu.forEachIndexed { i, spec ->
+            val off = BallGeometry.ringNodeOffset(i, menu.size)
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .offset { IntOffset(off.x.dp.roundToPx(), off.y.dp.roundToPx()) },
             ) {
-                AnimatedVisibility(
-                    visible = menuOpen,
-                    enter = expandVertically(
-                        // 邻球缘锚定:球下方弹出自顶向下生长,球上方自底向上
-                        expandFrom = if (below) Alignment.Top else Alignment.Bottom,
-                    ) + fadeIn(),
-                    exit = shrinkVertically() + fadeOut(),
-                ) {
+                Box(Modifier.size(RingNodeSize + 26.dp, RingNodeSize + 22.dp)) {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(MenuGap),
+                        Modifier.align(Alignment.Center),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        menu.forEach { spec ->
-                            MenuPill(spec) {
-                                menuOpen = false
-                                onTool(spec)
-                            }
+                        Box(
+                            Modifier
+                                .size(RingNodeSize)
+                                .shadow(4.dp, CircleShape, clip = false)
+                                .background(
+                                    if (dark) SynshuColorsDark.CapsuleGlass else SynshuColors.CapsuleGlass,
+                                    CircleShape,
+                                )
+                                .border(1.dp, glassBorder(dark), CircleShape)
+                                .clickable(onClickLabel = spec.label) { onTool(spec) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            VectorGlyph(spec.glyph, 22.dp, MaterialTheme.colorScheme.primary)
                         }
+                        Text(
+                            spec.label,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
                 }
             }
@@ -379,31 +415,3 @@ private fun BallFace(
     }
 }
 
-/** 菜单胶囊项:玻璃胶囊 + 字形/词面;点按收菜单并回调(宿主接导航)。 */
-@Composable
-private fun MenuPill(spec: ToolSpec, onClick: () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val glass = if (dark) SynshuColorsDark.CapsuleGlass else SynshuColors.CapsuleGlass
-    val opaque = if (dark) SynshuColorsDark.CapsuleOpaque else SynshuColors.CapsuleOpaque
-    val shadow = glassShadow()
-    val currentClick by rememberUpdatedState(onClick)
-    Row(
-        Modifier
-            .shadow(6.dp, RoundedCornerShape(PillRadius), clip = false, ambientColor = shadow, spotColor = shadow)
-            .clip(RoundedCornerShape(PillRadius))
-            .background(if (GlassCapable) glass else opaque, RoundedCornerShape(PillRadius))
-            .border(1.dp, glassBorder(dark), RoundedCornerShape(PillRadius))
-            .clickable(onClickLabel = spec.label) { currentClick() }
-            .padding(horizontal = 14.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
-    ) {
-        VectorGlyph(spec.glyph, 18.dp, MaterialTheme.colorScheme.primary)
-        Text(
-            spec.label,
-            color = MaterialTheme.colorScheme.onSurface,
-            style = MaterialTheme.typography.bodyMedium,
-            maxLines = 1,
-        )
-    }
-}

@@ -250,7 +250,9 @@ private fun ClipTabs(selected: Int, onSelect: (Int) -> Unit) {
                     .weight(1f)
                     .clickable(onClickLabel = label) { onSelect(i) },
             ) {
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                // R6#3 用户钦定:文本居中——Box 须 fillMaxWidth(内容自适应宽
+                // 时 contentAlignment 只在自身宽度内居中=词贴半区左缘)。
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Text(
                         label,
                         color = if (i == selected) {
@@ -324,7 +326,11 @@ private fun ClipStack(
     var stackSize by remember { mutableStateOf(IntSize.Zero) }
 
     Box(
+        // R6#4 根修:fillMaxWidth——原 wrap 宽自洽死环(空拍量得宽 0→
+        // MinSide 180 地板→卡 180→区随卡 180),卡恒 180dp 小卡且贴左;
+        // 铺满后 side=min(满宽-边距, 高-储备)≈屏宽,TopCenter 居中。
         modifier
+            .fillMaxWidth()
             .padding(horizontal = 12.dp)
             .onSizeChanged { stackSize = it }
             .clipToBounds() // 旋转/平移出血裁剪

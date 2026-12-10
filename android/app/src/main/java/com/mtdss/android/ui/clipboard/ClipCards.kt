@@ -36,6 +36,10 @@ import com.mtdss.android.clipboard.clipSubtitle
 import com.mtdss.android.clipboard.relTime
 import com.mtdss.android.ipc.DirectoryDevice
 import com.mtdss.android.ipc.IpcClient
+import androidx.compose.ui.graphics.vector.ImageVector
+
+import com.mtdss.android.clipboard.ClipButton
+
 import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.VectorGlyph
 
@@ -176,20 +180,63 @@ internal fun ClipCardFace(
  */
 @Composable
 private fun ClipButtonRow(entry: ClipEntry, actions: ClipActionHub) {
+    // R6#4b 用户钦定:PC 同语言 icon-only 右下角(确定/复制=⧉ 复制形,
+    // 保存相册=照片库形,保存文件=下载形);词面留 a11y(onClickLabel)。
     Row(
         Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.End),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ClipActions.mainButtons(entry.kind, canCopyImage = true).forEachIndexed { i, b ->
-            ClipPillButton(
+        ClipActions.mainButtons(entry.kind, canCopyImage = true).forEach { b ->
+            ClipIconButton(
+                glyph = when (b) {
+                    ClipButton.CONFIRM, ClipButton.COPY_IMAGE -> AppIcons.actionCopy
+                    ClipButton.SAVE_GALLERY -> AppIcons.actionGallery
+                    ClipButton.SAVE_FILES -> AppIcons.actionDownload
+                },
                 label = b.label,
-                filled = i == 0,
+                filled = b == ClipActions.mainButtons(entry.kind, canCopyImage = true).first(),
                 enabled = !actions.busy,
-                modifier = Modifier.weight(1f),
                 onClick = { actions.dispatch(entry, b) },
             )
         }
+    }
+}
+
+/** icon-only 动作钮(R6#4b;28dp 圆角方,首钮主色调填充,余 chrome 底)。 */
+@Composable
+private fun ClipIconButton(
+    glyph: ImageVector,
+    label: String,
+    filled: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(9.dp)
+    Box(
+        Modifier
+            .size(30.dp)
+            .clip(shape)
+            .background(
+                when {
+                    filled && enabled -> MaterialTheme.colorScheme.primary
+                    filled -> MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                    else -> MaterialTheme.colorScheme.surfaceContainer
+                },
+                shape,
+            )
+            .clickable(onClickLabel = label, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        VectorGlyph(
+            glyph,
+            15.dp,
+            when {
+                filled -> MaterialTheme.colorScheme.onPrimary
+                enabled -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
     }
 }
 

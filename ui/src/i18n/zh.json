@@ -97,7 +97,8 @@
     "loading": "加载中…",
     "loadFailed": "加载失败",
     "fullLoading": "全文加载中…",
-    "fullLoadFailed": "全文加载失败"
+    "fullLoadFailed": "全文加载失败",
+    "filterImage": "图片"
   },
   "clipact": {
     "copy": "复制",

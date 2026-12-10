@@ -154,7 +154,13 @@ export function filterEntries(
   q: string,
 ): WireEntry[] {
   const byKind = entries.filter((e) =>
-    filter === "all" ? true : filter === "text" ? e.kind === "text" : e.kind === "files",
+    filter === "all"
+      ? true
+      : filter === "text"
+        ? e.kind === "text"
+        : filter === "image"
+          ? e.kind === "image"
+          : e.kind === "files",
   );
   if (q === "") return byKind;
   const needle = q.toLowerCase();

@@ -10,7 +10,7 @@ package com.mtdss.android.ui.tools
  *
  * **评审裁定偏差**(brief vs 实现):brief 的 `hitMenu(cx, cy, tapX, tapY)`
  * 环形命中随「环形菜单 → 竖直弹出列」裁定一并撤除——菜单项命中交还 Compose
- * clickable,纯函数测试面收敛到 [snapEdge]/[clampX]/[clampY]/[menuBelow]/
+ * clickable,纯函数测试面收敛到 [snapEdge]/[clampX]/[clampY]/[ringNodeOffset]/
  * 位置档编解码。
  */
 object BallGeometry {
@@ -24,8 +24,11 @@ object BallGeometry {
     /** 位置档键(brief 钉死逐字;[BallPosStore.PREFS_FILE] 档单键)。 */
     const val POS_KEY = "tools_ball_pos"
 
-    /** 菜单间距(dp;球↔菜单锚点净距/菜单项间共用,FloatingToolBall 同源)。 */
-    const val MENU_GAP = 8f
+    /** 环形菜单节点半径(dp;R6#2 用户选型 B:工具图标围绕中心核心放射)。 */
+    const val RING_RADIUS = 96f
+
+    /** 环形节点圆心角起点(-90° = 正上方,R6#2 选型稿同形)。 */
+    private const val RING_START_DEG = -90.0
 
     /** 球心距屏缘最小可达值 = 净空 + 半径(dp)。 */
     private const val MIN_CENTER = EDGE_INSET + BALL_DP / 2f
@@ -54,19 +57,20 @@ object BallGeometry {
     }
 
     /**
-     * 菜单弹出方向:球心在容器上半(y < h/2)→ 菜单向球**下方**弹出
-     * (防上溢屏顶),否则向**上方**弹出;恰在中线归上方。
+     * 环形菜单节点偏移(R6#2 选型 B):第 [index]/[count] 枚工具节点的
+     * 圆上位置(相对环心,dp;自正上方起顺时针均布)。count=1 恒在正上
+     * 方;count=2 上下对峙;math 同锚面(度→弧度,sin/cos 象限按屏幕坐
+     * 标:y 向下为正,故 x=cos、y=sin,起点 -90°=(0,-R) 正上)。
      */
-    fun menuBelow(y: Float, h: Float): Boolean = y < h / 2f
-
-    /**
-     * 菜单锚点 y(dp;fix round 2 约定面):[above]=true(上弹)= 球顶 −
-     * 间距——anchoredPopup 把子件**底缘中点**钉在此锚点;false(下弹)=
-     * 球底 + 间距——子件**顶缘中点**钉锚点。任一向菜单与球缘净距恒
-     * [MENU_GAP],不与球重叠。
-     */
-    fun menuAnchorY(centerY: Float, above: Boolean): Float =
-        if (above) centerY - BALL_DP / 2f - MENU_GAP else centerY + BALL_DP / 2f + MENU_GAP
+    fun ringNodeOffset(index: Int, count: Int, radius: Float = RING_RADIUS): androidx.compose.ui.geometry.Offset {
+        if (count <= 0) return androidx.compose.ui.geometry.Offset.Zero
+        val deg = RING_START_DEG + 360.0 * index / count
+        val rad = Math.toRadians(deg)
+        return androidx.compose.ui.geometry.Offset(
+            (radius * kotlin.math.cos(rad)).toFloat(),
+            (radius * kotlin.math.sin(rad)).toFloat(),
+        )
+    }
 
     /** 球心编码为档值(dp 数值,"x,y" 单行;[decodePos] 可逆)。 */
     fun encodePos(x: Float, y: Float): String = "$x,$y"

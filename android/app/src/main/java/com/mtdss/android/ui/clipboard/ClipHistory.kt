@@ -427,7 +427,10 @@ private fun HistRow(
             }
         },
     ) {
-        Column {
+        // R6#5 根修:前景行铺 surface 底——SwipeToDismissBox 的红删底
+        // (backgroundContent)恒在前景之下,前景透明=整行透红;铺底后
+        // 红只在左滑位移时露出(原设计语义)。
+        Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
             // 收起面头行(点按翻展开)
             Row(
                 Modifier
