@@ -297,25 +297,60 @@ private fun HistList(
             onSettled(ok)
         }
     }
+    // R6l#1 用户钦定:日期分组可折叠(PC 同款;组头点击切换,收起时组
+    // 内容不进组合;saveable 旋转不丢)。
+    var collapsedGroups by rememberSaveable {
+        mutableStateOf(setOf<String>())
+    }
+
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(bottom = 4.dp),
     ) {
         state.histGroups.forEach { g ->
+            val groupCollapsed = g.label in collapsedGroups
             stickyHeader(key = "h:${g.label}") {
-                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
-                    Text(
-                        g.label,
-                        Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .clickable(onClickLabel = if (groupCollapsed) "展开 ${g.label}" else "收起 ${g.label}") {
+                            // 点组头 → 切换折叠态(不可变 Set 替换;组头
+                            // 点击同时收当前左滑揭示行——同 onToggle 纪律)
+                            collapseRevealAction?.invoke()
+                            collapseRevealAction = null
+                            revealedId = null
+                            collapsedGroups = if (groupCollapsed) {
+                                collapsedGroups - g.label
+                            } else {
+                                collapsedGroups + g.label
+                            }
+                        },
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            g.label,
+                            Modifier.weight(1f),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            if (groupCollapsed) "▸ ${g.entries.size}" else "▾",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                        )
+                    }
                     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
                 }
             }
-            items(g.entries, key = { it.id }) { e ->
+            if (!groupCollapsed) items(g.entries, key = { it.id }) { e ->
                 HistRow(
                     vm = vm,
                     entry = e,
