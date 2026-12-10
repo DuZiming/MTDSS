@@ -109,10 +109,14 @@ public final class ClipboardViewModel: ObservableObject {
     /// 「设为最新」:clip_make_newest 只翻 last_copied_ms 纯换序不写系统
     /// 剪切板;成功 = 回顶(flip=0)+ 当前页整单重拉(卡序已变;devices
     /// 快照顺带刷新,reload 既有语义);失败保序不动,返回 false(UI 层
-    /// toast)。busy 单槽由 UI 层动作收口承担(T5 ClipActions)。
+    /// toast)。限时闸同 reload(IpcClient 无内建超时,无应答帧永久挂起
+    /// ——不裹则 busy 单槽闩死全钮禁用,评审 T3 Important #1)。busy 单槽
+    /// 由 UI 层动作收口承担(T5 ClipActions)。
     public func makeNewest(_ id: String) async -> Bool {
         do {
-            try await repo.ipc.clipMakeNewest(id: id)
+            try await RpcGuard.withTimeout(seconds: Self.callTimeout) { [repo] in
+                try await repo.ipc.clipMakeNewest(id: id)
+            }
             flip = 0
             await reload()
             return true
