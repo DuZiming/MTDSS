@@ -3,6 +3,10 @@ package com.mtdss.android.ui.clipboard
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -401,15 +405,21 @@ private fun ClipStack(
                     onClickLabel = "翻到这张",
                 ) { vm.flipTo(j) }
             }
+            // R6c#3:翻面动画——几何值经 animate*AsState 过渡(240ms
+            // spring;翻面/循环滚时卡从微旋错位平滑归位/离位,PC 同款)。
+            val aRot by animateFloatAsState(g.rot, animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f), label = "rot")
+            val aDx by animateDpAsState(g.dx, animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f), label = "dx")
+            val aDy by animateDpAsState(g.dy, animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f), label = "dy")
+            val aAlpha by animateFloatAsState(if (depth > MAX_PEEK) 0f else 1f, tween(200), label = "alpha")
             Box(
                 Modifier
                     .align(Alignment.TopCenter)
                     .zIndex(if (isTop) (cards.size + 1).toFloat() else (cards.size - j).toFloat())
                     .graphicsLayer {
-                        rotationZ = g.rot
-                        translationX = g.dx.toPx()
-                        translationY = g.dy.toPx()
-                        alpha = if (depth > MAX_PEEK) 0f else 1f
+                        rotationZ = aRot
+                        translationX = aDx.toPx()
+                        translationY = aDy.toPx()
+                        alpha = aAlpha
                     }
                     .size(side)
                     .then(tapModifier)

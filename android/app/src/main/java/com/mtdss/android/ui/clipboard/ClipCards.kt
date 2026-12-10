@@ -212,7 +212,6 @@ private fun ClipButtonRow(entry: ClipEntry, actions: ClipActionHub, canNewest: B
             ClipIconButton(
                 glyph = AppIcons.actionToTop,
                 label = "设为最新",
-                filled = false,
                 enabled = !actions.busy,
                 onClick = { actions.makeNewest(entry) {} },
             )
@@ -223,10 +222,9 @@ private fun ClipButtonRow(entry: ClipEntry, actions: ClipActionHub, canNewest: B
                 glyph = when (b) {
                     ClipButton.CONFIRM, ClipButton.COPY_IMAGE -> AppIcons.actionCopy
                     ClipButton.SAVE_GALLERY -> AppIcons.actionGallery
-                    ClipButton.SAVE_FILES -> AppIcons.actionDownload
+                    ClipButton.SAVE_FILES -> AppIcons.actionSave
                 },
                 label = b.label,
-                filled = b == mains.first(),
                 enabled = !actions.busy,
                 onClick = { actions.dispatch(entry, b) },
             )
@@ -234,12 +232,12 @@ private fun ClipButtonRow(entry: ClipEntry, actions: ClipActionHub, canNewest: B
     }
 }
 
-/** icon-only 动作钮(R6#4b;28dp 圆角方,首钮主色调填充,余 chrome 底)。 */
+/** icon-only 动作钮(R6c 用户钦定:全 unfilled——置顶钮同款 chrome 底
+ * + 主色字形,无主色填充钮)。 */
 @Composable
 private fun ClipIconButton(
     glyph: ImageVector,
     label: String,
-    filled: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
@@ -248,25 +246,15 @@ private fun ClipIconButton(
         Modifier
             .size(30.dp)
             .clip(shape)
-            .background(
-                when {
-                    filled && enabled -> MaterialTheme.colorScheme.primary
-                    filled -> MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                    else -> MaterialTheme.colorScheme.surfaceContainer
-                },
-                shape,
-            )
+            .background(MaterialTheme.colorScheme.surfaceContainer, shape)
             .clickable(onClickLabel = label, enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         VectorGlyph(
             glyph,
             15.dp,
-            when {
-                filled -> MaterialTheme.colorScheme.onPrimary
-                enabled -> MaterialTheme.colorScheme.primary
-                else -> MaterialTheme.colorScheme.onSurfaceVariant
-            },
+            if (enabled) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }

@@ -466,6 +466,9 @@ export default function CurrentPage({
               onClick={isTop ? undefined : () => setFlip(j)}
             >
               {isTop ? (
+                // R6c#3:顶卡内容翻入动画(entry id 键控——翻面换卡时重挂
+                // 触发 keyframes;themes.css .clip-flip-in)
+                <div key={`flip:${e.id}`} className="clip-flip-in" style={{ width: "100%", height: "100%" }}>
                 <EntryCard
                   entry={e}
                   now={now}
@@ -478,6 +481,7 @@ export default function CurrentPage({
                   isNewest={j === 0}
                   onPreviewFile={(f) => previewFileFor(e.origin_device, f)}
                 />
+                </div>
               ) : (
                 // R4n 用户钦定(mockup 同形):下层=纯卡面轮廓(无内容无
                 // 按钮,不取缩略图零成本),点击轮廓翻到该卡。

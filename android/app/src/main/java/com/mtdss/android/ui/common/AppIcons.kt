@@ -3,6 +3,9 @@ package com.mtdss.android.ui.common
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Collections
+import androidx.compose.material.icons.rounded.FileCopy
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.ChevronLeft
@@ -101,7 +104,8 @@ object AppIcons {
     /** 工具球/剪切板菜单项(剪贴板;V4-2m T3 悬浮球入口)。 */
     val toolClipboard: ImageVector get() = Icons.Rounded.ContentPaste
     // R6#4b 卡片动作钮(PC 同语言 icon-only):复制/相册/下载
-    val actionCopy: ImageVector get() = Icons.Rounded.ContentPasteGo
-    val actionGallery: ImageVector get() = Icons.Rounded.PhotoLibrary
+    val actionCopy: ImageVector get() = Icons.Rounded.FileCopy
+    val actionGallery: ImageVector get() = Icons.Rounded.Collections
+    val actionSave: ImageVector get() = Icons.Rounded.Save
     val actionToTop: ImageVector get() = Icons.Rounded.ArrowUpward
 }

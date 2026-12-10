@@ -271,22 +271,25 @@ fun FloatingToolBall(
                                 menuOpen = false
                                 onTool(spec)
                             },
+                            onCoreTap = { menuOpen = false },
                         )
                     }
                 }
             }
 
-            // 球:恒钉球心 [c](锚左上角 = 球心−半径)——球独立于菜单承载
-            // (fix round 1,Critical #1:原「球锚列」以球左上角锚 wrap 列,
-            // 菜单展开列宽 > 球径,球作为列内居中子项被横移 (列宽−48)/2 ≈
-            // 26dp,缺省吸边位上球出右屏缘;现在任意菜单宽度下球零位移)。
-            Box(
-                Modifier.offset {
-                    val r = BallGeometry.BALL_DP / 2f
-                    IntOffset((c.x - r).dp.roundToPx(), (c.y - r).dp.roundToPx())
-                },
-            ) {
-                BallFace(menuOpen, toggle, dragDelta, dragEnd)
+            // 球(R6c 用户钦定:iPhone 控制小圆点同形)——菜单开 = **原位
+            // 球隐身**(中心核心即球的化身,scrim 任意点按/核心点按收盘),
+            // 菜单关 = 球回原拖放位。菜单关时球独立承载(fix round 1 几何
+            // 不变)。
+            if (!menuOpen) {
+                Box(
+                    Modifier.offset {
+                        val r = BallGeometry.BALL_DP / 2f
+                        IntOffset((c.x - r).dp.roundToPx(), (c.y - r).dp.roundToPx())
+                    },
+                ) {
+                    BallFace(menuOpen, toggle, dragDelta, dragEnd)
+                }
             }
 
         }
@@ -299,13 +302,13 @@ fun FloatingToolBall(
  * 玻璃 + 字形 + 下缀标签。单工具恒在正上方——后续工具加枚自动均布。
  */
 @Composable
-private fun ToolRing(menu: List<ToolSpec>, onTool: (ToolSpec) -> Unit) {
+private fun ToolRing(menu: List<ToolSpec>, onTool: (ToolSpec) -> Unit, onCoreTap: () -> Unit = {}) {
     val dark = isSystemInDarkTheme()
     Box(
         Modifier
             .size((BallGeometry.RING_RADIUS * 2 + 80).dp), // 环外接方 + 标签余量
     ) {
-        // 中心核心
+        // 中心核心(R6c:球的化身——点按关盘,字形 = 关闭叉)
         Box(Modifier.align(Alignment.Center).size(CoreSize), contentAlignment = Alignment.Center) {
             Box(
                 Modifier
@@ -315,9 +318,10 @@ private fun ToolRing(menu: List<ToolSpec>, onTool: (ToolSpec) -> Unit) {
                         if (dark) SynshuColorsDark.CapsuleGlass else SynshuColors.CapsuleGlass,
                         CircleShape,
                     )
-                    .border(1.dp, glassBorder(dark), CircleShape),
+                    .border(1.dp, glassBorder(dark), CircleShape)
+                    .clickable(onClickLabel = "收起菜单") { onCoreTap() },
             )
-            VectorGlyph(AppIcons.settings, 18.dp, MaterialTheme.colorScheme.onSurfaceVariant)
+            VectorGlyph(AppIcons.actionClose, 18.dp, MaterialTheme.colorScheme.onSurfaceVariant)
         }
         // 工具节点
         menu.forEachIndexed { i, spec ->
