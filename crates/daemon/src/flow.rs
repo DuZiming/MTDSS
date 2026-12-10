@@ -604,6 +604,8 @@ pub(crate) struct SendSpec {
     pub display_name: String,
     /// 冲突策略(skip/overwrite,引擎形态;空表 → 线上不携带 policy)。
     pub policy: mtdss_core::transport::intake::TransferPolicy,
+    /// R6g:源端清单字节合计(接收端匿名卡进度分母托底;0 = 不托)。
+    pub total_bytes: u64,
 }
 
 /// 发送编排控制柄(M3c Task 6:jobs 驱动的暂停/取消/进度注入面;全空 =
@@ -963,6 +965,8 @@ async fn send_round(ctx: &SendCtx<'_>) -> Result<transfer::SendReport, transfer:
                 // 端会话行非空取之(空 = 旧端形态,对端回退现状)
                 display_name: ctx.spec.display_name.clone(),
                 policy: TransferPolicySig::from_engine(&ctx.spec.policy),
+                // R6g:清单合计(SendSpec 携;0 缺省不编码)
+                total_bytes: ctx.spec.total_bytes,
                 // V3-5 Stage B T5:暖复用请求位——①暖资格三闸全过才置
                 // true(接收端据此走暖传输轮,见 warm_xfer_round);旧端/
                 // 禁用/占用/中继恒 false(接收端回既有握手,互通不破)
@@ -1315,6 +1319,8 @@ struct IncomingRequest {
     policy: Option<TransferPolicySig>,
     warm_reuse: bool,
     rendezvous: String,
+    /// R6g:源端清单合计(接收端匿名卡 seed_total_floor 托进度分母)。
+    total_bytes: u64,
 }
 
 /// 直读枢纽来件请求通道等第一条 ConnectRequest:发送方未知,不能用
@@ -1337,6 +1343,7 @@ async fn wait_incoming_request(
                     policy,
                     warm_reuse,
                     rendezvous,
+                    total_bytes,
                 },
             )) => {
                 return Ok(IncomingRequest {
@@ -1345,6 +1352,7 @@ async fn wait_incoming_request(
                     target_dir,
                     job_id,
                     display_name,
+                    total_bytes,
                     policy,
                     warm_reuse,
                     rendezvous,
@@ -1982,6 +1990,7 @@ async fn recv_round_task(
         policy,
         warm_reuse,
         rendezvous,
+        total_bytes,
     } = req;
     // 发送方公钥:枢纽缓存(开箱时已经服务器目录解析 + TOFU 固定,
     // 常态必命中;未命中属防御分支,弃轮等重试)
@@ -2209,6 +2218,11 @@ async fn recv_round_task(
     // 微窗竞速(两次绑定之间被取消)下 RefusedTerminal 的取消 watch
     // 已驱动本轮 round_ctl——轮在传输 select 处死,数据不落地。
     state.jobs().bind_incoming(&eff_job_id, handle);
+    // R6g:源端 ConnectRequest 携的清单合计 → 接收卡进度分母托底(清单
+    // 到达前 bar 即有真实比例;0 = 旧发送端,不托——清单后自然填)。
+    if total_bytes > 0 {
+        state.jobs().seed_total_floor(&eff_job_id, total_bytes);
+    }
     let ctx = RecvRound {
         out_dir: &effective_dir,
         // Arc 身份按代际共享(V3-6):借 Arc 内值(auto-deref),轮内用法

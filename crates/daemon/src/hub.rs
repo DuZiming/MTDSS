@@ -1258,6 +1258,7 @@ mod tests {
                 policy: None,
                 warm_reuse: false,
                 rendezvous: String::new(),
+                total_bytes: 0,
             },
         ));
         let _ = tx.send((
@@ -1313,6 +1314,7 @@ mod tests {
                 policy: None,
                 warm_reuse: false,
                 rendezvous: String::new(),
+                total_bytes: 0,
             },
         );
         let got = tokio::time::timeout(Duration::from_millis(500), req_rx.recv())

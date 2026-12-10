@@ -1172,6 +1172,9 @@ async fn send(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError
             paths.len(),
         ),
         policy: Default::default(),
+        // R6g:遗留 send 无预扫合计(发送前不 stat 全集)——0 不托,清单
+        // 到达后接收端自然填。
+        total_bytes: 0,
     };
     // 遗留 send 无暂停/取消/中继标记面(SendCtl 全空——含 on_relay None,
     // 零行为差;作业化传输走 transfer.start,由 jobs 驱动注入 ctl)

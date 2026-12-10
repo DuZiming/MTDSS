@@ -322,8 +322,12 @@ private fun HistList(
                         ?: MaterialTheme.colorScheme.onSurfaceVariant,
                     expanded = expandedId == e.id,
                     onToggle = { id ->
-                        // 点他行(翻展开)= 收当前揭示行(R6f#3)
-                        revealedId = null
+                        // R6g#1 根修:置哨兵空串而非 null——collapseSignal 判
+                        // revealedId != null && != 自 id,null 会把所有行的信号
+                        // 同时熄灭(收不起来);哨兵恒不配任何行 id = 除揭示
+                        // 行外全部翻真,揭示行收起后经 onRevealChange(false)
+                        // 归 null。
+                        revealedId = ""
                         expandedId = if (expandedId == id) null else id
                     },
                     onMakeNewest = ::onMakeNewest,

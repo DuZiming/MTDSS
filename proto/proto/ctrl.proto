@@ -59,7 +59,10 @@ message TransferPolicy { repeated string skip = 1; repeated string overwrite = 2
 // 会话/任务行同源显名;旧端不填(缺省空)= 接收端回退现状,互通不破。
 message OrchestrateRequest  { string job_id = 1; string to_device = 2; repeated string paths = 3;
                               string target_dir = 4; TransferPolicy policy = 5; repeated string old_rels = 6;
-                              string display_name = 7; }
+                              string display_name = 7;
+                              // R6g:发起端预扫字节合计(接收端 seed_total_floor 托进度分母;
+                              // 旧端解缺省 0 = 不托,行为不变)
+                              uint64 total_bytes_hint = 8; }
 message OrchestrateResponse { bool accepted = 1; string detail = 2; }
 message CancelJobRequest  { string job_id = 1; }
 message CancelJobResponse { bool cancelled = 1; }

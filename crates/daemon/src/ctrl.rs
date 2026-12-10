@@ -734,6 +734,7 @@ impl CtrlPool {
         policy: &mtdss_core::transport::intake::TransferPolicy,
         old_rels: &[String],
         display_name: &str,
+        total_bytes_hint: u64,
     ) -> Result<mtdss_proto::ctrl::OrchestrateResponse, CtrlErr> {
         use mtdss_proto::ctrl::ctrl_request::Body as Req;
         use mtdss_proto::ctrl::ctrl_response::Body as Resp;
@@ -752,6 +753,8 @@ impl CtrlPool {
                 // V3-1 增量:任务代表名下发(发起端建卡算好;空 = 旧端形态,
                 // 对端回退现状)。
                 display_name: display_name.to_string(),
+                // R6g:发起端预扫合计(源端 stat 早已做;0 = 不托——旧端兼容)
+                total_bytes_hint,
             })),
         };
         let resp = self.request(state, device, req).await?;
@@ -3891,6 +3894,7 @@ mod tests {
                         policy: None,
                         old_rels: Vec::new(),
                         display_name: String::new(),
+                        total_bytes_hint: 0,
                     },
                 )),
             },
@@ -3944,6 +3948,7 @@ mod tests {
                     policy: None,
                     old_rels: Vec::new(),
                     display_name: display_name.into(),
+                    total_bytes_hint: 0,
                 },
             )),
         };

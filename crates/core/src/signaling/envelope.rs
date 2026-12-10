@@ -44,6 +44,9 @@ pub enum SignalBody {
         /// 字段忽略 → 解出缺省空串 = 响应端对空不过滤，互通不破；空串
         /// 不编码，legacy 形态线上与旧发送端逐字节一致。
         rendezvous: String,
+        /// R6g:源端清单字节合计(接收端匿名卡进度分母托底;0 = 不托,
+        /// 旧发送端缺省)。密封信封内,服务器不可见。
+        total_bytes: u64,
     },
     ConnectAccept {
         session_id: Vec<u8>,
@@ -149,6 +152,7 @@ fn body_to_proto(b: &SignalBody) -> body_proto::Body {
             policy,
             warm_reuse,
             rendezvous,
+            total_bytes,
         } => {
             body_proto::Body::ConnectRequest(ConnectRequest {
                 session_id: session_id.clone(),
@@ -167,6 +171,8 @@ fn body_to_proto(b: &SignalBody) -> body_proto::Body {
                 // V3-7 票②:会话定界 nonce(空串缺省不编码,legacy 形态与
                 // 旧发送端逐字节一致)
                 rendezvous: rendezvous.clone(),
+                // R6g:清单合计(0 缺省不编码,旧发送端逐字节一致)
+                total_bytes: *total_bytes,
             })
         }
         SignalBody::ConnectAccept { session_id, warm_ok } => {
@@ -207,6 +213,8 @@ fn body_from_proto(b: &body_proto::Body) -> Result<SignalBody, EnvelopeError> {
     Ok(match b {
         body_proto::Body::ConnectRequest(m) => SignalBody::ConnectRequest {
             session_id: m.session_id.clone(),
+            // R6g:清单合计(旧端缺省 0 = 不托)
+            total_bytes: m.total_bytes,
             // 策略归一收口在接收转换（Task 3 评审约束）：经 open() 进入
             // 系统的策略条目一律无尾斜杠、无空条目
             policy: m.policy.as_ref().map(TransferPolicySig::from_proto),

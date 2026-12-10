@@ -5143,6 +5143,9 @@ async fn upload_driver(
         // 行同名(接收端非空采纳;旧接收端忽略未知字段,互通不破)
         display_name: core.meta.name.clone(),
         policy: job.policy.clone(),
+        // R6g:建卡 meta.rel_sizes 的合计(建表后扫描面已入 meta)——
+        // 接收端匿名卡进度分母清单前托底
+        total_bytes: core.meta.rel_sizes.values().sum::<u64>(),
     };
     // 源表物化(v2-P3 T4):路径形态 collect_items 展开(阻塞走盘,
     // collect_items 逻辑零改动);bridge 形态经 SourceResolver 逐文件
@@ -5471,6 +5474,9 @@ async fn download_network_phase(state: &Arc<DaemonState>, core: Arc<JobCore>, jo
             &job.old_rels,
             // V3-1 §6:任务代表名随编排下发(建卡算好的那一个串)
             &core.meta.name,
+            // R6g:meta.bytes_total(download 起卡为 0——上传侧的 src 端
+            // stat 合计在此不可得,留 0 待源端真值;若建卡面已知则托底)
+            core.meta.bytes_total,
         )
         .await
     {
@@ -5857,6 +5863,9 @@ async fn remote_copy_driver(state: Arc<DaemonState>, core: Arc<JobCore>, job: Re
             &job.old_rels,
             // V3-1 §6:任务代表名随编排下发(建卡算好的那一个串)
             &core.meta.name,
+            // R6g:meta.bytes_total(download 起卡为 0——上传侧的 src 端
+            // stat 合计在此不可得,留 0 待源端真值;若建卡面已知则托底)
+            core.meta.bytes_total,
         )
         .await
     {

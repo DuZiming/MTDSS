@@ -24,14 +24,19 @@ import java.util.Calendar
  * 纯函数:不改入参,返回新列表。
  */
 fun currentCards(entries: List<ClipEntry>): List<ClipEntry> {
+    // R6g#2 根修(用户钦定「同设备不能两张卡」):分组键 lastDevice →
+    // originDevice。lastDevice 会随「谁最后放进去」漂(fold 接管)——手机
+    // 前台捕获自己剪贴板里的远端内容(lastDevice=本机)后,该设备下一
+    // 条新内容(不同 id)就与之并立成两张同源卡。originDevice 永不可变
+    // (模型纪律),恒等于「内容来源设备」=用户心智中的「一张卡」。
     val best = HashMap<String, ClipEntry>()
     for (e in entries) {
-        val cur = best[e.lastDevice]
+        val cur = best[e.originDevice]
         if (cur == null ||
             e.lastCopiedMs > cur.lastCopiedMs ||
             (e.lastCopiedMs == cur.lastCopiedMs && e.id < cur.id)
         ) {
-            best[e.lastDevice] = e
+            best[e.originDevice] = e
         }
     }
     return best.values.sortedWith(

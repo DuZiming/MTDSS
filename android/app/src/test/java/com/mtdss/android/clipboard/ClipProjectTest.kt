@@ -90,6 +90,17 @@ class ClipProjectTest {
     }
 
     @Test
+    fun `R6g 同源设备漂移 lastDevice 不并立两张卡`() {
+        // 场景:远端内容被本机前台捕获(lastDevice 漂成本机)后,同源
+        // 设备又来一条新内容(不同 id、origin 同源)——originDevice 分组
+        // 下仍是一张卡(取更新者)。
+        val remote = entry("r", "dev-甲机", 100)
+        val captured = remote.copy(lastDevice = "dev-本机", lastCopiedMs = 200)
+        val newer = entry("n", "dev-甲机", 300)
+        assertEquals(listOf("n"), currentCards(listOf(captured, newer)).map { it.id })
+    }
+
+    @Test
     fun `零条目 空卡组`() {
         assertEquals(emptyList<String>(), currentCards(emptyList()).map { it.id })
     }
