@@ -304,8 +304,10 @@ final class ClipboardModelsTests: XCTestCase {
         let bytes = try await client.clipThumb(id: "bytes", index: 0)
         XCTAssertEqual(bytes, Data([0x01, 0x02]))
         // 缺席(空串/键缺省):nil,调用方回退类型图标。
-        XCTAssertNil(try await client.clipThumb(id: "empty", index: 0), "空串 = 缺席 → nil")
-        XCTAssertNil(try await client.clipThumb(id: "nokey", index: 0), "键缺省 = 缺席 → nil")
+        let empty = try await client.clipThumb(id: "empty", index: 0)
+        XCTAssertNil(empty, "空串 = 缺席 → nil")
+        let nokey = try await client.clipThumb(id: "nokey", index: 0)
+        XCTAssertNil(nokey, "键缺省 = 缺席 → nil")
         // blob 悬空引用:daemon 业务错「缩略图缺席」→ RpcError。
         do {
             _ = try await client.clipThumb(id: "err", index: 0)
