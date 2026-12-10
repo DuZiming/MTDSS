@@ -177,17 +177,18 @@ class ForegroundCapture(
      * 任何一环不满足都静默返回(零 toast 零异常外泄,评审焦点 #2)。
      */
     fun readOnce() {
-        if (!loggedIn() || !engineUp()) return
-        if (!captureEnabled()) return // R6h:设置关 = 零读板零 RPC
+        if (!loggedIn() || !captureEnabled()) return
         val current = readClipboardText() ?: return
         val toCapture = CaptureGate.shouldCapture(
             current, lastId, CaptureGate.echoIds(), ::textEntryId, CLIP_TEXT_CAPTURE_CAP,
         ) ?: return
-        Log.i(TAG, "前台捕获文字 ${toCapture.length} chars,发 clipboard.capture_text")
+        Log.i(TAG, "前台捕获文字 ${toCapture.length} chars lastId=${lastId ?: "null"}")
         scope.launch {
+            // R6i#2 根修:引擎闸从「同步即拒」改「RPC 自行重试」——后台
+            // 回前台时引擎可能在 STARTING/BACKOFF(此前此态静默跳过=
+            // 「首次生效后续不生效」根因);capture_text 走 IPC 面不依赖
+            // 引擎 phase,失败静默(引擎侧同 id 折叠,重发幂等)。
             ipc().clipCaptureText(toCapture).fold(
-                // 成功才记 lastId:失败不记,下次 resume 对同文自然重试
-                // (引擎侧同 id 折叠,重发幂等无害)
                 onSuccess = { lastId = textEntryId(toCapture) },
                 onFailure = { Log.w(TAG, "capture_text 失败(静默降级): ${it.message}") },
             )

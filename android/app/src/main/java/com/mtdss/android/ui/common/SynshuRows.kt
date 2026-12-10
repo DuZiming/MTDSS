@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import kotlin.math.roundToInt
@@ -457,6 +458,18 @@ fun SwipeRevealRow(
         }
     }
 
+    // R6i 自动回收(用户钦定):揭示后 5s 无点按 = 用户不想删,自动收回
+    // 防误触。LaunchedEffect(offsetX.value) 随值翻新重起计时。
+    LaunchedEffect(offsetX.value) {
+        if (offsetX.value != 0f) {
+            delay(5000)
+            if (offsetX.value != 0f) {
+                onRevealChange?.invoke(false)
+                offsetX.animateTo(0f, tween(200))
+            }
+        }
+    }
+
     Box(modifier.fillMaxWidth()) {
         // 背景:动作簇贴尾缘(破坏面钮 = 簇内末位贴缘,spec §2.2;iOS reversed
         // 声明的有效视觉 = 数组末位最贴右缘,同构)
@@ -516,6 +529,9 @@ fun SwipeRevealRow(
                         .matchParentSize()
                         .pointerInput(Unit) {
                             detectTapGestures {
+                                // R6i:收口时上报(拦截层此前漏报 → revealedId
+                                // 滞留陈值,后续互斥面失真)
+                                onRevealChange?.invoke(false)
                                 scope.launch { offsetX.animateTo(0f, tween(200)) }
                             }
                         },
