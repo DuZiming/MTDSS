@@ -52,15 +52,19 @@ final class SyncToSystemTests: XCTestCase {
 
     /// 前台文字防御:text 缺席/空/空白(空格、换行制表)不写空板 → none。
     func testForegroundTextNilBlankWhitespaceDefensiveNone() {
-        XCTAssertNil(
+        XCTAssertEqual(
             SyncAction.apply(entry: makeEntry(id: "e", kind: .text(chars: 0), text: nil), foreground: true, canCopyImage: true),
+            .none,
             "文字条目 text 缺席(defensive)不写空板")
-        XCTAssertNil(
-            SyncAction.apply(entry: makeEntry(id: "e", kind: .text(chars: 0), text: ""), foreground: true, canCopyImage: true))
-        XCTAssertNil(
-            SyncAction.apply(entry: makeEntry(id: "e", kind: .text(chars: 3), text: "   "), foreground: true, canCopyImage: true))
-        XCTAssertNil(
-            SyncAction.apply(entry: makeEntry(id: "e", kind: .text(chars: 2), text: "\n\t"), foreground: true, canCopyImage: true))
+        XCTAssertEqual(
+            SyncAction.apply(entry: makeEntry(id: "e", kind: .text(chars: 0), text: ""), foreground: true, canCopyImage: true),
+            .none)
+        XCTAssertEqual(
+            SyncAction.apply(entry: makeEntry(id: "e", kind: .text(chars: 3), text: "   "), foreground: true, canCopyImage: true),
+            .none)
+        XCTAssertEqual(
+            SyncAction.apply(entry: makeEntry(id: "e", kind: .text(chars: 2), text: "\n\t"), foreground: true, canCopyImage: true),
+            .none)
     }
     /// 前台位图能力位双格:真 = 写(尽力,失败口径在写入期)/假 = 降级
     /// toast(iOS 调用方恒传真——UIPasteboard 无失败预探针,参数保留为
