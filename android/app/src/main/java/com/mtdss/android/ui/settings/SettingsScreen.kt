@@ -232,14 +232,24 @@ fun SettingsScreen(graph: Graph, onBack: () -> Unit) {
                     label = "自动发送剪切板内容",
                     sub = "切回 Synshu 时读取复制内容并同步到其他设备",
                     op = graph.ipc::clipCaptureGet,
-                    set = graph.ipc::clipCaptureSet,
+                    set = { on ->
+                        graph.ipc.clipCaptureSet(on).onSuccess {
+                            graph.clipCaptureEnabled.set(on) // R6h:app 级缓存回填
+                        }
+                    },
+                    onAuthoritative = { graph.clipCaptureEnabled.set(it) },
                 )
                 Hairline(leadingInset = 16.dp)
                 ClipSettingToggle(
                     label = "自动接收剪切板内容",
                     sub = "其他设备复制时自动写入本机剪贴板",
                     op = graph.ipc::clipSyncGet,
-                    set = graph.ipc::clipSyncSet,
+                    set = { on ->
+                        graph.ipc.clipSyncSet(on).onSuccess {
+                            graph.syncWriteBack.onSyncSetApplied(on) // R6h:同步写回缓存回填
+                        }
+                    },
+                    onAuthoritative = { graph.syncWriteBack.onSyncSetApplied(it) },
                 )
                 // 悬浮球显隐(终审修复波 Finding 1「球关锁死」):与剪切板页
                 // ⚙ 面同键同态(BallEnabledState 单源 + BallPosStore
@@ -583,11 +593,12 @@ private fun ClipSettingToggle(
     sub: String,
     op: suspend () -> Result<Boolean>,
     set: suspend (Boolean) -> Result<Unit>,
+    onAuthoritative: ((Boolean) -> Unit)? = null,
 ) {
     var checked by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        op().onSuccess { checked = it; loaded = true }
+        op().onSuccess { checked = it; loaded = true; onAuthoritative?.invoke(it) }
     }
     ToggleRow(
         label = label,

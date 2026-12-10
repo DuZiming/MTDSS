@@ -512,6 +512,14 @@ private fun HistRow(
                             ) { actions.dispatch(entry, ClipButton.COPY_IMAGE) }
                             is ClipKind.Files -> Unit
                         }
+                        // R6h#4 用户钦定:图片行加「保存到相册」(卡面同款)
+                        if (entry.kind == ClipKind.Image) {
+                            ClipHistIconButton(
+                                glyph = AppIcons.actionGallery,
+                                label = "保存到相册",
+                                enabled = !actions.busy,
+                            ) { actions.dispatch(entry, ClipButton.SAVE_GALLERY) }
+                        }
                         ClipHistIconButton(
                             glyph = AppIcons.actionToTop,
                             label = "设为最新",

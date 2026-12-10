@@ -232,12 +232,17 @@ class Graph(context: Context) {
      * 实例局部于组合跨层不可达——最小侵入 = 实例住 Graph、宿主改挂本实例
      * (控制器裁定「上提最小访问」档)。
      */
+    /** R6h:捕获开关缓存(设置页「自动发送剪切板内容」;app 级单源,
+     * ForegroundCapture 第三闸;默认 true——设置面打开时权威值回填)。 */
+    val clipCaptureEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
+
     val clipCapture: ForegroundCapture = ForegroundCapture(
         context = context.applicationContext,
         ipc = { ipc },
         loggedIn = { session.state.value.loggedIn == true },
         engineUp = { MtdssEngine.status.value.phase == MtdssEngine.Phase.RUNNING },
         scope = appScope,
+        captureEnabled = { clipCaptureEnabled.get() },
     )
 
     /**

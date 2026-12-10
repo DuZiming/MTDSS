@@ -125,6 +125,9 @@ class ForegroundCapture(
     /** fire-and-forget 协程域(app 级;成功回写 lastId 与 onResume 读侧
      *  跨线程,@Volatile 保可见)。 */
     private val scope: CoroutineScope,
+    /** R6h:捕获开关缝(设置页「自动发送剪切板内容」;app 级缓存,设置
+     * 面翻转时回填——readOnce 第三闸,未开时前台读板零 RPC)。 */
+    private val captureEnabled: () -> Boolean = { true },
 ) : DefaultLifecycleObserver {
 
     /** 最近一次成功捕获的文字条目 id(本地幂等闸;同 id 重读跳过,评审
@@ -175,6 +178,7 @@ class ForegroundCapture(
      */
     fun readOnce() {
         if (!loggedIn() || !engineUp()) return
+        if (!captureEnabled()) return // R6h:设置关 = 零读板零 RPC
         val current = readClipboardText() ?: return
         val toCapture = CaptureGate.shouldCapture(
             current, lastId, CaptureGate.echoIds(), ::textEntryId, CLIP_TEXT_CAPTURE_CAP,
