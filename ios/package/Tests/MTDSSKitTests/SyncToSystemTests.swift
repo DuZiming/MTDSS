@@ -78,14 +78,14 @@ final class SyncToSystemTests: XCTestCase {
             .writeImage)
         XCTAssertEqual(
             SyncAction.apply(entry: makeEntry(id: "i", kind: .image, text: ""), foreground: true, canCopyImage: false),
-            .toastOnly(kindLabel: "图片", toast: SyncAction.toastImageDegraded))
+            .toastOnly(toast: SyncAction.toastImageDegraded))
     }
 
     /// 前台文件恒 toast 指路(手机无文件剪贴板,spec §4;不写不降级)。
     func testForegroundFilesAlwaysToastOnly() {
         XCTAssertEqual(
             SyncAction.apply(entry: makeEntry(id: "f", kind: .files(count: 2)), foreground: true, canCopyImage: true),
-            .toastOnly(kindLabel: "文件", toast: SyncAction.toastFiles))
+            .toastOnly(toast: SyncAction.toastFiles))
     }
 
     /// 词面单源 android 同字(执行端透传不重拼;漂移即三端词面漂移)。
@@ -98,7 +98,7 @@ final class SyncToSystemTests: XCTestCase {
     func testIsWritePartitionsWriteFromNonWrite() {
         XCTAssertTrue(SyncAction.writeText(text: "x").isWrite)
         XCTAssertTrue(SyncAction.writeImage.isWrite)
-        XCTAssertFalse(SyncAction.toastOnly(kindLabel: "文件", toast: "t").isWrite)
+        XCTAssertFalse(SyncAction.toastOnly(toast: "t").isWrite)
         XCTAssertFalse(SyncAction.none.isWrite)
     }
 
@@ -125,19 +125,72 @@ final class SyncToSystemTests: XCTestCase {
     func testNonWriteActionsNeverSkipped() {
         let gate = WriteBackGate()
         gate.noteWritten(id: "f1")
-        XCTAssertFalse(gate.shouldSkip(id: "f1", action: .toastOnly(kindLabel: "文件", toast: SyncAction.toastFiles)))
+        XCTAssertFalse(gate.shouldSkip(id: "f1", action: .toastOnly(toast: SyncAction.toastFiles)))
         XCTAssertFalse(gate.shouldSkip(id: "f1", action: .none))
     }
 
-    /// 记忆只落成功写入(失败不记 = 下一轮自然重试):未记档的同 id 不跳。
-    func testFailureNotNotedRetriesNextRound() {
-        let gate = WriteBackGate()
-        // 模拟写入失败链:仅 shouldSkip 不 noteWritten → 同 id 下轮仍不跳
-        XCTAssertFalse(gate.shouldSkip(id: "t3", action: .writeText(text: "x")))
-        XCTAssertFalse(gate.shouldSkip(id: "t3", action: .writeText(text: "x")))
-        // 成功链:noteWritten 后才跳
-        gate.noteWritten(id: "t3")
-        XCTAssertTrue(gate.shouldSkip(id: "t3", action: .writeText(text: "x")))
+    /// 记忆只落成功写入(小轮 A F5 真实失败路径:伪 daemon 位图条目 +
+    /// writeImage 效果恒 false = 解码失败口径)→ 降级 toast + gate 不记档
+    /// + 不挂 echo(F4 图像臂无 echo)→ 下一轮同 id 不被空转闸误跳,自然
+    /// 重试(伪失败路径原用例只复述门语义,删)。
+    @MainActor
+    func testWriteFailureDoesNotPoisonGateAndRetries() async throws {
+        let entryId = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let fake = FakeDaemon()
+        fake.onLine = { conn, line in
+            guard let req = try? JSONParser.parse(String(decoding: line, as: UTF8.self)),
+                  case .object(let obj) = req,
+                  case .number(let raw)? = obj["id"], let id = UInt64(raw),
+                  case .string(let method)? = obj["method"] else { return }
+
+            func reply(_ payload: JSONValue) {
+                let frame = JSONValue.object(["id": .uint(id), "result": payload])
+                conn.sendLine(Data((frame.canonical + "\n").utf8))
+            }
+            if method == "clipboard.list" {
+                reply(.object([
+                    "entries": .array([.object([
+                        "chars": .int(0),
+                        "files": .array([]),
+                        "id": .string(entryId),
+                        "kind": .string("image"),
+                        "last_copied_ms": .int(3),
+                        "last_device": .string("d"),
+                        "origin_device": .string("d"),
+                        "text": .string(""),
+                        "thumbs_n": .int(1),
+                        "total_size": .int(4),
+                    ])]),
+                    "total": .int(1),
+                ]))
+            } else {
+                reply(.object(["jpeg_b64": .string("AQI=")])) // clipboard.thumb 即回
+            }
+        }
+        let client = IpcClient(endpoint: fake)
+        try await client.connect()
+        var attempts = 0
+        let back = SyncWriteBack(
+            ipc: { client },
+            loggedIn: { true },
+            foreground: { true },
+            writeImage: { _ in
+                attempts += 1
+                return false // 写板失败(解码失败口径)
+            },
+        )
+        back.onSyncSetApplied(enabled: true)
+
+        await back.pullAndWrite()
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(back.toast, SyncAction.toastImageDegraded, "失败落降级 toast")
+        XCTAssertFalse(CaptureGate.echoIds().contains(entryId), "图像臂不挂 echo(且失败不挂)")
+        // 失败不记档:下一轮同 id 不被空转闸误跳,自然重试
+        back.toast = nil
+        await back.pullAndWrite()
+        XCTAssertEqual(attempts, 2, "失败不记档 → 下一轮重试不误跳")
+        XCTAssertEqual(back.toast, SyncAction.toastImageDegraded)
+        await client.close()
     }
 
     /// reset 清会话记忆(登出/开关翻关两落点):清后同 id 重写不被误跳。
@@ -288,7 +341,9 @@ final class SyncToSystemTests: XCTestCase {
 
         await back.pullAndWrite()
         XCTAssertEqual(images, [Data([0x01, 0x02])], "赢家 jpeg 原样入板")
-        XCTAssertTrue(CaptureGate.echoIds().contains(entryId))
+        // 小轮 A F4:图像臂成功**不挂 echo**(echo 域 sha256(text) 文字专属,
+        // 图像 id 死键占 32 帽环;前台捕获仅文字,图像写回永不被再捕获)
+        XCTAssertFalse(CaptureGate.echoIds().contains(entryId), "图像臂不挂 echo")
         await client.close()
     }
 }

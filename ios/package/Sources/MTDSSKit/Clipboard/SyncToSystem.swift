@@ -8,8 +8,11 @@
 ///   → UIPasteboard.general.string → 成功 noteEcho(echo 抑制防前台自捕
 ///   回环,spec §3;文字条目 id 与 sha256(text) 同域,门表同键);
 /// - writeImage:clipThumb 取 thumbs[0] JPEG → UIImage → UIPasteboard
-///   .general.image → 成功 noteEcho;取图/解码失败 = 降级 toast「图片已
-///   同步,可保存到相册」(尽力降级,条目已在册不重试风暴);
+///   .general.image → 成功仅记空转闸(**不挂 echo**——echo 域 sha256(text)
+///   文字专属,图像 id 恒不入域 = 死键占 32 帽环可挤掉活文字键;前台捕获
+///   仅文字,图像写回永不被再捕获,无需 echo;小轮 A F4);取图/解码失败
+///   = 降级 toast「图片已同步,可保存到相册」(尽力降级,条目已在册不重
+///   试风暴);
 /// - toastOnly(文件):**不写**(手机无文件剪贴板,spec §4)toast「文件
 ///   已入剪切板,点保存拉取」;
 /// - none:零动作(非前台;防御:文字条目 text 缺席/空白不写空板)。
@@ -45,8 +48,8 @@ import UIKit
  * - 文字 → ``writeText(text:)``(全支持保底;textTruncated 的全文补取归
  *   执行端,决策只携带已知文本);
  * - 位图 → 能力位真 ``writeImage``(尽力,失败口径在写入期)/ 假
- *   ``toastOnly(kindLabel:toast:)`` 降级(词面 ``toastImageDegraded``);
- * - 文件 → 恒 ``toastOnly(kindLabel:toast:)``(手机无文件剪贴板,词面
+ *   ``toastOnly(toast:)`` 降级(词面 ``toastImageDegraded``);
+ * - 文件 → 恒 ``toastOnly(toast:)``(手机无文件剪贴板,词面
  *   ``toastFiles``)。
  */
 public enum SyncAction: Equatable, Sendable {
@@ -65,9 +68,9 @@ public enum SyncAction: Equatable, Sendable {
     /// 写位图(执行端取 thumbs[0] JPEG → UIImage → UIPasteboard)。
     case writeImage
 
-    /// 只提示不写板(``kindLabel`` = ``ClipKind/label`` 词源「文件/图片」,
-    /// ``toast`` = 词面单源常量,执行端透传)。
-    case toastOnly(kindLabel: String, toast: String)
+    /// 只提示不写板(``toast`` = 词面单源常量,执行端透传;小轮 A F5 摘
+    /// kindLabel——iOS 执行端无日志消费面,android 端日志用不随入)。
+    case toastOnly(toast: String)
 
     /// 不动(非前台;防御:文字条目 text 缺席/空白不写空板)。
     case none
@@ -95,11 +98,11 @@ public enum SyncAction: Equatable, Sendable {
             return .writeText(text: text)
         case .image:
             guard canCopyImage else {
-                return .toastOnly(kindLabel: entry.kind.label, toast: toastImageDegraded)
+                return .toastOnly(toast: toastImageDegraded)
             }
             return .writeImage
         case .files:
-            return .toastOnly(kindLabel: entry.kind.label, toast: toastFiles)
+            return .toastOnly(toast: toastFiles)
         }
     }
 }
@@ -177,8 +180,9 @@ public final class SyncWriteBack {
     public var toast: String?
 
     /// 开关缓存(nil = 未读到权威值;事件路径现读补齐——冷启动 IPC 未就绪
-    /// 窗,android syncEnabledCache 同构)。
-    public private(set) var syncEnabledCache: Bool?
+    /// 窗,android syncEnabledCache 同构;小轮 A F5 收 private——无外部
+    /// 消费面,设置/登出链走 onSyncSetApplied/reset)。
+    private var syncEnabledCache: Bool?
 
     /// 写回空转闸(同 id 成功写入过的重复事件静默跳过)。
     private let gate = WriteBackGate()
@@ -352,9 +356,11 @@ public final class SyncWriteBack {
                 toast = SyncAction.toastImageDegraded
                 return
             }
+            // 成功仅记空转闸,**不挂 echo**(F4:echo 域 sha256(text) 文字
+            // 专属,图像 id 恒不入域 = 死键占 32 帽环可挤掉活文字键;前台
+            // 捕获仅文字,图像写回永不被再捕获)
             gate.noteWritten(id: entry.id)
-            CaptureGate.noteEcho(entry.id)
-        case .toastOnly(_, let message):
+        case .toastOnly(let message):
             // 文件指路(spec §4:手机无文件剪贴板,不写只提示;无写板记忆
             // 语义,同 id 照常提示)
             toast = message

@@ -183,7 +183,8 @@ final class AppModel {
     let foregroundCapture: ForegroundCapture
     /// 同步写回(V4-2m T7,spec §4):event.clipboard_changed 分接流 →
     /// 双闸(loggedIn + syncEnabled 缓存)→ current 首条 → SyncAction 决策
-    /// → 前台写 UIPasteboard(成功 noteEcho 防自捕回环)/toast;空转闸/
+    /// → 前台写 UIPasteboard(文字臂成功 noteEcho 防自捕回环;图像臂仅记
+    /// 空转闸,F4:echo 域文字专属)/toast;空转闸/
     /// onSyncSetApplied/reset 供设置面与登出链消费(android SyncWriteBack
     /// 同象)。toast 态经壳层绑定呈现(AppTabView + ClipboardScreen)。
     let syncWriteBack: SyncWriteBack

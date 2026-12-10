@@ -8,6 +8,9 @@
 ///   前台捕获入库并广播(capture_get/set + clipCaptureEnabled 缓存回填);
 ///   「自动接收剪切板内容」= 远端复制自动写本机剪贴板(sync_get/set +
 ///   写回缓存回填,翻关清写回记忆);
+/// - 悬浮球显隐(小轮 A,spec §1「设置里可关」缺口补行;App 侧
+///   @AppStorage 档 = FloatingToolBall 同键 ``BallGeometry/enabledKey``,
+///   球 overlay 显隐由该档驱动写入即生效;android「悬浮球」行同位同词);
 /// - 信任目录(已授权列表 + 移除;「添加…」开系统目录选择器即授权 = 书签
 ///   入账 + engine-roots.conf 重写 + 引擎重启;小节注明「收件箱默认可见,
 ///   无需添加」)。
@@ -21,6 +24,11 @@ struct SettingsView: View {
     @Environment(AccountStore.self) private var account
     @Environment(TrustedRootsStore.self) private var trusted
     @Environment(\.dismiss) private var dismiss
+
+    /// 悬浮球显隐档(小轮 A;@AppStorage 同键 = FloatingToolBall 消费面
+    /// ``BallGeometry/enabledKey``——本行写档,球 overlay 显隐即日生效,
+    /// 缺省开与球面同源)。
+    @AppStorage(BallGeometry.enabledKey) private var ballEnabled = true
 
     @State private var showRename = false
     @State private var renameText = ""
@@ -236,6 +244,26 @@ struct SettingsView: View {
                 onAuthoritative: { model.syncWriteBack.onSyncSetApplied(enabled: $0) },
                 toggleId: "clip-sync-toggle",
             )
+            // 悬浮球显隐(小轮 A,spec §1「设置里可关」;android「悬浮球」
+            // 行同位同词:label/sub 逐字,toggleLabel 同词):App 侧档直写
+            // (零 RPC;@AppStorage 同键 = 球面消费,写入即生效)。
+            FullBleedRow {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("悬浮球")
+                            .font(.system(size: 17))
+                            .foregroundStyle(Color.primary)
+                        Text("屏幕边缘的剪切板工具入口")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Color(uiColor: .systemGray))
+                    }
+                    Spacer(minLength: 0)
+                    Toggle("", isOn: $ballEnabled)
+                        .labelsHidden()
+                        .accessibilityIdentifier("floating-ball-toggle")
+                }
+                .padding(.horizontal, 20)
+            }
             // 改名生效面注脚(无运行时契约面,如实呈现)
             Text("设备名修改将在下次登录时对其他设备生效")
                 .font(.system(size: 12.5))
