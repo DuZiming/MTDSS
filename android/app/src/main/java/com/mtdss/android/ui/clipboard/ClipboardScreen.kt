@@ -412,8 +412,9 @@ private fun ClipStack(
             val aDy by animateDpAsState(g.dy, animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f), label = "dy")
             val aAlpha by animateFloatAsState(if (depth > MAX_PEEK) 0f else 1f, tween(200), label = "alpha")
             Box(
+                // R6e#3 用户钦定:垂直居中(原 TopStart 顶对齐)
                 Modifier
-                    .align(Alignment.TopCenter)
+                    .align(Alignment.Center)
                     .zIndex(if (isTop) (cards.size + 1).toFloat() else (cards.size - j).toFloat())
                     .graphicsLayer {
                         rotationZ = aRot

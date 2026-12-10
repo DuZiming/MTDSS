@@ -28,12 +28,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxState
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -66,6 +62,9 @@ import com.mtdss.android.clipboard.clipSubtitle
 import com.mtdss.android.clipboard.humanSize
 import com.mtdss.android.clipboard.relTime
 import com.mtdss.android.ipc.IpcClient
+import com.mtdss.android.ui.common.SwipeActionSpec
+import com.mtdss.android.ui.common.SwipeRevealRow
+import com.mtdss.android.ui.theme.SynshuSemantic
 import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.VectorGlyph
 import kotlinx.coroutines.launch
@@ -382,52 +381,34 @@ private fun HistRow(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var deleting by remember(entry.id) { mutableStateOf(false) }
-    // 滑回句柄(onDismiss 语义下 reset 须经引用;SideEffect 落位,失败
-    // 路径按引用 reset 滑回)
-    var dismissRef by remember { mutableStateOf<SwipeToDismissBoxState?>(null) }
-    val dismissState = rememberSwipeToDismissBoxState()
-    SideEffect { dismissRef = dismissState }
-    SwipeToDismissBox(
-        state = dismissState,
-        enableDismissFromStartToEnd = false,
-        // R6b 用户钦定:左滑**只露出**红删底(落位停驻),点按删除钮才确
-        // 认(不再滑到底直达);onDismiss 空 = 落位零副作用,滑回/点钮
-        // 收口归用户。
-        onDismiss = { },
-        backgroundContent = {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.error)
-                    .clickable(onClickLabel = "删除") {
-                        // 点按确认删除(在途吞重点;失败/被闸滑回保行)
-                        if (!deleting) {
-                            deleting = true
-                            vm.deleteHist(entry.id) { ok, attempted ->
-                                deleting = false
-                                if (ok) {
-                                    Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    if (attempted) {
-                                        Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
-                                    }
-                                    val ds = dismissRef
-                                    if (ds != null) scope.launch { ds.reset() }
-                                }
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.CenterEnd,
-            ) {
-                VectorGlyph(
-                    AppIcons.actionDelete,
-                    20.dp,
-                    MaterialTheme.colorScheme.onError,
-                    Modifier.padding(end = 18.dp),
-                )
+    // 删除执行体(点揭示钮;失败 toast,行留在)
+    fun delete() {
+        deleting = true
+        vm.deleteHist(entry.id) { ok, attempted ->
+            deleting = false
+            if (ok) {
+                Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
+            } else if (attempted) {
+                Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
             }
-        },
+        }
+    }
+    // R6e 用户钦定:换 [SwipeRevealRow](浏览行同款自绘皮肤)——左滑
+    // 定宽(68dp)揭示删除钮**停驻**,不滑到最左;点钮才删,点内容先合
+    // 滑面(两击误删/fling 全滑直达两类事故一并根除;SwipeToDismissBox
+    // 退役——其 fling 落位+红底整幅可点=「点两下就删除」根因)。
+    SwipeRevealRow(
+        actions = listOf(
+            SwipeActionSpec(
+                label = "删除",
+                tint = SynshuSemantic.Fail,
+                glyph = { VectorGlyph(AppIcons.actionDelete, 22.dp, Color.White) },
+            ),
+        ),
+        onAction = { /* 点按钮 */ if (it == 0 && !deleting) delete() },
+        modifier = Modifier,
     ) {
+
         // R6#5 根修:前景行铺 surface 底——SwipeToDismissBox 的红删底
         // (backgroundContent)恒在前景之下,前景透明=整行透红;铺底后
         // 红只在左滑位移时露出(原设计语义)。
