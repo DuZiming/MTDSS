@@ -43,7 +43,7 @@ final class ClipboardModelsTests: XCTestCase {
         let e = try ClipEntry(try JSONParser.parse(
             #"{"chars":0,"files":[{"is_dir":false,"name":"样本.png","path":"C:\\契约\\样本.png","size":4096},"#
                 + #"{"is_dir":true,"name":"契约 目录","path":"/远端/契约 目录/","size":0}],"#
-                + #"id":"\#(idFiles)","kind":"files","last_copied_ms":1760000100000,"#
+                + #""id":"\#(idFiles)","kind":"files","last_copied_ms":1760000100000,"#
                 + #""last_device":"dev-乙机","origin_device":"dev-乙机","thumbs_n":1,"#
                 + #""total_size":4096,"truncated_total":7}"#
         ))

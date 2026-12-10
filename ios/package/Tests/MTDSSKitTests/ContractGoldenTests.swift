@@ -25,11 +25,15 @@ final class ContractGoldenTests: XCTestCase {
     /// 内嵌 daemon 已被动接收/合并历史,仅不暴露客户端调用面),全部
     /// clipboard req 形态暂列不移植——golden 仅解析校验。R1 重裁定:
     /// confirm 改名 make_newest、copy/sync_get/sync_set 新增、import 摘除。
+    /// V4-2m iOS 波补记:capture_text 双件随安卓波(5c36e4d)入库,此处登记
+    /// 补齐(基线孤儿防护红清偿);clip* 客户端面字节锚由 ClipboardModelsTests
+    /// 伪 daemon 逐字节锁,不经 forms。
     private let notPortedForms: Set<String> = [
         "set_recv_dir",
         "roots.set",
         "clipboard.capture_get",
         "clipboard.capture_set",
+        "clipboard.capture_text",
         "clipboard.copy",
         "clipboard.copy.missing",
         "clipboard.delete",
