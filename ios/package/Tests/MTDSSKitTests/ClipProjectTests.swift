@@ -1,9 +1,11 @@
 import XCTest
 import MTDSSKit
 
-/// 当前页投影纯函数单测(V4-2m iOS T3;镜像 android ClipProjectTest 当前页
-/// 面):currentCards(R6g 分组键/双 tie-break/R4s 置顶成员不变)、relTime
-/// 五档、humanSize 四档、clipSubtitle 三 kind + 截断披露。zh 词面逐字钉死。
+/// 当前页 + 历史页投影纯函数单测(V4-2m iOS T3/T4;镜像 android
+/// ClipProjectTest):currentCards(R6g 分组键/双 tie-break/R4s 置顶成员
+/// 不变)、relTime 五档、humanSize 四档、clipSubtitle 三 kind + 截断披露、
+/// ClipHistFilter 四臂、filterByKind、groupByDay(今天/昨天/yyyy-MM-dd 三
+/// band/组序/组内序/tie-break)。zh 词面逐字钉死。
 ///
 /// 时间样本取「今日正午」锚(避开时区/夏令时把 ±小时样本漂过日历日);
 /// 日历断言一律由 Calendar.current 现算期望值,不硬编码日期串。
@@ -191,5 +193,91 @@ final class ClipProjectTests: XCTestCase {
         XCTAssertEqual(
             clipSubtitle(entry(id: "x", origin: "d", ms: 0, kind: .files(count: 3), totalSize: 1)),
             "3 个文件 · 1 B")
+    }
+
+    // MARK: 历史页投影(T4:ClipHistFilter/filterByKind/groupByDay)
+
+    /// yyyy-MM-dd 期望标签(本地时区补零;与 relTime 末档同拼装)。
+    private func dateLabel(_ ms: Int64) -> String {
+        let comps = Calendar.current.dateComponents(
+            [.year, .month, .day], from: Date(timeIntervalSince1970: Double(ms) / 1000))
+        return String(format: "%04ld-%02ld-%02ld", comps.year!, comps.month!, comps.day!)
+    }
+
+    /// kind 片 zh 词面逐字钉死(四臂全序)。
+    func testHistFilterLabels() {
+        XCTAssertEqual(
+            ClipHistFilter.allCases.map(\.label),
+            ["全部", "文字", "文件", "图片"])
+    }
+
+    /// kind 闸四臂:文字=纯文字;文件=文件;图片=位图;all 恒真(daemon
+    /// text 臂含位图的宽面在此收窄到 UI 词面)。
+    func testHistFilterMatches() {
+        let text = entry(id: "t", origin: "d", ms: 1, kind: .text(chars: 1))
+        let files = entry(id: "f", origin: "d", ms: 1, kind: .files(count: 2))
+        let image = entry(id: "i", origin: "d", ms: 1, kind: .image)
+        XCTAssertTrue(ClipHistFilter.all.matches(text))
+        XCTAssertTrue(ClipHistFilter.all.matches(files))
+        XCTAssertTrue(ClipHistFilter.all.matches(image))
+        XCTAssertTrue(ClipHistFilter.text.matches(text))
+        XCTAssertFalse(ClipHistFilter.text.matches(files))
+        XCTAssertFalse(ClipHistFilter.text.matches(image), "位图不落文字片")
+        XCTAssertTrue(ClipHistFilter.files.matches(files))
+        XCTAssertFalse(ClipHistFilter.files.matches(text))
+        XCTAssertFalse(ClipHistFilter.files.matches(image))
+        XCTAssertTrue(ClipHistFilter.image.matches(image))
+        XCTAssertFalse(ClipHistFilter.image.matches(text))
+        XCTAssertFalse(ClipHistFilter.image.matches(files))
+    }
+
+    /// filterByKind:all 恒原列表(顺序保持);余臂精确选。
+    func testFilterByKind() {
+        let entries = [
+            entry(id: "t", origin: "d", ms: 3, kind: .text(chars: 1)),
+            entry(id: "f", origin: "d", ms: 2, kind: .files(count: 1)),
+            entry(id: "i", origin: "d", ms: 1, kind: .image),
+        ]
+        XCTAssertEqual(filterByKind(entries, .all).map(\.id), ["t", "f", "i"], "all 不复制不重排")
+        XCTAssertEqual(filterByKind(entries, .text).map(\.id), ["t"])
+        XCTAssertEqual(filterByKind(entries, .files).map(\.id), ["f"])
+        XCTAssertEqual(filterByKind(entries, .image).map(\.id), ["i"])
+    }
+
+    /// 按天分组:今天/昨天/更早三组,组序日历日倒序,组内 lastCopiedMs 降序。
+    func testGroupByDayThreeBands() {
+        let now = noon()
+        let olderMs = noon(-3, hour: 9)
+        let groups = groupByDay([
+            entry(id: "old", origin: "d", ms: olderMs),
+            entry(id: "y", origin: "d", ms: noon(-1, hour: 8)),
+            entry(id: "t1", origin: "d", ms: noon(hour: 9)),
+            entry(id: "t2", origin: "d", ms: noon(hour: 10)),
+        ], nowMs: now)
+        XCTAssertEqual(groups.map(\.label), ["今天", "昨天", dateLabel(olderMs)])
+        XCTAssertEqual(groups[0].entries.map(\.id), ["t2", "t1"], "组内 lastCopiedMs 降序")
+        XCTAssertEqual(groups[1].entries.map(\.id), ["y"])
+        XCTAssertEqual(groups[2].entries.map(\.id), ["old"])
+    }
+
+    /// 组内并列 lastCopiedMs:id 升序(确定性,不随入参顺序漂)。
+    func testGroupByDayTieByIdAscending() {
+        let forward = groupByDay([
+            entry(id: "z", origin: "d", ms: noon(hour: 10)),
+            entry(id: "a", origin: "d", ms: noon(hour: 10)),
+            entry(id: "m", origin: "d", ms: noon(hour: 10)),
+        ], nowMs: noon())
+        XCTAssertEqual(forward.count, 1)
+        XCTAssertEqual(forward[0].entries.map(\.id), ["a", "m", "z"])
+    }
+
+    /// 空入参 → 空组;昨天 band 与 relTime 同一算形(now−24h 日历分量)。
+    func testGroupByDayEmptyAndYesterdayBand() {
+        XCTAssertTrue(groupByDay([], nowMs: noon()).isEmpty)
+        let now = noon()
+        // now−24h 的日历分量 = 昨日:恰 24h 前样本归「昨天」组
+        let groups = groupByDay(
+            [entry(id: "e", origin: "d", ms: now - 86_400_000)], nowMs: now)
+        XCTAssertEqual(groups.map(\.label), ["昨天"])
     }
 }

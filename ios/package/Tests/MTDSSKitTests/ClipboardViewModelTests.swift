@@ -1,11 +1,14 @@
 import XCTest
 import MTDSSKit
 
-/// 剪切板视图模型单测(V4-2m iOS T3 当前页面;android ClipboardViewModelTest
-/// 当前面镜像,伪 daemon 直驱):装载投影(currentCards 管道/devices 快照
-/// 失败不拖累)、翻面游标(wrap/钳制/≤1 卡不响应)、卡组缩水游标归位、
-/// 首拉失败错误面(复拉成功收口/复拉失败保旧)、置顶(成功回顶重拉/失败
-/// 保序)、请求帧形状(clipboard.list tab=current 首页帧)。
+/// 剪切板视图模型单测(V4-2m iOS T3 当前页 + T4 历史页;android
+/// ClipboardViewModelTest 镜像,伪 daemon 直驱):装载投影(currentCards
+/// 管道/devices 快照失败不拖累)、翻面游标(wrap/钳制/≤1 卡不响应)、卡组
+/// 缩水游标归位、首拉失败错误面(复拉成功收口/复拉失败保旧)、置顶(成功
+/// 回顶重拉/失败保序/历史已启动随两页整拉)、请求帧形状、历史装载投影分组
+/// 与请求面(limit 50/filter=all verbatim)、惰性装载闸、kind 片客户端过滤
+/// 零 RPC、搜索去抖 300ms 落参整拉、续载 offset 位置游标推进/拼接去重/
+/// 耗尽闸/失败复位装载面、删除成功摘行 total 减/失败保行/在途单槽闸。
 @MainActor
 final class ClipboardViewModelTests: XCTestCase {
 
@@ -52,17 +55,107 @@ final class ClipboardViewModelTests: XCTestCase {
         ]).canonical
     }
 
-    /// 三方法脚本盒(clip.list/devices/make_newest 各自队列;队列耗尽 =
-    /// 静默吞,调用挂起由限时闸收口)。list 队列元素 = entries+total 或
-    /// 错误;devices 队列元素 = 设备表或错误;newest = ok 或错误。
+    /// 条目 JSON(daemon list 页投影;kind 三形——text 含 chars、files 造足
+    /// 真实成员、image 带缩略张数;末档 yyyy-MM-dd 分组断言用正午锚样本)。
+    private nonisolated static func histEntryJSON(
+        id: String, ms: Int64, kind: String, chars: Int = 0, files: Int = 0,
+        thumbs: Int = 0, totalSize: Int64 = 0,
+    ) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "id": .string(id),
+            "kind": .string(kind),
+            "files": .array((0..<files).map { f in
+                .object([
+                    "name": .string("f\(f)"),
+                    "size": .int(0),
+                    "path": .null,
+                    "is_dir": .bool(false),
+                ])
+            }),
+            "total_size": .int(totalSize),
+            "origin_device": .string("dev-a"),
+            "last_device": .string("dev-a"),
+            "last_copied_ms": .int(ms),
+            "thumbs_n": .int(thumbs),
+        ]
+        if kind == "text" {
+            obj["chars"] = .int(Int64(chars))
+            obj["text"] = .string("样本")
+        }
+        return .object(obj)
+    }
+
+    /// 今日正午(Unix 毫秒;本地时区日历锚——避开午夜边界把样本漂过日历日;
+    /// 历史用例样本统一落「3 天前正午」= 任意时刻运行的稳定日历日)。
+    private nonisolated static func noon(_ dayOffset: Int = 0, hour: Int = 12) -> Int64 {
+        var cal = Calendar.current
+        cal.timeZone = .current
+        let today = cal.startOfDay(for: Date())
+        let target = cal.date(byAdding: .day, value: dayOffset, to: today)!
+            .addingTimeInterval(TimeInterval(hour * 3600))
+        return Int64(target.timeIntervalSince1970 * 1000)
+    }
+
+    /// yyyy-MM-dd 期望标签(本地时区补零)。
+    private nonisolated static func dateLabel(_ ms: Int64) -> String {
+        let comps = Calendar.current.dateComponents(
+            [.year, .month, .day], from: Date(timeIntervalSince1970: Double(ms) / 1000))
+        return String(format: "%04ld-%02ld-%02ld", comps.year!, comps.month!, comps.day!)
+    }
+
+    /// 轮询至条件成立(VM fire-and-forget 装载面;25ms 步进,缺省 5s 上界)。
+    private func awaitUntil(timeout: TimeInterval = 5, _ cond: @escaping () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !cond() {
+            if Date() > deadline {
+                XCTFail("awaitUntil 超时")
+                return
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+    }
+
+    /// 已收 clipboard.list 帧中 tab=history 的请求 params(tab 过滤)。
+    private nonisolated static func histListParams(_ frames: [JSONValue]) -> [JSONValue] {
+        frames.compactMap { f in
+            guard f["method"] == .string("clipboard.list"),
+                case .object(let p)? = f["params"],
+                case .string(let t)? = p["tab"], t == "history" else { return nil }
+            return .object(p)
+        }
+    }
+
+    /// 已收 clipboard.list 帧中 tab=history 的 offset 序列(续载游标断言)。
+    private nonisolated static func histOffsets(_ frames: [JSONValue]) -> [Int64] {
+        frames.compactMap { f in
+            guard f["method"] == .string("clipboard.list"),
+                case .object(let p)? = f["params"],
+                case .string(let t)? = p["tab"], t == "history",
+                case .int(let o)? = p["offset"] else { return nil }
+            return o
+        }
+    }
+
+    /// 脚本盒(clip.list/devices/make_newest/delete 各自队列;队列耗尽 =
+    /// 静默吞,调用挂起由限时闸收口)。list 按 params.tab 分流:current 走
+    /// listPages(现有用例面),history 走 histPages(独立游标,各自复读
+    /// 末页);devices 队列元素 = 设备表或错误;newest/delete = ok 或错误。
     private final class ScriptBox: @unchecked Sendable {
         private let lock = NSLock()
         var listPages: [([JSONValue], Int64)] = []
         var listErrors: [String] = []
+        var histPages: [([JSONValue], Int64)] = []
+        var histErrors: [String] = []
+        /// 历史请求序注入失败(1 起;首拉 = 1,首次续载 = 2——android
+        /// failHistAt 同手法,时序钉面)。
+        var histFailAt: Set<Int> = []
         var deviceSets: [[DirectoryDevice]] = []
         var deviceErrors: [String] = []
         var newestOk: [Bool] = []
         var newestErrors: [String] = []
+        var deleteOk: [Bool] = []
+        var deleteErrors: [String] = []
+
 
         /// 逐方法应答(伪 daemon 读线程上执行)。
         func handle(conn: FakeDaemon.ServerSide, frame: JSONValue) {
@@ -77,7 +170,27 @@ final class ClipboardViewModelTests: XCTestCase {
             }
             switch method {
             case "clipboard.list":
-                if !listErrors.isEmpty {
+                let isHistory: Bool
+                if case .object(let p)? = frame["params"],
+                    case .string(let t)? = p["tab"] {
+                    isHistory = t == "history"
+                } else {
+                    isHistory = false
+                }
+                if isHistory {
+                    histReqN += 1
+                    if histFailAt.contains(histReqN) {
+                        conn.sendLine(Data((replyError(id, code: 1, message: "历史请求失败注入") + "\n").utf8))
+                    } else if !histErrors.isEmpty {
+                        let msg = histErrors.removeFirst()
+                        conn.sendLine(Data((replyError(id, code: 1, message: msg) + "\n").utf8))
+                    } else if let (entries, total) = next(histPages, &histAt) ?? histPages.last {
+                        conn.sendLine(Data((reply(id, .object([
+                            "entries": .array(entries),
+                            "total": .int(total),
+                        ])) + "\n").utf8))
+                    }
+                } else if !listErrors.isEmpty {
                     let msg = listErrors.removeFirst()
                     conn.sendLine(Data((replyError(id, code: 1, message: msg) + "\n").utf8))
                 } else if let (entries, total) = next(listPages, &listAt) ?? listPages.last {
@@ -105,12 +218,22 @@ final class ClipboardViewModelTests: XCTestCase {
                     let ok = newestOk.isEmpty ? false : newestOk.removeFirst()
                     conn.sendLine(Data((reply(id, .object(["ok": .bool(ok)])) + "\n").utf8))
                 }
+            case "clipboard.delete":
+                if let msg = deleteErrors.first {
+                    deleteErrors.removeFirst()
+                    conn.sendLine(Data((replyError(id, code: 1, message: msg) + "\n").utf8))
+                } else {
+                    let ok = deleteOk.isEmpty ? false : deleteOk.removeFirst()
+                    conn.sendLine(Data((reply(id, .object(["ok": .bool(ok)])) + "\n").utf8))
+                }
             default:
                 break
             }
         }
         private var listAt = 0
         private var deviceAt = 0
+        private var histAt = 0
+        private var histReqN = 0
 
         /// 已收请求行(逐帧解析缓存:方法 + params 原值)。
         private var framesStorage: [JSONValue] = []
@@ -331,5 +454,288 @@ final class ClipboardViewModelTests: XCTestCase {
         XCTAssertEqual(params["q"], .string(""), "q 空 = 不过滤")
         XCTAssertEqual(params["offset"], .int(0), "首页偏移")
         XCTAssertEqual(params["limit"], .int(60), "页长 60(daemon 缺省)")
+    }
+
+    // MARK: 历史页(T4;样本统一「3 天前正午」锚 = 任意时刻运行的稳定日历日)
+
+    /// 历史标准脚本:三 kind 条目(text/files/image)同日,单组;各用例
+    /// 按需覆写续载页队列。返回正午锚样本(断言同源同值,免午夜跨零漂移)。
+    @discardableResult
+    private func seedHist(_ box: ScriptBox, pages: [([JSONValue], Int64)]? = nil) -> Int64 {
+        let ms = Self.noon(-3, hour: 12)
+        let base: [JSONValue] = [
+            Self.histEntryJSON(id: "h-t1", ms: ms - 3_600_000, kind: "text", chars: 5),
+            Self.histEntryJSON(id: "h-f1", ms: ms - 3_600_000 * 2, kind: "files", files: 2),
+            Self.histEntryJSON(id: "h-i1", ms: ms - 3_600_000 * 3, kind: "image", thumbs: 1),
+        ]
+        box.histPages = pages ?? [(base, 3)]
+        return ms
+    }
+
+    /// 历史首拉:惰性装载闸(ensure 二连发只首拉一次)、投影分组(单组降序)、
+    /// 请求面(filter=all verbatim、q 空、offset 0、limit 50)。
+    func testHistLoadProjectsGroupsAndRequestShape() async throws {
+        let box = ScriptBox()
+        let anchorMs = seedHist(box)
+        let vm = makeVM(box)
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 3 }
+        XCTAssertFalse(vm.histLoadFailed)
+        XCTAssertFalse(vm.histLoading)
+        XCTAssertEqual(vm.histTotal, 3)
+        // 三条同天(定点正午)→ 单组,组内 lastCopiedMs 降序
+        XCTAssertEqual(vm.histGroups.count, 1)
+        XCTAssertEqual(vm.histGroups[0].label, Self.dateLabel(anchorMs))
+        XCTAssertEqual(vm.histGroups[0].entries.map(\.id), ["h-t1", "h-f1", "h-i1"])
+        // 请求面:filter=all(daemon 收的字面 verbatim)、q 空、offset 0、limit 50
+        let histFrames = Self.histListParams(box.frames)
+        XCTAssertEqual(histFrames.count, 1)
+        guard case .object(let params)? = histFrames.first else {
+            return XCTFail("hist params 缺失")
+        }
+        XCTAssertEqual(params["tab"], .string("history"))
+        XCTAssertEqual(params["filter"], .string("all"), "kind 片客户端过滤,服务端恒 all")
+        XCTAssertEqual(params["q"], .string(""))
+        XCTAssertEqual(params["offset"], .int(0))
+        XCTAssertEqual(params["limit"], .int(50), "历史页长 50(控制器裁定)")
+        // 惰性装载闸:ensure 二连发只首拉一次(重试走 histReload)
+        await vm.histEnsureLoaded()
+        XCTAssertEqual(Self.histListParams(box.frames).count, 1, "惰性装载闸:只首拉一次")
+    }
+
+    /// 历史过滤四臂:客户端即时重投影,零 RPC(历史 list 请求恒 1 次)。
+    func testHistFilterFourArmsNoRpc() async throws {
+        let box = ScriptBox()
+        seedHist(box)
+        let vm = makeVM(box)
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 3 }
+        func visibleIds() -> [String] {
+            vm.histGroups.flatMap { $0.entries.map(\.id) }
+        }
+
+        vm.histSetFilter(.text)
+        XCTAssertEqual(visibleIds(), ["h-t1"])
+        vm.histSetFilter(.files)
+        XCTAssertEqual(visibleIds(), ["h-f1"])
+        vm.histSetFilter(.image)
+        XCTAssertEqual(visibleIds(), ["h-i1"])
+        vm.histSetFilter(.all)
+        XCTAssertEqual(visibleIds(), ["h-t1", "h-f1", "h-i1"])
+        // 客户端即时不发请求:历史 list 请求恒 1 次
+        XCTAssertEqual(Self.histListParams(box.frames).count, 1, "切片零 RPC")
+    }
+
+    /// 历史搜索去抖:输入即时上面(输入面不动);尾沿 300ms 静默后落
+    /// effective q → 整单重拉(q 随请求)。
+    func testHistSearchDebounce300ms() async throws {
+        let box = ScriptBox()
+        seedHist(box, pages: [
+            (
+                [
+                    Self.histEntryJSON(id: "h-t1", ms: Self.noon(-3), kind: "text", chars: 5),
+                    Self.histEntryJSON(id: "h-f1", ms: Self.noon(-3, hour: 9), kind: "files", files: 2),
+                    Self.histEntryJSON(id: "h-i1", ms: Self.noon(-3, hour: 8), kind: "image", thumbs: 1),
+                ],
+                3,
+            ),
+            ([Self.histEntryJSON(id: "h-t1", ms: Self.noon(-3), kind: "text", chars: 5)], 1),
+        ])
+        let vm = makeVM(box)
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 3 }
+        // 输入立即上面(去抖不动输入面)
+        vm.histSetQInput("样")
+        XCTAssertEqual(vm.histQInput, "样")
+        XCTAssertEqual(vm.histQ, "")
+        // 尾沿 300ms 静默后落 effective q → 整单重拉
+        try await awaitUntil { vm.histQ == "样" }
+        try await awaitUntil { vm.histEntries.count == 1 }
+        XCTAssertEqual(vm.histTotal, 1)
+        // q 随请求下发(首拉 q 空,去抖后 q=样)
+        let qSeen = Self.histListParams(box.frames).compactMap { p -> String? in
+            guard case .object(let o)? = p, case .string(let q)? = o["q"] else { return nil }
+            return q
+        }
+        XCTAssertEqual(qSeen, ["", "样"])
+    }
+
+    /// 历史续载:offset = 位置游标(原始页长推进 = 2,非去重后条数 3);
+    /// 拼接去重(窗内重影吞掉,新条接尾);游标越过 total 闸住不发。
+    func testHistLoadMorePositionCursorAndDedup() async throws {
+        let box = ScriptBox()
+        let ms = Self.noon(-3)
+        seedHist(box, pages: [
+            (
+                [
+                    Self.histEntryJSON(id: "h-t1", ms: ms, kind: "text", chars: 5),
+                    Self.histEntryJSON(id: "h-f1", ms: ms - 1, kind: "files", files: 2),
+                ],
+                4,
+            ),
+            (
+                [
+                    Self.histEntryJSON(id: "h-i1", ms: ms - 2, kind: "image", thumbs: 1),
+                    Self.histEntryJSON(id: "h-t1", ms: ms, kind: "text", chars: 5), // 重影
+                ],
+                4,
+            ),
+        ])
+        let vm = makeVM(box)
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 2 }
+        XCTAssertEqual(vm.histEntries.map(\.id), ["h-t1", "h-f1"])
+        await vm.histLoadMore()
+        try await awaitUntil { vm.histEntries.count == 3 }
+        // 拼接去重:窗内重影 h-t1 吞掉,新条 h-i1 接尾;total = 过滤后计数
+        XCTAssertEqual(vm.histEntries.map(\.id), ["h-t1", "h-f1", "h-i1"])
+        XCTAssertEqual(vm.histTotal, 4)
+        XCTAssertFalse(vm.histEndReached)
+        // offset = 位置游标(原始页长推进 = 2,非去重后 3;PC R1-3)
+        XCTAssertEqual(Self.histOffsets(box.frames), [0, 2])
+        // 游标已越过列表尾(4 ≥ total 4):闸住不发
+        await vm.histLoadMore()
+        XCTAssertEqual(Self.histOffsets(box.frames), [0, 2])
+        XCTAssertEqual(vm.histEntries.count, 3)
+    }
+
+    /// 续载窗全重影(fresh=0)且游标越过 total → 落耗尽闸;再滚闸住防死循环。
+    func testHistLoadMoreDuplicatedWindowEndReached() async throws {
+        let box = ScriptBox()
+        let ms = Self.noon(-3)
+        seedHist(box, pages: [
+            (
+                [
+                    Self.histEntryJSON(id: "h-t1", ms: ms, kind: "text", chars: 5),
+                    Self.histEntryJSON(id: "h-f1", ms: ms - 1, kind: "files", files: 2),
+                ],
+                4,
+            ),
+            (
+                [ // 第二页整窗重影(头部插入移位所致)
+                    Self.histEntryJSON(id: "h-t1", ms: ms, kind: "text", chars: 5),
+                    Self.histEntryJSON(id: "h-f1", ms: ms - 1, kind: "files", files: 2),
+                ],
+                4,
+            ),
+        ])
+        let vm = makeVM(box)
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 2 }
+        await vm.histLoadMore()
+        try await awaitUntil { vm.histEndReached }
+        XCTAssertEqual(vm.histEntries.count, 2)
+        XCTAssertEqual(Self.histOffsets(box.frames), [0, 2])
+        // 耗尽后再滚:闸住不发(offset 序列不再增长,防死循环)
+        await vm.histLoadMore()
+        XCTAssertEqual(Self.histOffsets(box.frames), [0, 2])
+    }
+
+    /// 续载失败:静默保旧(不落错误面),但装载面复位(否则 histLoading 恒
+    /// 真把续载/自动续载双闸永久堵死,「再滚到底可重试」落空);复位后同
+    /// 游标重发,页面拼上。
+    func testHistLoadMoreFailureResetsLoadingGate() async throws {
+        let box = ScriptBox()
+        let ms = Self.noon(-3)
+        seedHist(box, pages: [
+            (
+                [
+                    Self.histEntryJSON(id: "h-t1", ms: ms, kind: "text", chars: 5),
+                    Self.histEntryJSON(id: "h-f1", ms: ms - 1, kind: "files", files: 2),
+                ],
+                4,
+            ),
+            ([Self.histEntryJSON(id: "h-i1", ms: ms - 2, kind: "image", thumbs: 1)], 4),
+        ])
+        box.histFailAt = [2] // 第一次续载(历史请求序 2)失败注入
+        let vm = makeVM(box)
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 2 }
+
+        await vm.histLoadMore()
+        try await awaitUntil { !vm.histLoading }
+        XCTAssertEqual(vm.histEntries.count, 2, "静默保旧(已载面不动)")
+        XCTAssertFalse(vm.histLoadFailed)
+        XCTAssertFalse(vm.histEndReached)
+
+        // 复位后重试:同游标(2)重发,页面拼上
+        await vm.histLoadMore()
+        try await awaitUntil { vm.histEntries.count == 3 }
+        XCTAssertEqual(vm.histEntries.map(\.id), ["h-t1", "h-f1", "h-i1"])
+        XCTAssertEqual(vm.histTotal, 4)
+        XCTAssertEqual(Self.histOffsets(box.frames), [0, 2, 2])
+    }
+
+    /// 历史删除:成功 = 本地摘行 + total-1(零整拉);失败 = 保行(attempted
+    /// true,回执错误走 toast 面);在途单槽被闸 = 未尝试 (false, false)。
+    func testHistDeleteRemoveKeepAndSingleSlot() async throws {
+        let box = ScriptBox()
+        seedHist(box)
+        box.deleteOk = [true, false]
+        let vm = makeVM(box)
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 3 }
+
+        // 成功:摘行 + total 减(零整拉,滚动位不跳)
+        let first = await vm.deleteHist("h-f1")
+        XCTAssertTrue(first.ok)
+        XCTAssertTrue(first.attempted)
+        XCTAssertEqual(vm.histEntries.map(\.id), ["h-t1", "h-i1"])
+        XCTAssertEqual(vm.histTotal, 2)
+        let listBefore = Self.histListParams(box.frames).count
+
+        // 失败:保行不摘(PC 同;回执错误走 toast 面)
+        let second = await vm.deleteHist("h-t1")
+        XCTAssertFalse(second.ok)
+        XCTAssertTrue(second.attempted)
+        XCTAssertEqual(vm.histEntries.map(\.id), ["h-t1", "h-i1"], "失败保行")
+        XCTAssertEqual(vm.histTotal, 2)
+
+        // 在途单槽:并发两路恰一路真发 RPC(第二路被闸 = 未尝试 (false,false),
+        // UI 免「删除失败」误导 toast;MainActor 串行化裁决确定)
+        box.deleteOk = [true]
+        async let a = vm.deleteHist("h-i1")
+        async let b = vm.deleteHist("h-t1")
+        let (ra, rb) = await (a, b)
+        XCTAssertEqual([ra.attempted, rb.attempted].filter { $0 }.count, 1, "单槽:恰一路真发")
+        XCTAssertEqual(
+            [ra.ok, rb.ok].filter { $0 }.count, 1, "被闸路未尝试,成功路摘行")
+        XCTAssertEqual(
+            Self.histListParams(box.frames).count, listBefore, "删除零整拉(无新 list)")
+        XCTAssertEqual(vm.histEntries.count, 1)
+    }
+
+    /// 置顶与历史页编排:历史未启动不打扰惰性装载闸(零 history 请求);
+    /// 历史已启动随置顶两页整拉(行序已变)。
+    func testMakeNewestReloadsStartedHistoryOnly() async throws {
+        let box = ScriptBox()
+        seedStandard(box)
+        seedHist(box)
+        let vm = makeVM(box)
+        await vm.reload()
+        func currentCount() -> Int {
+            box.frames.filter {
+                $0["method"] == .string("clipboard.list")
+                    && $0["params"].flatMap { p -> Bool in
+                        guard case .object(let o)? = p,
+                            case .string(let t)? = o["tab"] else { return false }
+                        return t == "current"
+                    } ?? false
+            }.count
+        }
+        // 历史未启动:置顶只重拉当前页
+        box.newestOk = [true]
+        let ok = await vm.makeNewest("a")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(Self.histListParams(box.frames).count, 0, "历史未启动:零 history 请求")
+        // 启动历史后:置顶两页整拉
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 3 }
+        let currentBefore = currentCount()
+        box.newestOk = [true]
+        let ok2 = await vm.makeNewest("a")
+        XCTAssertTrue(ok2)
+        XCTAssertEqual(currentCount(), currentBefore + 1, "当前页整单重拉")
+        XCTAssertEqual(Self.histListParams(box.frames).count, 2, "历史已启动随置顶整拉")
     }
 }
