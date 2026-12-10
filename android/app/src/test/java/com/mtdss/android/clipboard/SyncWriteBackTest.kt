@@ -190,7 +190,14 @@ class SyncWriteBackTest {
 
             TestKit.awaitUntil { images.isNotEmpty() } // 赢家入板(gate 未毒化)
             delay(100) // 记档同协程紧随写板;小窗让毕再断「不挂 echo」负向
-            assertTrue("赢家 jpeg 原样入板", images[0].contentEquals(byteArrayOf(0x01, 0x02)))
+            // 恒单张钉面(终审修,镜像 iOS XCTAssertEqual(images, [Data(...)]):
+            // 败者取消/顶替不得重复入板,赢家字节原样;ByteArray 无内容等价,
+            // 逐元素转 List<Byte> 再比)。
+            assertEquals(
+                "赢家 jpeg 原样入板且恒单张",
+                listOf(byteArrayOf(0x01, 0x02).toList()),
+                images.map { it.toList() },
+            )
             assertFalse(
                 "图像臂不挂 echo(echo 域 sha256(text) 文字专属,F4)",
                 CaptureGate.echoIds().contains(entryId),
