@@ -292,7 +292,7 @@ public final class SyncWriteBack {
             }
             guard !text.isEmpty else { return }
             UIPasteboard.general.string = text // Main actor 直发(控制器裁定)
-            gate.noteWritten(entry.id) // 空转闸记档(下一轮同 id 跳过)
+            gate.noteWritten(id: entry.id) // 空转闸记档(下一轮同 id 跳过)
             CaptureGate.noteEcho(entry.id) // echo 抑制(spec §3,防自捕回环)
         case .writeImage:
             // 空转闸(位图重复事件同内容不重写不重弹降级 toast)
@@ -306,7 +306,7 @@ public final class SyncWriteBack {
                 return
             }
             UIPasteboard.general.image = image
-            gate.noteWritten(entry.id)
+            gate.noteWritten(id: entry.id)
             CaptureGate.noteEcho(entry.id)
         case .toastOnly(_, let message):
             // 文件指路(spec §4:手机无文件剪贴板,不写只提示;无写板记忆
