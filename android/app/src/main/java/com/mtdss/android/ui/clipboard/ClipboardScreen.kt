@@ -383,23 +383,17 @@ private fun ClipStack(
             val isTop = j == state.flip
             val depth = j - state.flip
             val g = peekGeom(minOf(depth, 2))
-            // 点按收口(评审 Fix1 #2,PC parity 裁定 + T6 主钮快捷):顶卡
-            // **消费点按**——Compose hit-test 按几何/z 序,顶卡无 pointer 节
-            // 点时卡面中心点按会穿透到最高 z 的 ghost 触发意外翻面。T6 起
-            // 本点按挂**首主钮快捷**(文字=确定/位图=复制/文件=保存,行内
-            // 可见主钮行在卡底 ClipCardFace);ghost 仅暴露的旋出窄条可点
-            // 翻到该卡(= PC 顶卡全遮/窄条点击同形)。indication null:卡面
-            // 无 ripple 涂面。
+            // 点按收口(评审 Fix1 #2,PC parity 裁定):顶卡**消费点按**——
+            // Compose hit-test 按几何/z 序,顶卡无 pointer 节点时卡面中心
+            // 点按会穿透到最高 z 的 ghost 触发意外翻面。R6b 用户钦定撤
+            // 「点卡=首主钮」快捷(复制等动作只在右下钮行,防误触);本点
+            // 按保留但零动作(纯消费)。ghost 仅暴露的旋出窄条可点翻到该卡。
             val tapModifier = if (isTop) {
                 Modifier.clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClickLabel = "当前卡",
-                ) {
-                    ClipActions.mainButtons(entry.kind, CAN_COPY_IMAGE)
-                        .firstOrNull()
-                        ?.let { actions.dispatch(entry, it) }
-                }
+                ) { /* 纯消费:动作走右下钮行 */ }
             } else {
                 Modifier.clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -433,6 +427,8 @@ private fun ClipStack(
                             ?: MaterialTheme.colorScheme.onSurfaceVariant,
                         ipc = ipc,
                         actions = actions,
+                        canNewest = j > 0,
+                        isNewest = j == 0,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }

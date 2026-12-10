@@ -390,32 +390,33 @@ private fun HistRow(
     SwipeToDismissBox(
         state = dismissState,
         enableDismissFromStartToEnd = false,
-        onDismiss = { v ->
-            // 落位到 EndToStart(左滑到底)即确认直达删除(无确认框,PC 同
-            // 裁);删除在途本行吞重滑(VM 单槽再拦一道)
-            if (v == SwipeToDismissBoxValue.EndToStart && !deleting) {
-                deleting = true
-                vm.deleteHist(entry.id) { ok, attempted ->
-                    deleting = false
-                    if (ok) {
-                        Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
-                    } else {
-                        // 被闸 = 未尝试(VM 单槽在途),免「删除失败」误导
-                        // toast,仅滑回(评审 Fix1 Minor-1)
-                        if (attempted) {
-                            Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
-                        }
-                        val ds = dismissRef
-                        if (ds != null) scope.launch { ds.reset() } // 滑回原位,保行
-                    }
-                }
-            }
-        },
+        // R6b 用户钦定:左滑**只露出**红删底(落位停驻),点按删除钮才确
+        // 认(不再滑到底直达);onDismiss 空 = 落位零副作用,滑回/点钮
+        // 收口归用户。
+        onDismiss = { },
         backgroundContent = {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.error),
+                    .background(MaterialTheme.colorScheme.error)
+                    .clickable(onClickLabel = "删除") {
+                        // 点按确认删除(在途吞重点;失败/被闸滑回保行)
+                        if (!deleting) {
+                            deleting = true
+                            vm.deleteHist(entry.id) { ok, attempted ->
+                                deleting = false
+                                if (ok) {
+                                    Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    if (attempted) {
+                                        Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                                    }
+                                    val ds = dismissRef
+                                    if (ds != null) scope.launch { ds.reset() }
+                                }
+                            }
+                        }
+                    },
                 contentAlignment = Alignment.CenterEnd,
             ) {
                 VectorGlyph(
@@ -490,46 +491,67 @@ private fun HistRow(
                         is ClipKind.Files -> FilesBody(entry, ipc)
                         ClipKind.Image -> ImageBody(entry, ipc)
                     }
-                    // 行动动作钮(Task 6;PC HistoryPage icon-only 双钮同义,
-                    // 移动端胶囊词面):文字/位图行「复制」(文件行无——手机
-                    // 无文件剪贴板,spec §4 口径)+ 全行「设为最新」。在途
-                    // 全钮禁用(hub 单槽);成功收起展开+回顶(HistList 收口)
+                    // 行动动作钮(R6b 用户钦定:icon-only 右下,卡面同语言
+                    // ⧉复制/⤒置顶):文字/位图行「复制」(文件行无——手机无
+                    // 文件剪贴板,spec §4 口径)+ 全行「设为最新」。在途全钮
+                    // 禁用(hub 单槽);成功收起展开+回顶(HistList 收口)
                     Row(
                         Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         when (entry.kind) {
-                            is ClipKind.Text -> ClipPillButton(
+                            is ClipKind.Text -> ClipHistIconButton(
+                                glyph = AppIcons.actionCopy,
                                 label = "复制",
-                                filled = false,
                                 enabled = !actions.busy,
-                                modifier = Modifier.weight(1f),
-                                onClick = { actions.copyText(entry) },
-                            )
-                            ClipKind.Image -> ClipPillButton(
+                            ) { actions.copyText(entry) }
+                            ClipKind.Image -> ClipHistIconButton(
+                                glyph = AppIcons.actionCopy,
                                 label = "复制",
-                                filled = false,
                                 enabled = !actions.busy,
-                                modifier = Modifier.weight(1f),
-                                onClick = { actions.dispatch(entry, ClipButton.COPY_IMAGE) },
-                            )
+                            ) { actions.dispatch(entry, ClipButton.COPY_IMAGE) }
                             is ClipKind.Files -> Unit
                         }
-                        ClipPillButton(
+                        ClipHistIconButton(
+                            glyph = AppIcons.actionToTop,
                             label = "设为最新",
-                            filled = false,
                             enabled = !actions.busy,
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                onMakeNewest(entry) { ok ->
-                                    if (ok && expanded) onToggle(entry.id) // 收起展开(PC 同构)
-                                }
-                            },
-                        )
+                        ) {
+                            onMakeNewest(entry) { ok ->
+                                if (ok && expanded) onToggle(entry.id) // 收起展开(PC 同构)
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+/** 历史展开行 icon-only 动作钮(R6b:卡面 ClipIconButton 同形,30dp 圆角方)。 */
+@Composable
+private fun ClipHistIconButton(
+    glyph: ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(9.dp)
+    Box(
+        Modifier
+            .size(30.dp)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainer, shape)
+            .clickable(onClickLabel = label, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        VectorGlyph(
+            glyph,
+            15.dp,
+            if (enabled) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

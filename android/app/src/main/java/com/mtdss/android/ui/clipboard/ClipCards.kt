@@ -112,6 +112,10 @@ internal fun ClipCardFace(
     dotColor: Color,
     ipc: IpcClient,
     actions: ClipActionHub,
+    /** R6b:顶卡若非叠堆原始顶(j>0)可置顶(PC canMakeNewest 同构)。 */
+    canNewest: Boolean = false,
+    /** R6b#3:最新卡 G 方案 NEW 标识(点变 accent + NEW 跟随,PC 同)。 */
+    isNewest: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -120,7 +124,13 @@ internal fun ClipCardFace(
     ) {
         // 设备行:点色 + 名 + 相对时间(装载基准时刻,不逐帧抖动)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(DotSize).background(dotColor, CircleShape))
+            // R6b#3:G 方案——最新卡点变 accent 稍大 + NEW 跟随(PC 同形)
+            Box(
+                Modifier.size(DotSize).background(
+                    if (isNewest) MaterialTheme.colorScheme.primary else dotColor,
+                    CircleShape,
+                ),
+            )
             Spacer(Modifier.width(8.dp))
             Text(
                 deviceName,
@@ -131,6 +141,16 @@ internal fun ClipCardFace(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (isNewest) {
+                Text(
+                    "NEW",
+                    Modifier.padding(start = 6.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                )
+            }
             Text(
                 relTime(entry.lastCopiedMs, now),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -168,8 +188,8 @@ internal fun ClipCardFace(
             is ClipKind.Files -> FilesFace(ipc, entry, Modifier.weight(1f))
             ClipKind.Image -> ImageFace(ipc, entry.id, Modifier.weight(1f))
         }
-        // 主钮行(Task 6;可见可及面——顶卡点按 = 首钮快捷,不替代本行)
-        ClipButtonRow(entry, actions)
+        // 主钮行(R6b:置顶钮随 canNewest 入排,PC 同构)
+        ClipButtonRow(entry, actions, canNewest)
     }
 }
 
@@ -179,15 +199,26 @@ internal fun ClipCardFace(
  * ([ClipActionHub.busy])全钮禁用,新点按在收口处吞。
  */
 @Composable
-private fun ClipButtonRow(entry: ClipEntry, actions: ClipActionHub) {
-    // R6#4b 用户钦定:PC 同语言 icon-only 右下角(确定/复制=⧉ 复制形,
-    // 保存相册=照片库形,保存文件=下载形);词面留 a11y(onClickLabel)。
+private fun ClipButtonRow(entry: ClipEntry, actions: ClipActionHub, canNewest: Boolean = false) {
+    // R6#4b/R6b 用户钦定:PC 同语言 icon-only 右下角(确定/复制=⧉ 复制形,
+    // 保存相册=照片库形,保存文件=下载形)+ 非原始顶卡置顶钮(⤒);词面留
+    // a11y(onClickLabel)。
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.End),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ClipActions.mainButtons(entry.kind, canCopyImage = true).forEach { b ->
+        if (canNewest) {
+            ClipIconButton(
+                glyph = AppIcons.actionToTop,
+                label = "设为最新",
+                filled = false,
+                enabled = !actions.busy,
+                onClick = { actions.makeNewest(entry) {} },
+            )
+        }
+        val mains = ClipActions.mainButtons(entry.kind, canCopyImage = true)
+        mains.forEach { b ->
             ClipIconButton(
                 glyph = when (b) {
                     ClipButton.CONFIRM, ClipButton.COPY_IMAGE -> AppIcons.actionCopy
@@ -195,7 +226,7 @@ private fun ClipButtonRow(entry: ClipEntry, actions: ClipActionHub) {
                     ClipButton.SAVE_FILES -> AppIcons.actionDownload
                 },
                 label = b.label,
-                filled = b == ClipActions.mainButtons(entry.kind, canCopyImage = true).first(),
+                filled = b == mains.first(),
                 enabled = !actions.busy,
                 onClick = { actions.dispatch(entry, b) },
             )
