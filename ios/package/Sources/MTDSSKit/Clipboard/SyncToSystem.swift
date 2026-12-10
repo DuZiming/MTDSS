@@ -14,8 +14,7 @@
 ///   已入剪切板,点保存拉取」;
 /// - none:零动作(非前台;防御:文字条目 text 缺席/空白不写空板)。
 ///
-/// 三件套拆分(与 ForegroundCapture 同炉:纯面 macOS 宿主单测直驱,平台
-/// 面UIKit 守卫不编译):
+/// 三件套拆分(与 ForegroundCapture 同炉:纯面 macOS 宿主单测直驱):
 /// - ``SyncAction``:决策矩阵 + 词面单源(两枚 toast 文案常量随决策面走,
 ///   单测钉死,执行端透传不重拼);
 /// - ``WriteBackGate``:写回空转闸(android 终审修复波 Finding 2 同构)——
@@ -23,8 +22,13 @@
 ///   (无写/无 toast/无 echo 重挂,前台读回仍命中旧 echo 无自捕回环面);
 ///   ToastOnly 无写板记忆语义,同 id 照常提示。记忆只在成功写入时落
 ///   (noteWritten,失败不记 = 下一轮自然重试);reset = 登出链 + 开关翻关;
-/// - ``SyncWriteBack``:平台执行端(@MainActor——写板主线程亲和,控制器
-///   裁定;latest-wins 单 Job 取消,新事件取消旧在飞拉取只写最终最新)。
+/// - ``SyncWriteBack``:执行端(@MainActor——写板主线程亲和,控制器裁定;
+///   latest-wins 单 Task 取消,新事件取消旧在飞拉取只写最终最新;**取消收
+///   口闸**(T7 评审 Important #1):取消使各 await 的 try? 立得 nil 但执行
+///   继续,每个 await 之后、写板/toast/记档之前 Task.isCancelled 闸收口,
+///   败者零副作用——否则截断预览入板 + gate 记档毒化(胜者同 id 被误跳)
+///   + 伪降级 toast)。写板效果面注入(UIKit 缺省 = UIPasteboard;macOS
+///   宿主单测注入收口面,取消路径可测)。
 
 import Foundation
 import Observation
@@ -136,9 +140,7 @@ public final class WriteBackGate {
     }
 }
 
-// MARK: - 平台接线面(iOS;android SyncWriteBack 类同象)
-
-#if canImport(UIKit)
+// MARK: - 执行端(效果面注入;iOS 缺省 UIPasteboard,android SyncWriteBack 类同象)
 
 /**
  * 同步写回环(V4-2m iOS Task 7;spec §4 链路的 App 端执行端,app 级常驻,
@@ -149,10 +151,14 @@ public final class WriteBackGate {
  *
  * @MainActor 隔离:UIPasteboard 写板主线程亲和(控制器裁定),toast 态为
  * 观察面——事件回调/在飞拉取/写板/toast 全在主 actor 串行,门/缓存无数据
- * 竞争。**latest-wins**:突发多事件取消旧在飞拉取,只写最终最新(单 Job
- * 取消,控制器裁定);开关缓存 = clipSyncGet 读一次(run 起,IPC 未就绪
- * 失败留 nil,事件路径现读自愈)+ 设置面回填(``onSyncSetApplied(enabled:)``,
- * 「toggle 翻转即知」,不等下一轮事件现读)。
+ * 竞争。**latest-wins**:突发多事件取消旧在飞拉取,只写最终最新(单 Task
+ * 取消,控制器裁定);**取消收口(T7 评审 Important #1)**:被取消的败者
+ * 各 await 的 try? 立得 nil 但执行继续,故每个 await 之后、任何副作用
+ * (写板/toast/noteWritten/noteEcho)之前 ``Task/isCancelled`` 闸收口
+ * (``pullAndWrite()`` 内逐闸);开关缓存 = clipSyncGet 读一次(run 起,
+ * IPC 未就绪失败留 nil,事件路径现读自愈)+ 设置面回填
+ * (``onSyncSetApplied(enabled:)``,「toggle 翻转即知」,不等下一轮事件
+ * 现读)。
  */
 @MainActor
 @Observable
@@ -190,14 +196,40 @@ public final class SyncWriteBack {
     /// 前台旗缝(ForegroundCapture.isForeground;决策入参)。
     private let foreground: () -> Bool
 
+    /// 文字写板效果缝(UIKit 缺省 = UIPasteboard.general.string;宿主单测
+    /// 注入收口面断言零副作用)。
+    private let writeText: (String) -> Void
+
+    /// 位图写板效果缝(解码+写入一体;UIKit 缺省 = UIImage(data:) 解码
+    /// (破损字节拒写——粘出端白图不如写前失败,android 破损校验同裁)+
+    /// UIPasteboard.general.image,返回 false = 降级 toast 口径;宿主单测
+    /// 注入收口面)。
+    private let writeImage: (Data) -> Bool
+
     public init(
         ipc: @escaping () -> IpcClient?,
         loggedIn: @escaping () -> Bool,
         foreground: @escaping () -> Bool,
+        writeText: ((String) -> Void)? = nil,
+        writeImage: ((Data) -> Bool)? = nil,
     ) {
         self.ipc = ipc
         self.loggedIn = loggedIn
         self.foreground = foreground
+        #if canImport(UIKit)
+        self.writeText = writeText ?? { text in
+            UIPasteboard.general.string = text // Main actor 直发(控制器裁定)
+        }
+        self.writeImage = writeImage ?? { data in
+            guard let image = UIImage(data: data) else { return false }
+            UIPasteboard.general.image = image
+            return true
+        }
+        #else
+        // macOS 形态仅为宿主单测存在:效果面缺省空收口(用例恒注入真收口)
+        self.writeText = writeText ?? { _ in }
+        self.writeImage = writeImage ?? { _ in false }
+        #endif
     }
 
     /**
@@ -256,22 +288,32 @@ public final class SyncWriteBack {
     }
 
     /**
-     * 双闸 → 拉最新 → 决策 → 执行(全静默降级,零异常外泄;取消 = 良性
-     * 收口——latest-wins 的败者尸身,try? 吞 CancellationError 即返)。
-     * 在飞闸由当期 Job 持有者独写:旧 Job 被取消后不再触碰门/缓存(各
-     * await 点 try? 失败即走 nil 路径静默返回),无交错写面。
+     * 双闸 → 拉最新 → 决策 → 执行(全静默降级,零异常外泄;internal =
+     * 宿主单测直驱缝,事件路径经 ``onClipboardChanged()`` 间接)。
+     *
+     * **取消收口(latest-wins 败者尸身,T7 评审 Important #1)**:取消使
+     * 各 await 的 try? 立得 nil 但**执行继续**——每个 await 之后、任何副
+     * 作用(写板/toast/noteWritten/noteEcho)之前 ``Task/isCancelled`` 闸
+     * 收口,败者零副作用:
+     * - 文本臂:clipGet 取消 → 若续走则回退**截断预览**写板 + gate 记档
+     *   (胜者同 id 被 shouldSkip 误跳,板恒留 4KiB 预览违「复制必须全量」;
+     *   echo 环持全文 id 而板持预览 → 前台读板把预览当新条目收进,垃圾重卡);
+     * - 图像臂:clipThumb 取消 → 若续走则 jpeg nil 落降级口径,**伪「图片
+     *   已同步」toast**。
      */
-    private func pullAndWrite() async {
+    func pullAndWrite() async {
         guard loggedIn(), let client = ipc() else { return }
         if syncEnabledCache == nil {
             syncEnabledCache = try? await RpcGuard.withTimeout(seconds: Self.callTimeout) { [client] in
                 try await client.clipSyncGet()
             }
         }
+        guard !Task.isCancelled else { return } // 取消收口:缓存读后(败者不续走)
         guard syncEnabledCache == true else { return }
         let page = try? await RpcGuard.withTimeout(seconds: Self.callTimeout) { [client] in
             try await client.clipList(tab: "current", filter: "all", q: "", offset: 0, limit: 1)
         }
+        guard !Task.isCancelled else { return } // 取消收口:current 首条拉取后
         guard let entry = page?.entries.first else { return }
         let action = SyncAction.apply(entry: entry, foreground: foreground(), canCopyImage: Self.canCopyImage)
         switch action {
@@ -290,8 +332,11 @@ public final class SyncWriteBack {
                     text = full
                 }
             }
+            // 取消收口(文本臂):败者不写板/不记档/不挂 echo——防「截断
+            // 预览入板 + gate 记档毒化胜者误跳 + echo 板面错位垃圾重卡」
+            guard !Task.isCancelled else { return }
             guard !text.isEmpty else { return }
-            UIPasteboard.general.string = text // Main actor 直发(控制器裁定)
+            writeText(text)
             gate.noteWritten(id: entry.id) // 空转闸记档(下一轮同 id 跳过)
             CaptureGate.noteEcho(entry.id) // echo 抑制(spec §3,防自捕回环)
         case .writeImage:
@@ -300,12 +345,13 @@ public final class SyncWriteBack {
             let jpeg = try? await RpcGuard.withTimeout(seconds: Self.callTimeout) { [client] in
                 try await client.clipThumb(id: entry.id, index: 0)
             }
-            guard let jpeg, let image = UIImage(data: jpeg) else {
+            // 取消收口(图像臂):败者不写板/不记档/**不弹伪降级 toast**
+            guard !Task.isCancelled else { return }
+            guard let jpeg, writeImage(jpeg) else {
                 // 尽力降级:条目已在册不重试风暴,toast 指路相册(android 同裁)
                 toast = SyncAction.toastImageDegraded
                 return
             }
-            UIPasteboard.general.image = image
             gate.noteWritten(id: entry.id)
             CaptureGate.noteEcho(entry.id)
         case .toastOnly(_, let message):
@@ -317,5 +363,3 @@ public final class SyncWriteBack {
         }
     }
 }
-
-#endif

@@ -8,8 +8,11 @@ import MTDSSKit
 /// 文件恒 toast 指路;两枚 toast 词面常量 android 同字单测钉死(执行端
 /// 透传不重拼)。``WriteBackGate`` 空转闸——同 id 重复「写」事件静默跳过
 /// (无写/toast/echo 重挂),ToastOnly/none 不受闸,记忆只落成功写入,
-/// reset 清会话记忆。SyncWriteBack 平台面(UIPasteboard/事件流)不属
-/// macOS 宿主可测面,决策已被矩阵钉死(android SyncWriteBack 类同口径)。
+/// reset 清会话记忆。``SyncWriteBack`` 执行端经**效果缝注入**(写板/收口
+/// 面)宿主可测:取消收口两用例(评审 Important #1)以伪 daemon 慢回铸
+/// 「RPC 已回/在飞、Task 已取消」的败者窗,断言零副作用(不写板/不记档/
+/// 不挂 echo/不弹伪降级 toast)+ 赢家重跑正常入板。事件流面(run)仍不属
+/// 宿主面,决策已被矩阵钉死。
 final class SyncToSystemTests: XCTestCase {
 
     /// 条目样本构造(决策面只消费 id/kind/text/textTruncated,余字段占位)。
@@ -144,5 +147,148 @@ final class SyncToSystemTests: XCTestCase {
         XCTAssertTrue(gate.shouldSkip(id: "t1", action: .writeText(text: "x")))
         gate.reset()
         XCTAssertFalse(gate.shouldSkip(id: "t1", action: .writeText(text: "x")))
+    }
+
+    // ── 取消收口(T7 评审 Important #1;效果缝注入,伪 daemon 慢回铸取消窗)──
+
+    /// 文本臂取消收口:latest-wins 败者(clipGet 在飞时被取消)不写板/不
+    /// 记档/不挂 echo——防「clipGet 取消 → try? nil 续走 → **截断预览**写板
+    /// + gate 记档毒化(胜者同 id 被 shouldSkip 误跳,板恒留 4KiB 预览)+
+    /// echo 环持全文 id 而板持预览 → 前台读板垃圾重卡」。未取消的赢家随后
+    /// 跑同条目仍全文入板(修复不误伤正常路径;gate 记档行为面由空转闸
+    /// 用例覆盖)。
+    @MainActor
+    func testCancelledLoserTextArmWritesNothingThenWinnerWritesFullText() async throws {
+        let entryId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let fake = FakeDaemon()
+        fake.onLine = { conn, line in
+            guard let req = try? JSONParser.parse(String(decoding: line, as: UTF8.self)),
+                  case .object(let obj) = req,
+                  case .number(let raw)? = obj["id"], let id = UInt64(raw),
+                  case .string(let method)? = obj["method"] else { return }
+
+            func reply(_ payload: JSONValue) {
+                let frame = JSONValue.object(["id": .uint(id), "result": payload])
+                conn.sendLine(Data((frame.canonical + "\n").utf8))
+            }
+            switch method {
+            case "clipboard.list":
+                // 唯一条目 = 截断文字(评审场景原型:list 页 4KiB 预览帽)
+                reply(.object([
+                    "entries": .array([.object([
+                        "chars": .int(5005),
+                        "files": .array([]),
+                        "id": .string(entryId),
+                        "kind": .string("text"),
+                        "last_copied_ms": .int(1),
+                        "last_device": .string("d"),
+                        "origin_device": .string("d"),
+                        "text": .string("预览帽内样本"),
+                        "text_truncated": .bool(true),
+                        "thumbs_n": .int(0),
+                        "total_size": .int(5013),
+                    ])]),
+                    "total": .int(1),
+                ]))
+            case "clipboard.get":
+                // 全文慢回 300ms:败者的取消落在在飞窗口(100ms 处取消)
+                Thread.sleep(forTimeInterval: 0.3)
+                reply(.object(["text": .string("全文完整内容")]))
+            default:
+                reply(.object([:]))
+            }
+        }
+        let client = IpcClient(endpoint: fake)
+        try await client.connect()
+        var written: [String] = []
+        let back = SyncWriteBack(
+            ipc: { client },
+            loggedIn: { true },
+            foreground: { true },
+            writeText: { written.append($0) },
+            writeImage: { _ in true },
+        )
+        back.onSyncSetApplied(enabled: true) // 开关缓存就位(免 clipSyncGet await,直奔管线)
+
+        // 败者:clipList 已回、clipGet 在飞时取消(100ms < 慢回 300ms)
+        let loser = Task { await back.pullAndWrite() }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        loser.cancel()
+        await loser.value
+        XCTAssertTrue(written.isEmpty, "败者不写板(不落截断预览)")
+        XCTAssertNil(back.toast)
+        XCTAssertFalse(CaptureGate.echoIds().contains(entryId), "败者不挂 echo")
+
+        // 赢家(未取消)同条目:全文入板 + echo 挂上
+        await back.pullAndWrite()
+        XCTAssertEqual(written, ["全文完整内容"], "复制必须全量:全文入板非预览")
+        XCTAssertTrue(CaptureGate.echoIds().contains(entryId))
+        await client.close()
+    }
+
+    /// 图像臂取消收口:败者(clipThumb 在飞时被取消)不写板/不记档/**不弹
+    /// 伪降级 toast**(评审:jpeg nil 续走 = 伪「图片已同步,可保存到相册」);
+    /// 赢家正常入板。
+    @MainActor
+    func testCancelledLoserImageArmNoSpuriousDegradedToast() async throws {
+        let entryId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let fake = FakeDaemon()
+        fake.onLine = { conn, line in
+            guard let req = try? JSONParser.parse(String(decoding: line, as: UTF8.self)),
+                  case .object(let obj) = req,
+                  case .number(let raw)? = obj["id"], let id = UInt64(raw),
+                  case .string(let method)? = obj["method"] else { return }
+
+            func reply(_ payload: JSONValue) {
+                let frame = JSONValue.object(["id": .uint(id), "result": payload])
+                conn.sendLine(Data((frame.canonical + "\n").utf8))
+            }
+            switch method {
+            case "clipboard.list":
+                reply(.object([
+                    "entries": .array([.object([
+                        "chars": .int(0),
+                        "files": .array([]),
+                        "id": .string(entryId),
+                        "kind": .string("image"),
+                        "last_copied_ms": .int(2),
+                        "last_device": .string("d"),
+                        "origin_device": .string("d"),
+                        "text": .string(""),
+                        "thumbs_n": .int(1),
+                        "total_size": .int(4),
+                    ])]),
+                    "total": .int(1),
+                ]))
+            case "clipboard.thumb":
+                Thread.sleep(forTimeInterval: 0.3) // 取消窗同文本臂
+                reply(.object(["jpeg_b64": .string("AQI=")]))
+            default:
+                reply(.object([:]))
+            }
+        }
+        let client = IpcClient(endpoint: fake)
+        try await client.connect()
+        var images: [Data] = []
+        let back = SyncWriteBack(
+            ipc: { client },
+            loggedIn: { true },
+            foreground: { true },
+            writeImage: { images.append($0); return true },
+        )
+        back.onSyncSetApplied(enabled: true)
+
+        let loser = Task { await back.pullAndWrite() }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        loser.cancel()
+        await loser.value
+        XCTAssertTrue(images.isEmpty, "败者不写板")
+        XCTAssertNil(back.toast, "败者不弹伪降级 toast")
+        XCTAssertFalse(CaptureGate.echoIds().contains(entryId))
+
+        await back.pullAndWrite()
+        XCTAssertEqual(images, [Data([0x01, 0x02])], "赢家 jpeg 原样入板")
+        XCTAssertTrue(CaptureGate.echoIds().contains(entryId))
+        await client.close()
     }
 }
