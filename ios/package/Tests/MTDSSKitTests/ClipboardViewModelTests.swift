@@ -118,9 +118,9 @@ final class ClipboardViewModelTests: XCTestCase {
     /// 已收 clipboard.list 帧中 tab=history 的请求 params(tab 过滤)。
     private nonisolated static func histListParams(_ frames: [JSONValue]) -> [JSONValue] {
         frames.compactMap { f in
-            guard f["method"] == .string("clipboard.list"),
-                case .object(let p)? = f["params"],
-                case .string(let t)? = p["tab"], t == "history" else { return nil }
+            guard f["method"] == .string("clipboard.list") else { return nil }
+            guard case .object(let p)? = f["params"] else { return nil }
+            guard case .string(let t)? = p["tab"], t == "history" else { return nil }
             return .object(p)
         }
     }
@@ -128,10 +128,10 @@ final class ClipboardViewModelTests: XCTestCase {
     /// 已收 clipboard.list 帧中 tab=history 的 offset 序列(续载游标断言)。
     private nonisolated static func histOffsets(_ frames: [JSONValue]) -> [Int64] {
         frames.compactMap { f in
-            guard f["method"] == .string("clipboard.list"),
-                case .object(let p)? = f["params"],
-                case .string(let t)? = p["tab"], t == "history",
-                case .int(let o)? = p["offset"] else { return nil }
+            guard f["method"] == .string("clipboard.list") else { return nil }
+            guard case .object(let p)? = f["params"] else { return nil }
+            guard case .string(let t)? = p["tab"], t == "history" else { return nil }
+            guard case .int(let o)? = p["offset"] else { return nil }
             return o
         }
     }
@@ -554,7 +554,7 @@ final class ClipboardViewModelTests: XCTestCase {
         XCTAssertEqual(vm.histTotal, 1)
         // q 随请求下发(首拉 q 空,去抖后 q=样)
         let qSeen = Self.histListParams(box.frames).compactMap { p -> String? in
-            guard case .object(let o)? = p, case .string(let q)? = o["q"] else { return nil }
+            guard case .object(let o) = p, case .string(let q)? = o["q"] else { return nil }
             return q
         }
         XCTAssertEqual(qSeen, ["", "样"])
