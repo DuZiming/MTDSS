@@ -1223,15 +1223,17 @@ async fn send_round(ctx: &SendCtx<'_>) -> Result<transfer::SendReport, transfer:
     // 面 Dead{sid} 帧到达,select 归 Network → retryable()=true → 空耗
     // 一轮重试(quota_kill_terminal 两连红:「共尝试 2 轮」)。传输臂网络
     // 错时按两路补死因:select 已捕获的(双臂齐备子形态)优先;否则
-    // 250ms 有界宽限扫描广播缓冲(竞速子形态二:数据面错先达、死因帧
-    // 随后落盘)。命中按 relay_dead_err 收束——quota/disabled 终局,
+    // 1s 有界宽限扫描广播缓冲(竞速子形态二:数据面错先达、死因帧
+    // 随后落盘;250ms 在 2026-12-11 极慢跑机上仍漏——Dead 帧跨信道
+    // 迟滞可超 250ms,纯错误路径有界 1s 不伤成功路径)。命中按
+    // relay_dead_err 收束——quota/disabled 终局,
     // idle/空良性死因仍 Network 可重试不放大;窗尽无 Dead = 真网络错,
     // 原错误原样上报不另造。dead_watch 臂(Dead 先达的正常序)不受影响。
     if matches!(r, Err(transfer::SendError::Network(_))) {
         if dead_reason.is_none() {
             if let Some(sid) = relay_sid {
                 dead_reason =
-                    fallback::wait_relay_dead_grace(&mut relay_rx, sid, Duration::from_millis(250))
+                    fallback::wait_relay_dead_grace(&mut relay_rx, sid, Duration::from_millis(1000))
                         .await;
             }
         }
