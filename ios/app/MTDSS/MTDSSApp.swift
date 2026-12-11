@@ -52,6 +52,8 @@ struct MTDSSApp: App {
     @State private var model = AppModel()
     /// 剪切板页开合(V4-2m T3;球工具回调置位,返回 = dismiss)。
     @State private var clipboardOpen = false
+    /// 悬浮球菜单单源(R2#4):壳级球与封面内球共用,防两处字面漂移。
+    private static let ballMenu = [ToolSpec(key: "clipboard", icon: "doc.on.doc", label: "剪切板")]
 
     var body: some Scene {
         WindowGroup {
@@ -74,7 +76,7 @@ struct MTDSSApp: App {
                 .overlay {
                     if model.session.loggedIn == true {
                         FloatingToolBall(
-                            menu: [ToolSpec(key: "clipboard", icon: "doc.on.doc", label: "剪切板")],
+                            menu: Self.ballMenu,
                             onTool: { spec in
                                 if spec.key == "clipboard" {
                                     clipboardOpen = true
@@ -92,6 +94,28 @@ struct MTDSSApp: App {
                 .fullScreenCover(isPresented: $clipboardOpen) {
                     ClipboardView()
                         .environment(model)
+                        // 封面内悬浮球(R2#4):fullScreenCover 恒在 app 级
+                        // overlay 之上,壳级球被整面盖住 = 页内无球(android
+                        // 平价:球在一切屏之上)。页内同规格补挂一份——菜单
+                        // 同源(Self.ballMenu);球位/显隐 @AppStorage 档全局
+                        // 单键天然共享,泊位与壳级球一致;封面闭 = 本实例随
+                        // 内容拆除,壳级球接回,无双球(封面开时壳级球在盖
+                        // 下不可见,亦无双球)。菜单环坐 scrim、任意点收菜单,
+                        // 与壳级同语义,不与页面手势相争。路由:唯一工具
+                        // "clipboard" 已在本页 = 点按仅收菜单(不关页);未来
+                        // 其余工具先收封面回壳再由壳侧路由。
+                        .overlay {
+                            if model.session.loggedIn == true {
+                                FloatingToolBall(
+                                    menu: Self.ballMenu,
+                                    onTool: { spec in
+                                        if spec.key != "clipboard" {
+                                            clipboardOpen = false
+                                        }
+                                    }
+                                )
+                            }
+                        }
                 }
                 #if DEBUG
                 .task {

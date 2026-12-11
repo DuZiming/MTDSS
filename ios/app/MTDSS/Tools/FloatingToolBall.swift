@@ -148,6 +148,12 @@ struct FloatingToolBall: View {
     /// 点按判别阈值(pt 位移;Compose touch slop 同位)。
     private static let tapSlop: CGFloat = 10
 
+    /// 拖动测量坐标系名(R2#5):钉在外层 ZStack(固定容器)上,手势以此
+    /// 空间测量 translation——球自身 offset 平移不带动该空间,自反馈回路
+    /// 断根(.local 空间随球动 = 球追自己,实测半程跟手 + 分裂闪烁;
+    /// R1「不跟手」同病根,aca0e18 offset 化只改了可见性未除病)。
+    private static let hostSpace = "ballHost"
+
     var body: some View {
         if ballEnabled {
             GeometryReader { proxy in
@@ -198,6 +204,12 @@ struct FloatingToolBall: View {
                     .accessibilityAddTraits(.isButton)
             }
         }
+        // R2#5:坐标空间钉固定容器(球拖动手势以此命名空间测量,见
+        // ``FloatingToolBall/dragGesture(in:)``——默认 .local 空间随球每帧
+        // 平移,translation 自反馈 = 半程跟手 + 分裂闪烁)。空间原点 =
+        // ZStack topLeading = 容器 (0,0),与 ``center`` 同系同原点,锚点 +
+        // translation 恒一致;空间尺寸随菜单开合变化不影响平移量测量。
+        .coordinateSpace(name: FloatingToolBall.hostSpace)
         // 菜单出入场(android 进 180ms scale 0.6→1 + fade;出同面收敛单
         // 时长——见文件头偏差记录)
         .animation(.easeOut(duration: 0.18), value: menuOpen)
@@ -226,8 +238,15 @@ struct FloatingToolBall: View {
     /// 拖/点合一手势(android detectDragGestures + detectTapGestures 双检
     /// 合并——见文件头偏差记录):位移 < slop 判点按开菜单;否则松手吸边
     /// + 钳制 + 落档(android dragEnd 同序)。
+    /// 坐标空间 = ``FloatingToolBall/hostSpace``(R2#5 钉固定容器):默认
+    /// .local 空间锚在球视图自身,球随 offset 每帧平移即测量原点随之平移
+    /// →「手指动 d,球挪 d,下一帧测得 d-Δ」的自反馈——实测球以约半速
+    /// 追手 + 逐帧抖动呈分裂闪烁。钉在固定容器后 translation = 手指真实
+    /// 位移,``center``(同系同原点)锚点 + translation 直读一致;
+    /// onEnded 同一语义面(slop 判距/吸边钳制均消费 translation/center,
+    /// 随空间修正一并归真,别无改动)。
     private func dragGesture(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 0)
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.hostSpace))
             .onChanged { value in
                 let anchor: CGPoint
                 if let a = dragAnchor {
