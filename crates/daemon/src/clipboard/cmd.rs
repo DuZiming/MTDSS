@@ -1,0 +1,124 @@
+//! 剪切板命令通道缝与变更事件(V4-2 T7;R1 重裁定收口)。
+//!
+//! [`ClipCmd`] 是 daemon 侧 api/autosync 面与 clipwin(Windows 消息窗)
+//! 之间的桥:写系统剪切板(文字/文件延迟渲染壳;确认→R1 拆分为 copy 臂
+//! 与 autosync 引擎自动写,同一缝)、自动捕获开关沿([`Listen`])。通道
+//! 在 `DaemonState` 构造期开好(容量 [`CLIP_CMD_CAP`]),Sender 常驻
+//! state,Receiver 收在单槽里由 clipwin::start 经 `state.clip_cmd_take()`
+//! **恰一次**领走(单槽 `Mutex<Option<_>>`,第二次 take 即 None——多窗/
+//! 重启窗 claim 幂等面)。无 clipwin 在场时 Sender 侧 best-effort
+//! (`try_send`):命令在通道里缓冲满即弃,debug 留痕不报错——命令面
+//! 全部无害空转。
+//!
+//! [`emit_changed`] 是 `event.clipboard_changed` 的唯一发射点(serve push
+//! 臂与本波 api 臂共用;同帧形 `{ids:[…]}`),UI 据此刷新剪切板列表。
+//!
+//! **R1 摘除注**:`CaptureNow` 变体(手动导入 = 读现行系统剪切板入条)
+//! 随 clipboard.import RPC 臂一并退役(R1 §4.2 裁定:OFF 模式导入钮
+//! 摘除;捕获面只剩 WM_CLIPBOARDUPDATE 自动捕获一臂)。
+
+use mtdss_ipc::EventFrame;
+use std::sync::Arc;
+
+use crate::clipboard::{ClipEntry, ClipboardStore};
+use crate::state::DaemonState;
+
+/// 通道容量:写/开关都是人手速事件,32 深度远超背压需要;满即弃
+/// (try_send 失败 debug 留痕),clipwin 滞塞不回压 IPC 面。
+pub(crate) const CLIP_CMD_CAP: usize = 32;
+
+/// 变更事件方法名(serve.rs T5 命名沿用;UI 据此刷新)。
+pub(crate) const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
+
+/// daemon → clipwin 命令(clipwin::start 泵线程消费):
+/// - `SetText`:写系统剪切板文字(防回声 seq 由 clipwin 记)——消费面 =
+///   clipboard.copy 臂(手动复制)与 autosync 引擎自动写(R1 拆分);
+/// - `SetDeferredFiles`:挂延迟渲染壳(CF_HDROP owner,WM_RENDERFORMAT
+///   时按 render plan 拉取)——消费面同上(文件条目臂);
+/// - `Listen`:自动捕获开关沿(开 = 挂 WM_CLIPBOARDUPDATE 监听,关 = 摘;
+///   clipboard.capture_set RPC 与托盘「自动接收剪切板内容」两处发)。
+///
+/// **窄豁免注**:载荷字段(SetText 文本/SetDeferredFiles id/Listen 沿)
+/// 消费面全在 clipwin 泵(`#[cfg(windows)]`),非 Windows 构建无读取点
+/// ——枚举级豁免保留(发送面跨平台)。
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum ClipCmd {
+    SetText(String),
+    SetDeferredFiles { entry_id: String },
+    /// R4d:Synshu 内部 Ctrl=C 直接挂壳(不创建 store 条目——用户钦定
+    /// Synshu 复制不进超级剪切板;文件信息直存 pending 槽,渲染/传输
+    /// 窗口从槽取料不经 store)。R4i:载荷 paths → files(远端臂要存
+    /// direct claim 供传输窗口 claim 面取文件名/大小;本机写臂只用
+    /// path,size 忽略)。
+    ArmShellDirect { device: String, files: Vec<ClipShellFile> },
+    Listen { on: bool },
+    /// R4i 多次粘贴回写:粘贴传输 done 后,窗口经 clipboard.paste_complete
+    /// 交回落盘文件表,泵臂**恰配在场 pending 壳**(Entry/Direct 同 id 域)
+    /// 才直写真实本地 HDROP 并清壳——传输期间用户复制了别的内容(壳已被
+    /// 翻动/清除)则跳过,不覆写用户现行剪贴板。
+    PasteBack { expected_id: String, files: Vec<ClipShellFile> },
+    /// R5 位图条目写回:CF_DIB 原始字节零转换落板(copy 臂与自动同步
+    /// 共用;消费面 = clipwin 泵 write_dib_to_clipboard)。
+    SetImage(Vec<u8>),
+}
+
+/// 直接挂壳的文件描述(R4i):`path` = origin 设备上的绝对路径;
+/// `name`/`size` = 传输窗口 claim 面(文件清单渲染/重名预扫)的原料。
+/// 本机写臂只消费 path;is_dir 不入面(paste 写臂 is_file 过滤 = R4e
+/// 既有语义,目录不进 HDROP)。
+#[derive(Debug, Clone)]
+pub(crate) struct ClipShellFile {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    /// R4m 图标统一面:UI 侧 FsEntry 有 is_dir,携入供弹窗行渲染文件夹
+    /// 图标(与主页面平铺同语义)。
+    pub is_dir: bool,
+}
+
+/// 远端直接壳的 claim 载荷(R4i):DaemonState 单槽持有,传输窗口经
+/// clipboard.transfer_claim/transfer_start 以 id 取料(direct 形态,
+/// 不经 store;字段语义同条目面)。
+#[derive(Debug, Clone)]
+pub(crate) struct ClipDirectClaim {
+    pub id: String,
+    pub device: String,
+    pub files: Vec<ClipShellFile>,
+}
+
+/// 条目 → 写系统剪切板命令(R1 装配单点,按 kind:文字
+/// [`ClipCmd::SetText`] / 文件 [`ClipCmd::SetDeferredFiles`] 延迟渲染壳 /
+/// 位图 [`ClipCmd::SetImage`])。clipboard.copy 臂与 autosync 引擎共用
+/// ——同一写入口,防回声表自动覆盖两面的回声(clipwin.rs 防回声节)。
+/// **None = 位图臂 DIB blob 缺失**(终审修:DIB 载荷住 blob,悬空/落败
+/// 不可写回)——调用方静默跳过本写(写空 DIB 无意义,也不得覆写用户现
+/// 行板);文字/文件臂恒 Some。
+pub(crate) fn write_cmd_for(store: &ClipboardStore, entry: &ClipEntry) -> Option<ClipCmd> {
+    if entry.is_files {
+        Some(ClipCmd::SetDeferredFiles {
+            entry_id: entry.id.clone(),
+        })
+    } else if entry.is_image {
+        // R5:位图条目 = DIB 原样写回(零转换保真);字节住 blob 现读。
+        match store.entry_dib_bytes(entry) {
+            Some(dib) if !dib.is_empty() => Some(ClipCmd::SetImage(dib)),
+            _ => {
+                tracing::warn!(id = %entry.id, "位图条目 DIB blob 缺失,写回跳过");
+                None
+            }
+        }
+    } else {
+        Some(ClipCmd::SetText(entry.text.clone()))
+    }
+}
+
+/// 广播剪切板变更事件(唯一发射点;发送败 = 无订阅者,不拦调用方)。
+/// `ids` = 本次变更的条目/墓碑 id 集(条目与墓碑同 id 域,UI 全量刷新
+/// 剪切板列表足够)。
+pub(crate) fn emit_changed(state: &Arc<DaemonState>, ids: &[String]) {
+    let _ = state.events().send(EventFrame {
+        method: EV_CLIPBOARD_CHANGED.into(),
+        params: serde_json::json!({ "ids": ids }),
+    });
+}

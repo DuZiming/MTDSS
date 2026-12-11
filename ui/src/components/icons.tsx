@@ -129,6 +129,29 @@ export function IcDelete({ size }: { size?: number }) {
   );
 }
 
+/// 剪切板形(超级剪切板操作栏入口,V4-2 R2):板身+顶部夹片+内容两行,
+/// 线性族同款 1.4 描边——与 IcPaste(粘贴)同屏区分(操作栏两钮相邻)。
+export function IcClip({ size }: { size?: number }) {
+  return (
+    <Icon size={size}>
+      <rect x="3.5" y="3" width="9" height="11" rx="1.2" />
+      <path d="M6.3 3v-.6a1 1 0 0 1 1-1h1.4a1 1 0 0 1 1 1V3" />
+      <path d="M6 7.5h4M6 10h2.5" />
+    </Icon>
+  );
+}
+
+/// 置顶(设为最新动作,V4-2 R2):顶栏线+上行箭头(arrow-to-top 语义
+/// =提到最新),线性族同款描边。
+export function IcToTop({ size }: { size?: number }) {
+  return (
+    <Icon size={size}>
+      <path d="M3.2 2.5h9.6" />
+      <path d="M8 13.5V5.8M4.9 8.9 8 5.8l3.1 3.1" />
+    </Icon>
+  );
+}
+
 /* ---- 菜单 -------------------------------------------------------- */
 
 export function IcSort({ size }: { size?: number }) {

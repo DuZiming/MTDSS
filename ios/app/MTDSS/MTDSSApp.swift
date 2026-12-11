@@ -50,6 +50,10 @@ final class NetworkChangeBridge {
 struct MTDSSApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var model = AppModel()
+    /// 剪切板页开合(V4-2m T3;球工具回调置位,返回 = dismiss)。
+    @State private var clipboardOpen = false
+    /// 悬浮球菜单单源(R2#4):壳级球与封面内球共用,防两处字面漂移。
+    private static let ballMenu = [ToolSpec(key: "clipboard", icon: "doc.on.doc", label: "剪切板")]
 
     var body: some Scene {
         WindowGroup {
@@ -60,6 +64,69 @@ struct MTDSSApp: App {
                 .environment(model.account)
                 .environment(model.trusted)
                 .task { await model.bootEngine() }
+                // 冷启补读(V4-2m T6):scenePhase 初值 .active 不触发
+                // onChange(只报变化),首启前台读一次 = android 冷启
+                // onResume 同象;门内闸现查,引擎未就绪静默跳过。
+                .task { model.foregroundCapture.onEnterForeground() }
+                // 悬浮球工具入口(V4-2m T2,android AppTabView 同位 z 序顶层):
+                // 登录后壳级叠加(全 tab 覆盖但 app 级,非系统层窗);显隐 =
+                // 登录门 + FloatingToolBall 内 @AppStorage 档(tools_ball_enabled,
+                // T7 设置面接线,缺省开)。菜单首枚「剪切板」(key "clipboard"
+                // 逐字 = 导航契约;开合态 clipboardOpen → 全屏覆盖面,T3)。
+                .overlay {
+                    if model.session.loggedIn == true {
+                        FloatingToolBall(
+                            menu: Self.ballMenu,
+                            onTool: { spec in
+                                if spec.key == "clipboard" {
+                                    clipboardOpen = true
+                                }
+                            }
+                        )
+                    }
+                }
+                // 剪切板页(V4-2m T3):全屏覆盖面(非导航推入,控制器裁定);
+                // 返回 = dismiss,页内数据面归 ClipboardScreen/VM。
+                // 封面内显式重注 AppModel(iOS 26 sim 实测:主链 .environment
+                // 不透入 fullScreenCover 内容——Environment+Objects fatal
+                // 「No Observable object of type AppModel found」;同源单实例
+                // 重注,非复制面)。
+                .fullScreenCover(isPresented: $clipboardOpen) {
+                    ClipboardView()
+                        .environment(model)
+                        // 封面内悬浮球(R2#4):fullScreenCover 恒在 app 级
+                        // overlay 之上,壳级球被整面盖住 = 页内无球(android
+                        // 平价:球在一切屏之上)。页内同规格补挂一份——菜单
+                        // 同源(Self.ballMenu);球位/显隐 @AppStorage 档全局
+                        // 单键天然共享,泊位与壳级球一致;封面闭 = 本实例随
+                        // 内容拆除,壳级球接回,无双球(封面开时壳级球在盖
+                        // 下不可见,亦无双球)。菜单环坐 scrim、任意点收菜单,
+                        // 与壳级同语义,不与页面手势相争。路由:唯一工具
+                        // "clipboard" 已在本页 = 点按仅收菜单(不关页);未来
+                        // 其余工具先收封面回壳再由壳侧路由。
+                        .overlay {
+                            if model.session.loggedIn == true {
+                                FloatingToolBall(
+                                    menu: Self.ballMenu,
+                                    onTool: { spec in
+                                        if spec.key != "clipboard" {
+                                            clipboardOpen = false
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                }
+                #if DEBUG
+                .task {
+                    // MTDSS_DEBUG_CLIP=1:冒烟/截图钩子——启动即开剪切板页
+                    // (sim 无触点驱动;登录门照走:未登录封面落 repo 门占位,
+                    // sim 冒烟经 smoke-login 预置登录态。真机/产线不编译,特此报备)
+                    if ProcessInfo.processInfo.environment["MTDSS_DEBUG_CLIP"] == "1" {
+                        clipboardOpen = true
+                    }
+                }
+                #endif
                 // 传输进行中亮屏(spec §5.5;Android KEEP_SCREEN_ON 同象);
                 // field r25 移动端 #1:App 前台恒不熄屏(用户裁定,预览/传
                 // 输长时面不锁屏;退后台系统自管复位)。
@@ -70,6 +137,13 @@ struct MTDSSApp: App {
                     UIApplication.shared.isIdleTimerDisabled = phase == .active
                     if phase == .active {
                         Task { await model.realignOnActive() }
+                        // 前台捕获(V4-2m T6):.active 边沿读一次系统剪切板
+                        // (+800ms R6j 焦点重试;双闸在门内现查,未登录/未
+                        // 开闸零 RPC)+ 置前台旗(Task 7 同步写回消费)
+                        model.foregroundCapture.onEnterForeground()
+                    } else {
+                        // inactive/background:清前台旗(读侧零动作)
+                        model.foregroundCapture.onExitForeground()
                     }
                 }
         }
@@ -126,6 +200,23 @@ final class AppModel {
     /// 拉取在 ``refreshStatus``,data_changed 增量在 ``runFavoritesWatcher``
     /// (T15 接线;store 本体不持会话概念)。
     let favorites = FavoritesStore()
+    /// 前台文字捕获(V4-2m T6):scenePhase .active 读一次 UIPasteboard
+    /// (双闸 loggedIn+captureEnabled + echo/lastId 门,android
+    /// ForegroundCapture 同象);旗面 isForeground 与 reset 供 Task 7 同步
+    /// 写回/登出链消费。
+    let foregroundCapture: ForegroundCapture
+    /// 同步写回(V4-2m T7,spec §4):event.clipboard_changed 分接流 →
+    /// 双闸(loggedIn + syncEnabled 缓存)→ current 首条 → SyncAction 决策
+    /// → 前台写 UIPasteboard(文字臂成功 noteEcho 防自捕回环;图像臂仅记
+    /// 空转闸,F4:echo 域文字专属)/toast;空转闸/
+    /// onSyncSetApplied/reset 供设置面与登出链消费(android SyncWriteBack
+    /// 同象)。toast 态经壳层绑定呈现(AppTabView + ClipboardScreen)。
+    let syncWriteBack: SyncWriteBack
+
+    /// 前台捕获开关缓存(设置页「自动发送剪切板内容」;R6h app 级单源,
+    /// ForegroundCapture 第三闸消费;缺省 true = daemon 默认开,设置面权威
+    /// 读/翻转回填,android clipCaptureEnabled 同构)。
+    var clipCaptureEnabled = true
 
     /// 显示隐藏项(spec §4.6,App 侧开关——引擎不参与,daemon list 本就
     /// 不滤 dotfiles;浏览面经 BrowseViewModel.showHidden 输入消费)。
@@ -163,6 +254,15 @@ final class AppModel {
 
     private let defaults: UserDefaults
 
+    /// 前台捕获装配盒(init 期 [weak self] 间接面;V4-2m T6):Swift 定
+    /// 初始化规则禁止构造器在 foregroundCapture 自身落位前以闭包捕获
+    /// self——经盒一次间接(闭包捕盒、盒弱引 AppModel 防环),装配面
+    /// 仍单点(init 尾设 model)。T7 起同步写回同盒装配(前台旗缝读
+    /// foregroundCapture.isForeground)。
+    private final class CaptureWiring {
+        weak var model: AppModel?
+    }
+
     init(notifier: any LocalNotifier = UNLocalNotifier(), defaults: UserDefaults = .standard) {
         self.notifier = notifier
         self.defaults = defaults
@@ -183,6 +283,26 @@ final class AppModel {
         self.showHidden = defaults.bool(forKey: Self.showHiddenKey)
         self.allowRemoteDelete = defaults.bool(forKey: Self.allowRemoteDeleteKey)
         trusted.load()
+        // 前台捕获装配(V4-2m T6):ipc = 引擎就绪后的活跃 client
+        // (repository 换实例随取随新,未 boot nil = 闸内静默跳过);
+        // loggedIn = SessionModel 权威态(nil 未知视同未登录)。
+        // captureEnabled = 设置页「自动发送剪切板内容」缓存(T7 接线回填,
+        // 缺省 true = daemon 默认开)。
+        let wiring = CaptureWiring()
+        self.foregroundCapture = ForegroundCapture(
+            ipc: { wiring.model?.repository?.ipc },
+            loggedIn: { wiring.model?.session.loggedIn == true },
+            captureEnabled: { wiring.model?.clipCaptureEnabled ?? true },
+        )
+        // 同步写回装配(V4-2m T7):前台旗缝 = ForegroundCapture.isForeground
+        // (.active 置位/.inactive+.background 清位,inactive 窗不写板宁缺
+        // 勿错);开关缓存/空转闸在本件,设置面 onSyncSetApplied 回填。
+        self.syncWriteBack = SyncWriteBack(
+            ipc: { wiring.model?.repository?.ipc },
+            loggedIn: { wiring.model?.session.loggedIn == true },
+            foreground: { wiring.model?.foregroundCapture.isForeground ?? false },
+        )
+        wiring.model = self
     }
 
     private static let showHiddenKey = "mtdss.browse.showHidden"
@@ -244,6 +364,12 @@ final class AppModel {
                 // → 整单重拉(他端编辑秒级跟线;其他 key 忽略)
                 let favEvents = hub.subscribe()
                 Task { await runFavoritesWatcher(events: favEvents, repo: repo) }
+                // 同步写回环(V4-2m T7,spec §4):event.clipboard_changed
+                // 分接流消费(环入口先读开关权威值做缓存种子);引擎重启随
+                // 旧 client EOF 自然收口后由 bootEngine 重挂(InboxPublish
+                // 同款)
+                let clipSyncEvents = hub.subscribe()
+                Task { await syncWriteBack.run(events: clipSyncEvents) }
             }
             // 分享队列(T11):设备缓存首写 + 失败行呈现 + 队列消费
             // (登录门在 consumeIfNeeded 内——未登录不动队列,保等待态)
@@ -349,6 +475,15 @@ final class AppModel {
                     // android ApprovalSheetHost 同口径)
                     pendingApproval = nil
                     approvalRespondError = nil
+                    // 前台捕获会话清场(V4-2m T6):lastId 复位 + echo 表
+                    // 清空——旧会话幂等闸/echo 记忆不带入新会话,重登录后
+                    // 同文首捕不被误拦(android 登出分支同口径)
+                    foregroundCapture.reset()
+                    CaptureGate.clearEchoes()
+                    // 同步写回会话清场(V4-2m T7):写回空转闸记忆清——旧
+                    // 会话已写 id 不带入新会话,重登录后同 id 条目可重写板
+                    // (android syncWriteBack.reset 同位)
+                    syncWriteBack.reset()
                     // SWR 缓存清场(§16.4 失效钩子②,ProfileView.logout 同款)
                     MixedViewModel.clearFavCache()
                 }

@@ -1,5 +1,6 @@
 package com.mtdss.android.ui
 
+import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -12,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,9 +21,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import com.mtdss.android.Graph
+import com.mtdss.android.clipboard.CaptureGate
+import com.mtdss.android.clipboard.ForegroundCapture
 import com.mtdss.android.ipc.ConnState
+import com.mtdss.android.ui.clipboard.FullTextLoader
 import com.mtdss.android.ui.login.ApprovalSheetHost
 import com.mtdss.android.ui.login.LoginScreen
 import com.mtdss.android.ui.tabs.AppTabView
@@ -73,6 +80,9 @@ fun MtdssApp(graph: Graph) {
             else -> {
                 // 受信终端审批弹窗(任意已登录屏面期间 event.approval 到达即弹)
                 ApprovalSheetHost(graph)
+                // 前台文字捕获(V4-2m Task 7;spec §3):登录态分支内挂
+                // lifecycle observer,登出/被移出随分支重组即摘
+                ForegroundCaptureHost(graph)
                 // 四标签壳;浏览选择模式经壳回调上提到此(T7:选择期间藏胶囊,
                 // spec §3-1「选择模式与扫码 sheet 期间藏栏」)
                 var selectionActive by remember { mutableStateOf(false) }
@@ -99,6 +109,48 @@ private fun ConnectingSplash(conn: ConnState) {
                 CircularProgressIndicator()
                 Text("连接引擎中…", Modifier.padding(top = 12.dp))
             }
+        }
+    }
+}
+
+/**
+ * 前台捕获 observer 挂载(V4-2m Task 7;spec §3 裁定 #5):登录态分支内
+ * 才挂——[ForegroundCapture] 挂宿主 Activity 生命周期,登出/被移出随分支
+ * 重组即摘。读板在 readOnce 内再过「登录 + 引擎在位」双闸(登录态在后台
+ * 翻转先于重组到达的窗口由此兜住)。挂载时宿主已 RESUMED(冷启动已登录/
+ * 登录完成即时挂载——observer 注册赶不上当轮 onResume)则当场补读一次;
+ * 旋转重建重挂的重捕由引擎侧同 id 折叠吸收(幂等,不翻 last_copied)。
+ *
+ * Task 8:实例改挂 [Graph.clipCapture](app 级单例上提,同步写回读其前台
+ * 旗);摘除时顺手清会话级本地记忆——登出/被移出即「登录态分支退出」,
+ * 写回 echo 表(CaptureGate.clearEchoes)+ 捕获幂等闸 lastId(capture
+ * .reset)+ 写回空转记忆(syncWriteBack.reset)+ 全文缓存(FullTextLoader
+ * .clear)四份旧会话态一并清,不残留误杀/误跳新会话(终审修复波 Finding
+ * 2/3/4 三清同位落点)。
+ */
+@Composable
+private fun ForegroundCaptureHost(graph: Graph) {
+    val context = LocalContext.current
+    DisposableEffect(context) {
+        val activity = context as? ComponentActivity
+        val owner = activity?.lifecycle
+        val capture = graph.clipCapture
+        owner?.addObserver(capture)
+        if (owner?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true) {
+            // 补挂口(Task 8):前台旗置位 + 补读一次(旗不置位则同步写回
+            // 在首次 pause/resume 前恒 false 全熄)
+            capture.onHostResumed()
+        }
+        onDispose {
+            owner?.removeObserver(capture)
+            // 登出三清(终审修复波 Finding 2/3/4,与既有 echo 清表同位):
+            // 捕获幂等闸 lastId(capture.reset)/ 写回空转记忆(syncWriteBack
+            // .reset)/ 展开行全文缓存(FullTextLoader.clear)——三份旧会话
+            // 本地记忆均不带入新会话。
+            capture.reset()
+            graph.syncWriteBack.reset()
+            CaptureGate.clearEchoes()
+            FullTextLoader.clear()
         }
     }
 }

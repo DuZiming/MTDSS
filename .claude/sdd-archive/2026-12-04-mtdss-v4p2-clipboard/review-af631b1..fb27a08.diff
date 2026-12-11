@@ -1,0 +1,243 @@
+# Review package: af631b1..fb27a08
+
+## Commits
+fb27a08 fix(v4p2): 评审修复——thumbs 改真实 JPEG 字节(repeated bytes)+ 字节算术/fetch+Batch 往返/断言补齐
+
+## Files changed
+ proto/proto/ctrl.proto         |  8 ++++--
+ proto/tests/proto_roundtrip.rs | 64 ++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 63 insertions(+), 9 deletions(-)
+
+## Diff
+diff --git a/proto/proto/ctrl.proto b/proto/proto/ctrl.proto
+index ad63e4e..f70e1d9 100644
+--- a/proto/proto/ctrl.proto
++++ b/proto/proto/ctrl.proto
+@@ -154,22 +154,24 @@ message DataEnd   { uint64 stream_id = 1; }
+ // (req 侧 digest=19/fetch=20/push=21;resp 侧只占 19/21,digest_resp=19/
+ // push_resp=21,20 留空)沿逐增惯例(当前最大号 18 + 1);CTRL_VERSION 不升
+ // (同 M4a-3 先例)。互通纪律沿用:旧端把未知 oneof 变体解成 body=None →
+ // 既有「缺 body」INTERNAL 错误回执,发起端据此跳过该对端(移动端 1.5.x
+ // 与旧桌面即此路径,零干扰)。
+ // fetch 响应复用流式帧序(14/17/18,同 file_read_range 先例:T1 留号
+ // T2 占):条目+墓碑装 ClipboardBatch(累计编码 ≤4 MiB 一批),逐批一个
+ // DataChunk——DataChunk.data = 恰一个编码后的 ClipboardBatch,故响应侧
+ // 20 恒无独立号。
+ // 条目语义(元数据小条目同步,真件字节永不随同步走):last_copied_ms/
+-// origin_ms = Unix 毫秒;thumbs = blob 文件名(存 {home}/clipboard-thumbs/,
+-// 引用计数清理在 store 侧);mtime 同上方三组共用语义(缺省 0 = 不可得)。
++// origin_ms = Unix 毫秒;thumbs = 线上真实 JPEG 字节(≤4 张,≤64KB/张;
++// 本地 blob 引用(ThumbRef.file)是各设备本地存储事,绝不跨线,接收端
++// 落自家 {home}/clipboard-thumbs/ 后本地引用);mtime 同上方三组共用语义
++// (缺省 0 = 不可得)。
+ message ClipboardDigest { }
+ message ClipboardDigestResp {
+   uint32 count = 1;               // 条目数(历史帽 1000,uint32 足够)
+   uint64 fold = 2;                // FNV-1a 折叠指纹(对 (id,last_copied_ms) + 墓碑)
+   uint64 max_last_copied_ms = 3;  // 最新复制时刻(增量游标原料)
+ }
+ message ClipboardFetch { }
+ message ClipboardBatch {
+   repeated ClipboardEntry entries = 1;
+   repeated ClipboardTombstone tombstones = 2;
+@@ -178,21 +180,21 @@ message ClipboardPush {
+   repeated ClipboardEntry entries = 1;
+   repeated ClipboardTombstone tombstones = 2;
+ }
+ message ClipboardPushResp { uint32 applied = 1; }  // 实际应用(条目+墓碑)数
+ message ClipboardEntry {
+   string id = 1;                  // 文字=sha256(文本)/文件=sha256(device+有序 path+size+mtime)
+   bool is_files = 2;
+   string text = 3;                // 文字条目全文(≤1 MiB);文件条目恒空
+   uint32 chars = 4;               // 文字字符数(UI 预览行原料)
+   repeated ClipboardFile files = 5;   // 文件条目(≤64 文件)
+-  repeated string thumbs = 6;     // blob 文件名(≤4 张;文字条目恒空)
++  repeated bytes thumbs = 6;      // 真实 JPEG 字节(≤4 张,≤64KB/张;文字条目恒空)
+   uint64 total_size = 7;          // 文件字节合计(UI 汇总行)
+   string origin_device = 8;       // 拉取目标=origin_device(不可变)
+   string last_device = 9;         // 置顶只翻此字段
+   uint64 last_copied_ms = 10;     // max-wins 合并键
+   uint64 origin_ms = 11;
+ }
+ message ClipboardFile {
+   string path = 1;   // origin 设备上的绝对路径(拉取原料)
+   string name = 2;   // 显示名
+   uint64 size = 3;
+diff --git a/proto/tests/proto_roundtrip.rs b/proto/tests/proto_roundtrip.rs
+index bf34e68..672d813 100644
+--- a/proto/tests/proto_roundtrip.rs
++++ b/proto/tests/proto_roundtrip.rs
+@@ -370,22 +370,23 @@ fn ctrl_stream_data_frames_roundtrip() {
+     }
+ }
+ 
+ // ---------- V4-2 超级剪切板波 Task 1:剪切板消息组的 golden 往返样例 ----------
+ //
+ // 契约期望:新变体一律经 CtrlRequest/CtrlResponse oneof 包裹往返(编号
+ // 19/20/21 只增不改号);push 单帧携文字条目+文件条目+墓碑,字段逐位保真;
+ // digest 握手概要指纹(count/fold/max_last_copied_ms)逐字段保真。
+ 
+ /// 剪切板三变体:digest 握手(空体+概要指纹)、push 增量(文字条目+文件
+-/// 条目+墓碑逐字段相等)。编号 19/20/21(req)与 19/21(resp)的映射在此
+-/// 钉面(fetch 响应复用流式帧 14/17/18,无独立号)。
++/// 条目+墓碑逐字段相等)、fetch(空体)+ClipboardBatch 往返。编号 19/20/21
++/// (req)与 19/21(resp)的映射由 proto 源钉死,本往返钉消息形状(fetch
++/// 响应复用流式帧 14/17/18,无独立号)。
+ #[test]
+ fn clipboard_roundtrip() {
+     // digest 握手:空体请求 → 概要指纹响应
+     let req = CtrlRequest {
+         version: mtdss_proto::CTRL_VERSION,
+         body: Some(ctrl_request::Body::ClipboardDigest(ClipboardDigest {})),
+     };
+     let back = CtrlRequest::decode(req.encode_to_vec().as_slice()).unwrap();
+     match back.body {
+         Some(ctrl_request::Body::ClipboardDigest(_)) => {}
+@@ -402,31 +403,69 @@ fn clipboard_roundtrip() {
+     };
+     let back = CtrlResponse::decode(resp.encode_to_vec().as_slice()).unwrap();
+     match back.body {
+         Some(ctrl_response::Body::ClipboardDigestResp(r)) => {
+             assert_eq!(r.count, 2, "条目数保真");
+             assert_eq!(r.fold, 0xDEAD_BEEF_CAFE, "折叠指纹保真");
+             assert_eq!(r.max_last_copied_ms, 1_760_000_000_000, "最新复制时刻保真");
+         }
+         other => panic!("expected clipboard_digest_resp, got {other:?}"),
+     }
++    // fetch 全量:空体请求(变体 20)→ 响应侧复用流式帧序(无独立号),
++    // 批载体 ClipboardBatch{entries, tombstones} 本体往返保真
++    let req = CtrlRequest {
++        version: mtdss_proto::CTRL_VERSION,
++        body: Some(ctrl_request::Body::ClipboardFetch(ClipboardFetch {})),
++    };
++    let back = CtrlRequest::decode(req.encode_to_vec().as_slice()).unwrap();
++    match back.body {
++        Some(ctrl_request::Body::ClipboardFetch(_)) => {}
++        other => panic!("expected clipboard_fetch, got {other:?}"),
++    }
++    let batch = ClipboardBatch {
++        entries: vec![ClipboardEntry {
++            id: "d".repeat(64),
++            is_files: false,
++            text: "契约 全量".into(),
++            chars: 5,
++            files: vec![],
++            thumbs: vec![],
++            total_size: 15,
++            origin_device: "dev-a".into(),
++            last_device: "dev-a".into(),
++            last_copied_ms: 1_760_000_300_000,
++            origin_ms: 1_760_000_300_000,
++        }],
++        tombstones: vec![ClipboardTombstone {
++            id: "e".repeat(64),
++            deleted_ms: 1_760_000_400_000,
++            deleted_by: "dev-b".into(),
++        }],
++    };
++    let back = ClipboardBatch::decode(batch.encode_to_vec().as_slice()).unwrap();
++    assert_eq!(back.entries.len(), 1);
++    assert_eq!(back.entries[0].id, "d".repeat(64));
++    assert_eq!(back.entries[0].text, "契约 全量");
++    assert_eq!(back.tombstones.len(), 1);
++    assert_eq!(back.tombstones[0].id, "e".repeat(64));
++    assert_eq!(back.tombstones[0].deleted_by, "dev-b");
+     // push 增量:文字条目 + 文件条目 + 墓碑(单帧小消息)
+     let push = ClipboardPush {
+         entries: vec![
+             ClipboardEntry {
+                 id: "a".repeat(64),
+                 is_files: false,
+                 text: "契约 剪切板 文字".into(),
+                 chars: 9,
+                 files: vec![],
+                 thumbs: vec![],
+-                total_size: 30, // UTF-8 字节面(3 中文×3 字节 + 空格)
++                total_size: 23, // UTF-8 字节面(7 中文×3 + 2 空格)
+                 origin_device: "dev-a".into(),
+                 last_device: "dev-b".into(), // 置顶翻 last_device,origin 不动
+                 last_copied_ms: 1_760_000_000_000,
+                 origin_ms: 1_759_999_000_000,
+             },
+             ClipboardEntry {
+                 id: "b".repeat(64),
+                 is_files: true,
+                 text: String::new(), // 文件条目无文字
+                 chars: 0,
+@@ -437,21 +476,24 @@ fn clipboard_roundtrip() {
+                         size: 4096,
+                         mtime: 1_760_000_000_000,
+                     },
+                     ClipboardFile {
+                         path: "/远端/无 mtime.bin".into(),
+                         name: "无 mtime.bin".into(),
+                         size: 8,
+                         mtime: 0, // 缺省形:桥条目无 mtime
+                     },
+                 ],
+-                thumbs: vec!["thumb-0.jpg".into()],
++                thumbs: vec![
++                    b"\xff\xd8fake-jpeg-0".to_vec(), // 线上=真实 JPEG 字节
++                    b"\xff\xd8fake-jpeg-1".to_vec(),
++                ],
+                 total_size: 4104,
+                 origin_device: "dev-a".into(),
+                 last_device: "dev-a".into(),
+                 last_copied_ms: 1_760_000_100_000,
+                 origin_ms: 1_760_000_100_000,
+             },
+         ],
+         tombstones: vec![ClipboardTombstone {
+             id: "c".repeat(64),
+             deleted_ms: 1_760_000_200_000,
+@@ -466,38 +508,48 @@ fn clipboard_roundtrip() {
+     match back.body {
+         Some(ctrl_request::Body::ClipboardPush(p)) => {
+             assert_eq!(p.entries.len(), 2);
+             let t = &p.entries[0]; // 文字条目逐字段相等
+             assert_eq!(t.id, "a".repeat(64));
+             assert!(!t.is_files);
+             assert_eq!(t.text, "契约 剪切板 文字");
+             assert_eq!(t.chars, 9);
+             assert!(t.files.is_empty());
+             assert!(t.thumbs.is_empty());
+-            assert_eq!(t.total_size, 30);
++            assert_eq!(t.total_size, 23);
+             assert_eq!(t.origin_device, "dev-a");
+             assert_eq!(t.last_device, "dev-b");
+             assert_eq!(t.last_copied_ms, 1_760_000_000_000);
+             assert_eq!(t.origin_ms, 1_759_999_000_000);
+             let f = &p.entries[1]; // 文件条目逐字段相等
+             assert_eq!(f.id, "b".repeat(64));
+             assert!(f.is_files);
+             assert!(f.text.is_empty());
+             assert_eq!(f.chars, 0);
+             assert_eq!(f.files.len(), 2);
+             assert_eq!(f.files[0].path, "/远端/契约 文件.txt");
+             assert_eq!(f.files[0].name, "契约 文件.txt");
+             assert_eq!(f.files[0].size, 4096);
+             assert_eq!(f.files[0].mtime, 1_760_000_000_000);
+             assert_eq!(f.files[1].mtime, 0, "mtime 缺省形必须可解且 =0");
+-            assert_eq!(f.thumbs, vec!["thumb-0.jpg".to_string()]);
++            assert_eq!(
++                f.thumbs,
++                vec![
++                    b"\xff\xd8fake-jpeg-0".to_vec(),
++                    b"\xff\xd8fake-jpeg-1".to_vec()
++                ],
++                "缩略图=真实 JPEG 字节逐张保真"
++            );
+             assert_eq!(f.total_size, 4104);
++            assert_eq!(f.origin_device, "dev-a");
++            assert_eq!(f.last_device, "dev-a");
++            assert_eq!(f.last_copied_ms, 1_760_000_100_000);
+             assert_eq!(f.origin_ms, 1_760_000_100_000);
+             assert_eq!(p.tombstones.len(), 1);
+             let tb = &p.tombstones[0];
+             assert_eq!(tb.id, "c".repeat(64));
+             assert_eq!(tb.deleted_ms, 1_760_000_200_000);
+             assert_eq!(tb.deleted_by, "dev-a");
+         }
+         other => panic!("expected clipboard_push, got {other:?}"),
+     }
+     // push 回执:applied 应用条数

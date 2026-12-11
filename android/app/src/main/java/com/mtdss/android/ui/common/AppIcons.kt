@@ -2,9 +2,16 @@ package com.mtdss.android.ui.common
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Collections
+import androidx.compose.material.icons.rounded.FileCopy
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.ContentPasteGo
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
@@ -25,6 +32,7 @@ import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Mail
 import androidx.compose.material.icons.rounded.Redeem
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.vector.ImageVector
 
@@ -54,6 +62,8 @@ object AppIcons {
     val actionDownload: ImageVector get() = Icons.Rounded.Download
     /** 动作:清除已完成(扫帚)。 */
     val actionDeleteSweep: ImageVector get() = Icons.Rounded.DeleteSweep
+    /** 动作:删除(单条;剪切板历史左滑删除底/行内钮)。 */
+    val actionDelete: ImageVector get() = Icons.Rounded.Delete
     /** 动作:新建/加入快捷(带 + 的文件夹)。 */
     val actionFolderNew: ImageVector get() = Icons.Rounded.CreateNewFolder
     /** 动作:加号。 */
@@ -90,4 +100,12 @@ object AppIcons {
     val placeholderMail: ImageVector get() = Icons.Rounded.Mail
     val placeholderStar: ImageVector get() = Icons.Rounded.Star
     val placeholderGift: ImageVector get() = Icons.Rounded.Redeem
+
+    /** 工具球/剪切板菜单项(剪贴板;V4-2m T3 悬浮球入口)。 */
+    val toolClipboard: ImageVector get() = Icons.Rounded.ContentPaste
+    // R6#4b 卡片动作钮(PC 同语言 icon-only):复制/相册/下载
+    val actionCopy: ImageVector get() = Icons.Rounded.FileCopy
+    val actionGallery: ImageVector get() = Icons.Rounded.Collections
+    val actionSave: ImageVector get() = Icons.Rounded.Save
+    val actionToTop: ImageVector get() = Icons.Rounded.ArrowUpward
 }

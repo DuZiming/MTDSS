@@ -111,6 +111,7 @@ async fn m1_full_vertical() {
                 policy: None,
                 warm_reuse: false,
                 rendezvous: String::new(),
+                total_bytes: 0,
             },
         ),
     )

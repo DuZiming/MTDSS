@@ -8,9 +8,23 @@
 //! 二次启动带 `--update-page`(托盘「检查更新…」拉起更新窗,Task 14)
 //! 另转发 `daemon://open-update`,前端据此打开更新页覆盖层。冷启动
 //! (无既有实例)同参数直接启动时,经 `OPEN_UPDATE_REQUESTED` 标记 +
-//! `take_open_update_request` 命令由前端挂载后拉取消费。
+//! `take_open_update_request` 命令由前端挂载后拉取消费。V4-2 Task 11
+//! 起 `--clipboard-page`(daemon Alt+Shift+V 热键拉起超级剪切板窗)
+//! 全套镜像同一双路:冷启动标记 `OPEN_CLIPBOARD_REQUESTED` +
+//! `take_clipboard_page_request`,热转发 `daemon://open-clipboard`——
+//! 前端消费后走 `open_clipboard_window` 开独立窗(单例置前)。V4-2 R3b
+//! 起 `--clipboard-transfer <entry_id>`(daemon 粘贴渲染臂拉起粘贴传输
+//! 小窗)同构镜像:冷启动标记 + `take_clipboard_transfer_request`、热
+//! 转发 `daemon://open-clipboard-transfer`(payload {entry_id})——前端
+//! 消费后走 `open_clipboard_transfer_window` 开独立窗(单例置前)。
+//! 目标目录不跨单实例进程边界(daemon 经 `MTDSS_CLIP_TARGET` 环境变量
+//! 交给**被拉起进程**,暖启时该进程随即退出):带参启动进程在路由标记
+//! 置位同处把环境值**落盘转交**(`ui-clip-transfer-<id>.txt`,见
+//! [`stash_clip_transfer_target`]),窗口进程经
+//! `take_clipboard_transfer_target` 读走即焚。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 mod cmd_settings;
 mod dropresolve;
@@ -33,12 +47,117 @@ fn take_open_update_request() -> bool {
     OPEN_UPDATE_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
+/// 冷启动 `--clipboard-page` 路由标记(V4-2 Task 11,镜像
+/// OPEN_UPDATE_REQUESTED 全套):daemon Alt+Shift+V 热键拉起 ui.exe 带
+/// `--clipboard-page` 且无既有实例可转发(单实例回调只在**第一个**实例
+/// 进程内触发)→ 置位。由前端挂载后的 [`take_clipboard_page_request`]
+/// 拉取消费(取走即清),消费面即调 `open_clipboard_window`(ipc_bridge)
+/// 开剪切板独立窗。不直接 emit:setup 先于 webview 加载完成,事件会落在
+/// 前端监听器注册之前而丢失(冷启动 WebView2 可达数秒),拉取式消费与
+/// 加载耗时彻底解耦。
+static OPEN_CLIPBOARD_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 冷启动 `--clipboard-page` 路由标记的取走口(V4-2 Task 11):true =
+/// 本次进程以 `--clipboard-page` 启动且尚未消费,前端应开剪切板独立窗。
+/// 取走即清(幂等:二次调用恒 false,防重复开窗)。
+#[tauri::command]
+fn take_clipboard_page_request() -> bool {
+    OPEN_CLIPBOARD_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+/// 粘贴传输小窗路由:目标目录探测失败哨兵(R3b;daemon 侧
+/// uilaunch::CLIP_TARGET_ERROR 的镜像,逐字对齐——daemon 恒写
+/// `MTDSS_CLIP_TARGET`,缺席视为探测失败同款「无法确定粘贴目标」收口,
+/// 无选择器退路)。
+pub(crate) const CLIP_TARGET_ERROR: &str = "!error";
+
+/// 冷启动 `--clipboard-transfer <entry_id>` 路由载荷(R3b,镜像
+/// OPEN_CLIPBOARD_REQUESTED,载荷多一枚 entry_id):take-once,由前端
+/// 挂载后的 [`take_clipboard_transfer_request`] 拉取消费。
+static CLIP_TRANSFER_ENTRY: Mutex<Option<String>> = Mutex::new(None);
+
+/// entry_id 形校验(路径缝防线):daemon 条目 id 是 hex,放行字母数字与
+/// 连字符/下线(上限 128);其余(含 `..`/分隔符/控制字符)一律拒——
+/// 防 argv 伪造拼路径(stash 文件名含 entry_id,不可信输入不进文件名)。
+pub(crate) fn clip_entry_id_valid(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 参数表 → `--clipboard-transfer` 载荷(纯函数,单测钉形):`flag` 后
+/// 紧邻位即 entry_id;缺载荷或形不合法返回 None(不带 id 的裸参数不路由,
+/// 不猜)。
+fn clip_transfer_entry_from_args(args: &[String]) -> Option<String> {
+    let pos = args.iter().position(|a| a == "--clipboard-transfer")?;
+    let id = args.get(pos + 1)?;
+    if clip_entry_id_valid(id) {
+        Some(id.clone())
+    } else {
+        None
+    }
+}
+
+/// 目标目录转交 stash 文件路径(entry_id 已过 [`clip_entry_id_valid`]
+/// 形校验才可调用):`{mtdss_home}/ui-clip-transfer-{id}.txt`,内容 =
+/// 目标目录原串(或哨兵)。落盘转交的理由见模块头注:环境变量只在被
+/// 拉起进程,暖启时该进程被单实例回调顶替退出,argv(单实例回调唯一
+/// 透传面)按 daemon 裁定不携目录(免转义)——文件是两进程都能读的
+/// 确定缝。写进程 = 带参启动进程(路由标记置位同处,先于单实例转发);
+/// 读进程 = 小窗所在进程(`take_clipboard_transfer_target` 读走即焚)。
+/// 时序天然无竞:stash 写先于单实例 argv 转发(Builder setup 之前),
+/// 读必在转发事件之后。
+pub(crate) fn clip_transfer_stash_path(entry_id: &str) -> Option<std::path::PathBuf> {
+    if !clip_entry_id_valid(entry_id) {
+        return None;
+    }
+    Some(
+        mtdss_ipc::mtdss_home().join(format!("ui-clip-transfer-{entry_id}.txt")),
+    )
+}
+
+/// 带参启动进程的启动期收口(在 [`run`] 最顶、Builder 装配前调,保证
+/// 先于单实例回调的转发与退出):解析载荷 → 落盘转交目标目录 → 置冷启动
+/// 标记。stash 写失败不阻断(best-effort;读侧缺席 = 哨兵同款错误态,
+/// daemon 渲染臂照样在 ≤5s 收到 ack 恒回空 HDROP,不悬挂)。
+fn boot_clipboard_transfer() {
+    let Some(id) = clip_transfer_entry_from_args(&std::env::args().collect::<Vec<_>>()) else {
+        return;
+    };
+    let target = std::env::var("MTDSS_CLIP_TARGET").unwrap_or_else(|_| CLIP_TARGET_ERROR.into());
+    if let Some(p) = clip_transfer_stash_path(&id) {
+        match std::fs::write(&p, &target) {
+            Ok(()) => tracing::info!(id = %id, dir = %target, "粘贴传输目标目录已落盘转交"),
+            Err(err) => tracing::warn!(id = %id, %err, "粘贴传输目标目录落盘失败(窗口将显无目标错误态)"),
+        }
+    }
+    if let Ok(mut slot) = CLIP_TRANSFER_ENTRY.lock() {
+        *slot = Some(id);
+    }
+}
+
+/// 冷启动 `--clipboard-transfer <entry_id>` 路由标记的取走口(R3b):
+/// Some(entry_id) = 本次进程以带参启动且尚未消费,前端应开粘贴传输小窗。
+/// 取走即清(幂等:二次调用恒 None,防重复开窗)。
+#[tauri::command]
+fn take_clipboard_transfer_request() -> Option<String> {
+    CLIP_TRANSFER_ENTRY.lock().ok().and_then(|mut s| s.take())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 冷启动 `--update-page` 路由:置标记(见 OPEN_UPDATE_REQUESTED 注释)。
+    // 冷启动路由标记:置位(见各标记注释)。`--clipboard-transfer`(R3b)
+    // 先收口:stash 落盘必须在单实例转发之前(时序纪律见
+    // clip_transfer_stash_path 注),故在 Builder 装配前。
     if std::env::args().any(|a| a == "--update-page") {
         OPEN_UPDATE_REQUESTED.store(true, Ordering::Release);
     }
+    if std::env::args().any(|a| a == "--clipboard-page") {
+        OPEN_CLIPBOARD_REQUESTED.store(true, Ordering::Release);
+    }
+    boot_clipboard_transfer();
     tauri::Builder::default()
         // 单实例必须最先注册(官方建议):第二实例启动即触达回调——
         // 唤起既有主窗(恢复最小化 + 显示 + 聚焦)后自身退出;窗口缺失
@@ -49,6 +168,13 @@ pub fn run() {
         // `--update-page` 路由(Task 15):托盘「检查更新…」拉起 ui.exe
         // 带参 → 本回调转发 `daemon://open-update`,由既有前端打开更新
         // 页覆盖层(与唤起聚焦并存:更新页叠在既有界面上层)。
+        // `--clipboard-page` 路由(V4-2 Task 11):daemon Alt+Shift+V 热
+        // 键拉起 ui.exe 带参 → 本回调转发 `daemon://open-clipboard`,由
+        // 既有前端开剪切板独立窗(单例置前)。
+        // `--clipboard-transfer <entry_id>` 路由(V4-2 R3b):daemon 粘贴
+        // 渲染臂拉起 ui.exe 带参 → 本回调转发 `daemon://open-clipboard-
+        // transfer`(payload {entry_id}),由既有前端开粘贴传输小窗(单例
+        // 置前;目标目录经启动期 stash 落盘转交,见模块头注)。
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             use tauri::{Emitter as _, Manager as _};
             if args.iter().any(|a| a == "--update-page")
@@ -56,7 +182,28 @@ pub fn run() {
             {
                 tracing::warn!(%err, "单实例路由:更新页打开事件发送失败");
             }
-            if let Some(win) = app.get_webview_window("main") {
+            if args.iter().any(|a| a == "--clipboard-page")
+                && let Err(err) = app.emit("daemon://open-clipboard", ())
+            {
+                tracing::warn!(%err, "单实例路由:剪切板窗打开事件发送失败");
+            }
+            let xfer_id = clip_transfer_entry_from_args(&args);
+            if let Some(id) = xfer_id.clone()
+                && let Err(err) = app.emit(
+                    "daemon://open-clipboard-transfer",
+                    serde_json::json!({ "entry_id": id }),
+                )
+            {
+                tracing::warn!(%err, "单实例路由:粘贴传输窗打开事件发送失败");
+            }
+            // R4j 用户钦定:粘贴/剪切板页唤起 = 独立小窗的事,主窗不再
+            // 跟着唤起(此前无条件 show+focus = 「弹小窗主页面也唤起」
+            // 根因之一)。纯唤起(无路由参数)才恢复+显示+聚焦主窗;
+            // --update-page 是主窗内覆盖层,仍随唤起。
+            let clip_page_launch = args.iter().any(|a| a == "--clipboard-page");
+            if xfer_id.is_none() && !clip_page_launch
+                && let Some(win) = app.get_webview_window("main")
+            {
                 if let Err(err) = win.unminimize() {
                     tracing::warn!(%err, "单实例唤起:恢复最小化主窗失败");
                 }
@@ -102,6 +249,26 @@ pub fn run() {
                     }
                 });
             }
+            // R4j 用户钦定:主窗默认 visible:false(见 tauri.conf),由本
+            // 门统一显窗——带粘贴传输/剪切板页参数的会话只开对应小窗,
+            // 主窗保持隐藏(托盘常驻语义);其余一切正常启动路径(含
+            // --update-page 覆盖层)显主窗。标记在装配前已置位(见 run
+            // 头注),此处只读不消费(取走口归前端)。
+            {
+                use tauri::Manager as _;
+                let transfer_only = CLIP_TRANSFER_ENTRY
+                    .lock()
+                    .map(|s| s.is_some())
+                    .unwrap_or(false);
+                let clip_page_only = OPEN_CLIPBOARD_REQUESTED.load(Ordering::Acquire);
+                if !transfer_only
+                    && !clip_page_only
+                    && let Some(w) = app.get_webview_window("main")
+                    && let Err(err) = w.show()
+                {
+                    tracing::warn!(%err, "启动显主窗失败");
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -142,12 +309,95 @@ pub fn run() {
             ipc_bridge::preview_close,
             popout::preview_popout,
             ipc_bridge::logout,
+            ipc_bridge::open_clipboard_window,
+            ipc_bridge::close_clipboard_window,
+            ipc_bridge::clipboard_list,
+            ipc_bridge::clipboard_get,
+            ipc_bridge::clipboard_thumb,
+            ipc_bridge::clipboard_make_newest,
+            ipc_bridge::clipboard_copy,
+            ipc_bridge::clipboard_delete,
+            ipc_bridge::clipboard_note_copy,
+            ipc_bridge::clipboard_arm_shell,
+            ipc_bridge::clipboard_paste_complete,
+            ipc_bridge::clipboard_capture_get,
+            ipc_bridge::clipboard_capture_set,
+            ipc_bridge::clipboard_sync_get,
+            ipc_bridge::clipboard_sync_set,
+            ipc_bridge::clipboard_transfer_claim,
+            ipc_bridge::clipboard_transfer_start,
+            ipc_bridge::clipboard_transfer_window_ack,
             cmd_settings::settings_get,
             cmd_settings::settings_set,
             cmd_settings::roots_set,
             take_open_update_request,
+            take_clipboard_page_request,
+            take_clipboard_transfer_request,
+            ipc_bridge::open_clipboard_transfer_window,
+            ipc_bridge::take_clipboard_transfer_target,
             dropresolve::drop_resolve_at_cursor,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// entry_id 形校验(路径缝防线):hex/字母数字-下线放行;空串/超长/
+    /// 路径分隔符/`..`/控制字符/Unicode 一律拒——stash 文件名含 entry_id,
+    /// argv 不可信输入不得拼出逃逸路径。
+    #[test]
+    fn clip_entry_id_valid_gates_path_safe_shapes() {
+        assert!(clip_entry_id_valid("0123456789abcdef0123456789abcdef"));
+        assert!(clip_entry_id_valid("abc-DEF_123"));
+        assert!(!clip_entry_id_valid(""), "空串拒");
+        assert!(!clip_entry_id_valid(&"a".repeat(129)), "超长拒");
+        assert!(!clip_entry_id_valid("../evil"), "相对路径拒");
+        assert!(!clip_entry_id_valid("a/b"), "分隔符拒");
+        assert!(!clip_entry_id_valid("a\\b"), "Windows 分隔符拒");
+        assert!(!clip_entry_id_valid("a b"), "空格拒(daemon hex 不含)");
+        assert!(!clip_entry_id_valid("条目"), "非 ASCII 拒");
+    }
+
+    /// 参数表解析(纯函数):flag 后紧邻位即载荷;缺载荷/形不合法/无 flag
+    /// 一律 None(不路由不猜)。
+    #[test]
+    fn clip_transfer_entry_from_args_scans_flag_neighbor() {
+        let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            clip_transfer_entry_from_args(&args(&[
+                "ui.exe",
+                "--clipboard-transfer",
+                "e1a2"
+            ])),
+            Some("e1a2".into())
+        );
+        assert_eq!(
+            clip_transfer_entry_from_args(&args(&["ui.exe", "--clipboard-transfer"])),
+            None,
+            "缺载荷不路由"
+        );
+        assert_eq!(
+            clip_transfer_entry_from_args(&args(&["ui.exe", "--clipboard-transfer", "../x"])),
+            None,
+            "形不合法不路由"
+        );
+        assert_eq!(
+            clip_transfer_entry_from_args(&args(&["ui.exe"])),
+            None,
+            "无 flag 不路由"
+        );
+    }
+
+    /// stash 路径钉形:合法 id 落 mtdss_home 下定名文件;非法 id 恒 None
+    /// (不进文件系统面)。
+    #[test]
+    fn clip_transfer_stash_path_only_for_valid_ids() {
+        let p = clip_transfer_stash_path("abc123").expect("合法 id 必有路径");
+        assert!(p.file_name().unwrap() == "ui-clip-transfer-abc123.txt");
+        assert_eq!(clip_transfer_stash_path("../x"), None);
+        assert_eq!(clip_transfer_stash_path(""), None);
+    }
 }

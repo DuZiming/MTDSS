@@ -427,8 +427,9 @@ pub(crate) fn cache_key(path: &str, mtime: i64, size: u64, w: u32) -> String {
 static GEN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// 生成计数用例的串行锁(并行测试下增量不失真;heic TEST_SERIAL 同款,
-/// tokio Mutex——回环口用例跨 await 持锁)。
-#[cfg(all(test, windows))]
+/// tokio Mutex——回环口用例跨 await 持锁)。全平台声明:跨平台用例
+/// (no_backend/ffmpeg)在 Windows 上也走 generate 计数,须同样持锁。
+#[cfg(test)]
 pub(crate) static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 平台生成分发(COM/fs 阻塞面,调用方 spawn_blocking):成功 = JPEG
@@ -1329,6 +1330,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn thumb_no_backend_platform_returns_empty() {
+        let _serial = TEST_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         // 真 PNG(8×8 红)——image 特性含 png 编码,测试自造输入。
@@ -1360,6 +1362,7 @@ mod tests {
     #[tokio::test]
     async fn thumb_video_ffmpeg_frame() {
         use std::process::Command;
+        let _serial = TEST_SERIAL.lock().await;
         let have = Command::new("ffmpeg").arg("-version").output().map(|o| o.status.success()).unwrap_or(false);
         if !have {
             eprintln!("skip: ffmpeg 不在场");

@@ -57,16 +57,116 @@ fn notify_channel() -> &'static std::sync::mpsc::Sender<NoteMsg> {
 }
 
 /// 通知投递(单例线程内串行;生产 = notify-rust 一发即忘,失败仅 warn;
-/// 测试 = 记录臂,不触平台通知后端)。
+/// 测试 = 记录臂,不触平台通知后端)。R4g 用户钦定改进:
+/// - `app_name("Synshu")` — 通知卡以 Synshu 为来源(非 Rust 默认)
+/// - 自动从 exe 同目录探测 .ico(安装布局 brand/exported 命名),
+///   在场即 `.icon()`(Windows toast app logo;缺席仅跳过不拦)
 #[cfg(not(test))]
 fn deliver_note(title: &str, body: &str) {
-    if let Err(e) = notify_rust::Notification::new()
-        .summary(title)
-        .body(body)
-        .show()
+    let mut n = notify_rust::Notification::new();
+    // app_id(AUMID)是 notify-rust 的 Windows 专属方法(Linux 无此面,
+    // R4g 引入时未过 Linux 编译——本行平台门控;Linux 归属由桌面通知
+    // summary 自带,无 PowerShell 回退面)
+    #[cfg(windows)]
     {
+        n.app_id(TOAST_AUMID);
+    }
+    n.summary(title).body(body);
+    if let Some(icon) = find_app_icon() {
+        n.icon(icon.to_string_lossy().as_ref());
+    }
+    if let Err(e) = n.show() {
         tracing::warn!(%e, "系统通知发送失败(headless/无总线为预期路径)");
     }
+}
+
+/// toast 归属 AUMID(R4g app_id 直通 CreateToastNotifierWithId;R4i 起
+/// 启动时幂等注册到 HKCU,卡片 DisplayName/IconUri 由此解析)。
+#[cfg_attr(any(test, not(windows)), allow(dead_code))] // 测试臂/非 Windows 无消费面;Windows 生产 lib.rs 启动臂消费
+pub(crate) const TOAST_AUMID: &str = "com.mtdss.ui";
+
+/// AUMID 注册(R4i,通知卡归属面):app_id 只是把 AUMID 递给 toast
+/// 平台;**未注册**的 AUMID 无 DisplayName/IconUri,卡片归属回退
+/// (现场实测显示 Windows PowerShell)。daemon 启动时幂等写
+/// `HKCU\Software\Classes\AppUserModelId\com.mtdss.ui`(DisplayName
+/// = Synshu;IconUri = exe 同目录 .ico 探测命中即带,URI 形态、空格
+/// 百分号编码)——Win32 未打包应用拥有 toast 归属的标准路径。失败仅
+/// warn(通知可发,归属面降级),绝不反噬启动。
+#[cfg(all(windows, not(test)))]
+pub(crate) fn ensure_aumid_registered() {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY_CURRENT_USER, REG_SZ,
+    };
+    fn set_sz(hkey: windows_sys::Win32::System::Registry::HKEY, name: &str, val: &str) -> bool {
+        let wn: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let wv: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+        let hr = unsafe {
+            RegSetValueExW(
+                hkey,
+                wn.as_ptr(),
+                0,
+                REG_SZ,
+                wv.as_ptr().cast::<u8>(),
+                (wv.len() * 2) as u32,
+            )
+        };
+        if hr != ERROR_SUCCESS {
+            tracing::warn!(name, code = hr, "AUMID 注册值写入失败(通知归属降级)");
+            return false;
+        }
+        true
+    }
+    let subkey = format!("Software\\Classes\\AppUserModelId\\{TOAST_AUMID}");
+    let wsub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = std::ptr::null_mut();
+    let hr = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, wsub.as_ptr(), &mut hkey) };
+    if hr != ERROR_SUCCESS {
+        tracing::warn!(code = hr, "AUMID 注册键创建失败(通知归属降级)");
+        return;
+    }
+    let mut ok = set_sz(hkey, "DisplayName", "Synshu");
+    if let Some(icon) = find_app_icon() {
+        let uri = format!(
+            "file:///{}",
+            icon.to_string_lossy().replace('\\', "/").replace(' ', "%20")
+        );
+        ok &= set_sz(hkey, "IconUri", &uri);
+    }
+    unsafe { RegCloseKey(hkey) };
+    if ok {
+        tracing::info!(aumid = TOAST_AUMID, "toast AUMID 已注册(DisplayName=Synshu)");
+    }
+}
+
+/// 非 Windows / 测试构建空体(通知归属面仅生产 Windows)。
+#[cfg(any(not(windows), test))]
+#[allow(dead_code)] // 消费面 = lib.rs 启动臂(cfg(not(test)));测试构建空体无读取点
+pub(crate) fn ensure_aumid_registered() {}
+
+/// 探测应用图标(R4g):从当前 exe 出发按安装/开发两种布局找 .ico。
+#[cfg(not(test))]
+fn find_app_icon() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    // 安装布局:与 exe 同目录的任意 .ico
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        if entry.path().extension().map(|e| e.eq_ignore_ascii_case("ico")).unwrap_or(false) {
+            return Some(entry.path());
+        }
+    }
+    // 开发布局:向上找 brand/exported/*.ico
+    for ancestor in dir.ancestors().skip(1) {
+        let brand = ancestor.join("brand").join("exported");
+        if let Ok(entries) = std::fs::read_dir(&brand) {
+            for entry in entries.flatten() {
+                if entry.path().extension().map(|e| e.eq_ignore_ascii_case("ico")).unwrap_or(false) {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 测试投递臂(记录面;worker 机制单测的数据源)。

@@ -3,6 +3,14 @@
 ///   改名,**下次登录对端生效**,行下注脚如实);
 /// - 显示隐藏项(iOS 开关,默认关;App 侧 UserDefaults,浏览面消费);
 /// - 允许删除远端文件(R9 #3,默认关;远端浏览删除动作的 App 侧门);
+/// - 剪切板双开关(V4-2m T7,R6f#2 主设置页;RPC 权威读 + 乐观翻转败
+///   回滚,android ClipSettingToggle 同构):「自动发送剪切板内容」=
+///   前台捕获入库并广播(capture_get/set + clipCaptureEnabled 缓存回填);
+///   「自动接收剪切板内容」= 远端复制自动写本机剪贴板(sync_get/set +
+///   写回缓存回填,翻关清写回记忆);
+/// - 悬浮球显隐(小轮 A,spec §1「设置里可关」缺口补行;App 侧
+///   @AppStorage 档 = FloatingToolBall 同键 ``BallGeometry/enabledKey``,
+///   球 overlay 显隐由该档驱动写入即生效;android「悬浮球」行同位同词);
 /// - 信任目录(已授权列表 + 移除;「添加…」开系统目录选择器即授权 = 书签
 ///   入账 + engine-roots.conf 重写 + 引擎重启;小节注明「收件箱默认可见,
 ///   无需添加」)。
@@ -16,6 +24,11 @@ struct SettingsView: View {
     @Environment(AccountStore.self) private var account
     @Environment(TrustedRootsStore.self) private var trusted
     @Environment(\.dismiss) private var dismiss
+
+    /// 悬浮球显隐档(小轮 A;@AppStorage 同键 = FloatingToolBall 消费面
+    /// ``BallGeometry/enabledKey``——本行写档,球 overlay 显隐即日生效,
+    /// 缺省开与球面同源)。
+    @AppStorage(BallGeometry.enabledKey) private var ballEnabled = true
 
     @State private var showRename = false
     @State private var renameText = ""
@@ -185,6 +198,69 @@ struct SettingsView: View {
                     ))
                     .labelsHidden()
                     .accessibilityIdentifier("allow-remote-delete-toggle")
+                }
+                .padding(.horizontal, 20)
+            }
+            // 剪切板双开关(V4-2m T7,R6f#2 主设置页;android SettingsScreen
+            // 同位同词):「自动发送」=前台捕获入库并广播;「自动接收」=
+            // 远端复制自动写本机剪贴板。RPC 权威读 + 乐观翻转败回滚
+            // (``ClipSettingToggleRow``);app 级缓存回填在 write/onAuthoritative
+            // 两落点(android graph 同位)。
+            ClipSettingToggleRow(
+                label: "自动发送剪切板内容",
+                sub: "切回 Synshu 时读取复制内容并同步到其他设备",
+                read: {
+                    guard let ipc = model.repository?.ipc else { throw EngineNotReadyError() }
+                    return try await RpcGuard.withTimeout(seconds: 10) { [ipc] in
+                        try await ipc.clipCaptureGet()
+                    }
+                },
+                write: { on in
+                    guard let ipc = model.repository?.ipc else { throw EngineNotReadyError() }
+                    try await RpcGuard.withTimeout(seconds: 10) { [ipc] in
+                        try await ipc.clipCaptureSet(enabled: on)
+                    }
+                    model.clipCaptureEnabled = on // R6h:app 级缓存回填(捕获第三闸)
+                },
+                onAuthoritative: { model.clipCaptureEnabled = $0 },
+                toggleId: "clip-capture-toggle",
+            )
+            ClipSettingToggleRow(
+                label: "自动接收剪切板内容",
+                sub: "其他设备复制时自动写入本机剪贴板",
+                read: {
+                    guard let ipc = model.repository?.ipc else { throw EngineNotReadyError() }
+                    return try await RpcGuard.withTimeout(seconds: 10) { [ipc] in
+                        try await ipc.clipSyncGet()
+                    }
+                },
+                write: { on in
+                    guard let ipc = model.repository?.ipc else { throw EngineNotReadyError() }
+                    try await RpcGuard.withTimeout(seconds: 10) { [ipc] in
+                        try await ipc.clipSyncSet(enabled: on)
+                    }
+                    model.syncWriteBack.onSyncSetApplied(enabled: on) // 写回缓存回填(翻关清记忆)
+                },
+                onAuthoritative: { model.syncWriteBack.onSyncSetApplied(enabled: $0) },
+                toggleId: "clip-sync-toggle",
+            )
+            // 悬浮球显隐(小轮 A,spec §1「设置里可关」;android「悬浮球」
+            // 行同位同词:label/sub 逐字,toggleLabel 同词):App 侧档直写
+            // (零 RPC;@AppStorage 同键 = 球面消费,写入即生效)。
+            FullBleedRow {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("悬浮球")
+                            .font(.system(size: 17))
+                            .foregroundStyle(Color.primary)
+                        Text("屏幕边缘的剪切板工具入口")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Color(uiColor: .systemGray))
+                    }
+                    Spacer(minLength: 0)
+                    Toggle("", isOn: $ballEnabled)
+                        .labelsHidden()
+                        .accessibilityIdentifier("floating-ball-toggle")
                 }
                 .padding(.horizontal, 20)
             }
@@ -435,5 +511,66 @@ struct SettingsView: View {
         photoPromptDone = true
         await requestPhotoAccess()
         #endif
+    }
+}
+
+/// 引擎未就绪(剪切板开关读写的 repo 缺席形态;重进设置页 .task 重拉自愈)。
+private struct EngineNotReadyError: Error {}
+
+/// 剪切板设置开关行(V4-2m T7;android ClipSettingToggle 同构):进页
+/// `.task` 现拉权威值(成功落 checked + onAuthoritative 回填 app 级缓存);
+/// 翻转 = 本地先翻,RPC 落 daemon settings 成功即 loaded 收口(未读到位时
+/// 先翻成功同样收口——android 显示式 `checked && loaded` 的「翻而未见」
+/// 边角在此自愈),失败回滚旧值(重进页重拉自愈)。
+private struct ClipSettingToggleRow: View {
+    let label: String
+    let sub: String
+    let read: () async throws -> Bool
+    let write: (Bool) async throws -> Void
+    var onAuthoritative: ((Bool) -> Void)?
+    /// 无障碍/冒烟锚点(android toggleLabel 同位)。
+    let toggleId: String
+
+    @State private var checked = false
+    @State private var loaded = false
+
+    var body: some View {
+        FullBleedRow {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(.system(size: 17))
+                        .foregroundStyle(Color.primary)
+                    Text(sub)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color(uiColor: .systemGray))
+                }
+                Spacer(minLength: 0)
+                Toggle("", isOn: Binding(
+                    get: { checked && loaded },
+                    set: { next in
+                        let prev = checked
+                        checked = next
+                        Task {
+                            do {
+                                try await write(next)
+                                loaded = true
+                            } catch {
+                                checked = prev // 败回滚
+                            }
+                        }
+                    },
+                ))
+                .labelsHidden()
+                .accessibilityIdentifier(toggleId)
+            }
+            .padding(.horizontal, 20)
+        }
+        .task {
+            guard let value = try? await read() else { return }
+            checked = value
+            loaded = true
+            onAuthoritative?(value)
+        }
     }
 }

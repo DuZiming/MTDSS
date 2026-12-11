@@ -783,9 +783,10 @@ async fn quota_kill_terminal() {
         let id = r["job_id"].as_str().expect("job_id 字符串").to_string();
 
         // 等传输已在途(上传卡 bytes_done > 0:兜底已建立、文件数据在流上,
-        // 注杀必落在传输段而非互拨段)
+        // 注杀必落在传输段而非互拨段)。60s 预算:慢跑机上互拨重试(10s/轮)
+        // 会叠吃窗口,30s 曾在 CI 载荷下假红(2026-12-11)。
         {
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let lst = call(&p.ca, "transfer.list", json!({})).await;
                 let done = lst["jobs"]
@@ -1210,6 +1211,23 @@ fn registry_count(state: &Arc<AppState>, email: &str) -> usize {
         .count_for_account(&acc)
 }
 
+/// 注册表中本账号**传输面**(purpose="transport")会话数:ctrl 面
+/// (兜底 ctrl 连接,含剪切板对账 presence 翻面自拨,R5b 起可常驻)
+/// 不计——传输面生命周期断言(轮换释放/重试落暖)须排除对账连接,
+/// 否则慢机上对账拨号落兜底的常驻会话使计数 +1 假红(2026-12-11
+/// CI 四败同位实锚)。
+fn registry_count_transport(state: &Arc<AppState>, email: &str) -> usize {
+    let acc = account_id(state, email);
+    state
+        .relay
+        .get()
+        .expect("relay plane assembled")
+        .registry
+        .lock()
+        .unwrap()
+        .count_for_account_purpose(&acc, "transport")
+}
+
 /// 穷尽即切(spec §4.2 主收益面):发起方黑洞直连(预算 8s)+ 预备计时
 /// 默认 3s——计时先到并行分配并推送,响应方(黑洞 1s 快败后进 5s 等推窗)
 /// 即刻收推、先行配对毕;发起方 8s 穷尽 → 预备结果即切(零等待零再分配)。
@@ -1388,7 +1406,9 @@ async fn wait_flag(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
     let _g = case_gate().await;
-    let run = tokio::time::timeout(Duration::from_secs(150), async {
+    // 外层总窗 240s:登记/预热三窗已放宽 60s(慢跑机拨号链 10s/轮
+    // 叠吃,30s 窗两度 CI 假红 2026-12-11),极端串联需总窗让位。
+    let run = tokio::time::timeout(Duration::from_secs(240), async {
         let p = Pair::new("rlyrot@x.y").await;
         let pk_a = identity_of(p._home_a.path()).public_key();
         let pk_b = identity_of(p._home_b.path()).public_key();
@@ -1414,7 +1434,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         // 等登录预热落地(warmer 事件去抖 750ms + 回环打洞,晚于 Pair
         // 装配返回;只小 pk 侧预热,恰发送端)
         wait_until(
-            30,
+            60,
             || snd_daemon.ctrl_warm_conn(&rcv_dev).is_some(),
             "登录预热直连条目在场",
         )
@@ -1454,7 +1474,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         // 发送轮登记在场(轮落地即注册;上界覆盖信令+分配+发起方中继互拨
         // 的 ~10s punch 预算全程)
         wait_until(
-            30,
+            60,
             || snd_daemon.punch_relay_round_active(&rcv_dev),
             "发送轮中继登记在场",
         )
@@ -1470,7 +1490,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
             // 登记亦在场 → 杀暖连驱动 warmer 重打(1s 退避 → ensure_warm
             // 回环直连成 → 回切;轮在途配速窗 ~30s,裕量充分)
             wait_until(
-                30,
+                60,
                 || rcv_daemon.punch_relay_round_active(&snd_dev),
                 "接收轮中继登记在场",
             )
@@ -1537,7 +1557,9 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         assert_eq!(fin["state"].as_str(), Some("done"), "终态: {fin}");
         let landed = target.path().join("回切 全链.bin");
         assert_eq!(std::fs::read(&landed).unwrap(), data, "落盘字节须一致");
-        let live = registry_count(&p._state, "rlyrot@x.y");
+        // 传输面口径:对账(R5b presence 自拨)的 ctrl 面常驻会话不计——
+        // 断言的是传输会话生命周期(轮换支回切释放/载荷支孤儿回收兜底)。
+        let live = registry_count_transport(&p._state, "rlyrot@x.y");
         if rotation_closed {
             assert_eq!(live, 0, "轮换支:轮 1 会话随回切释放,重试轮无新中继会话");
         } else {

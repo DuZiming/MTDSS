@@ -67,6 +67,10 @@ object Ops {
     /** 账号数据变更通告(V3-3 spec §7;params {key} = 变更 KV 键,
      * 客户端凭 key 重拉全量,favorites 消费面)。 */
     const val EVENT_DATA_CHANGED = "event.data_changed"
+    /** 超级剪切板历史变更通告(V4-2 spec §5;params {ids} = 变更条目 id
+     * 集。移动端本波无剪切板 UI,但内嵌 daemon 已被动接收/合并历史
+     * (spec §1#15),事件解析为契约面;UI 消费随移动端波实装)。 */
+    const val EVENT_CLIPBOARD_CHANGED = "event.clipboard_changed"
 
     /** 服务桥列表请求帧(daemon → App;V3-4 §4.1 安卓服务桥,root =
      * roots.set 注册的 bridge 根 vpath、sub = 根下子路径(""=根自身),
@@ -116,6 +120,43 @@ object Ops {
     /** 授权根热注册(daemon api.rs roots_set;V3-4 §4.1——整单替换授权根
      * 集并即时生效,空数组 = 恢复直通;消费面 T14 RootsSync)。 */
     const val ROOTS_SET = "roots.set"
+
+    // ── 超级剪切板客户端面(V4-2m 移动端波;daemon api.rs clipboard.* 八臂)──
+    // 条目模型/参数构造/解析面在 com.mtdss.android.clipboard.ClipboardModels
+    // (模型不膨胀 Contract.kt);事件面 event.clipboard_changed 已在册,
+    // golden 目录 crates/ipc/contract/clipboard.* 同源。
+
+    /** 历史列表 {tab, filter, q, offset, limit} → {entries:[…], total}(tab
+     * = current|history;filter = all|text|files;limit 缺省 60 帽 200)。
+     * 条目 = list 页投影:text 有 4 KiB 预览帽,展开全文走 [CLIP_GET]。 */
+    const val CLIP_LIST = "clipboard.list"
+
+    /** 条目全文 {id} → 条目 JSON(text 完整无预览帽;文件条目整键缺省)。 */
+    const val CLIP_GET = "clipboard.get"
+
+    /** 缩略图 {id, index} → {jpeg_b64}(下标须 < thumbs_n;blob 缺席/越界
+     * /未知 id = 业务错,UI 回退类型图标)。 */
+    const val CLIP_THUMB = "clipboard.thumb"
+
+    /** 删除 {id} → {ok:true}(墓碑 + 广播;条目不在场也录墓碑,幂等恒 ok)。 */
+    const val CLIP_DELETE = "clipboard.delete"
+
+    /** 置顶 {id} → {ok:true}(「设为最新」:只翻 last_copied_ms,不翻
+     * last_device——R4s 卡面归属不动;不写系统剪切板,R1 拆分)。 */
+    const val CLIP_MAKE_NEWEST = "clipboard.make_newest"
+
+    /** 自动同步开关读 {} → {enabled}(settings 权威,默认关;newest 变更
+     * 边沿触发自动写系统剪切板)。 */
+    const val CLIP_SYNC_GET = "clipboard.sync_get"
+
+    /** 自动同步开关写 {enabled} → {ok:true}(落 settings 持久化)。 */
+    const val CLIP_SYNC_SET = "clipboard.sync_set"
+
+    /** 前台文字捕获入库 {text} → {ok:true}(v4p2m 移动端捕获面:id =
+     * sha256(text) 同文折叠;空串 -32602,超帽业务错拒收不截断)。 */
+    const val CLIP_CAPTURE_TEXT = "clipboard.capture_text"
+    const val CLIP_CAPTURE_GET = "clipboard.capture_get"
+    const val CLIP_CAPTURE_SET = "clipboard.capture_set"
 }
 
 // ── 数据模型(字段名与 golden 契约一一对应)────────────────────────────────
@@ -330,6 +371,10 @@ sealed interface MtdssEvent {
     /** 账号 KV 变更通告(key = 变更键,客户端凭 key 重拉全量;V3-3)。 */
     data class DataChanged(val key: String) : MtdssEvent
 
+    /** 超级剪切板历史变更(ids = 变更条目 id 集;V4-2 移动端波 UI 前的
+     * 契约解析面,daemon 被动接收照发)。 */
+    data class ClipboardChanged(val ids: List<String>) : MtdssEvent
+
     companion object {
         fun parse(frame: EventFrame): MtdssEvent? = when (frame.method) {
             Ops.EVENT_LOGIN -> Login(frame.params.req("logged_in").asBoolean())
@@ -350,6 +395,9 @@ sealed interface MtdssEvent {
             Ops.EVENT_DEVICE_EVICTED -> DeviceEvicted
             Ops.EVENT_DEVICES_CHANGED -> DevicesChanged
             Ops.EVENT_DATA_CHANGED -> DataChanged(frame.params.req("key").asString())
+            Ops.EVENT_CLIPBOARD_CHANGED -> ClipboardChanged(
+                frame.params.req("ids").asArray().map { it.asString() },
+            )
             else -> null
         }
     }
@@ -517,6 +565,9 @@ object Contract {
         skip: List<String>,
         overwrite: List<String>,
         cut: Boolean,
+        /** R6f:发起端已知精确总量(移动端剪切板保存按条目大小表)——
+         * daemon seed_total_floor 托进度分母(PC R4k 同修的移动端泛化)。 */
+        bytesTotalHint: Long? = null,
     ): JVal.Obj = JVal.Obj(
         "kind" to JVal.str("download"),
         "device" to JVal.str(device),
@@ -525,7 +576,15 @@ object Contract {
         "skip" to JVal.Arr(skip.map { JVal.str(it) }),
         "overwrite" to JVal.Arr(overwrite.map { JVal.str(it) }),
         "cut" to JVal.bool(cut),
-    )
+        // 缺席不携键(golden 帧零漂移——旧调用方字节不变;hint 命名键只对
+        // 新调用方在场)
+    ).let { obj ->
+        if (bytesTotalHint != null && bytesTotalHint > 0) {
+            JVal.Obj(LinkedHashMap<String, JVal>(obj.entries).apply {
+                put("bytes_total_hint", JVal.num(bytesTotalHint))
+            })
+        } else obj
+    }
 
     /** transfer.start 调度直传 {kind:"remote_copy", from, paths, to, dir,
      * skip, overwrite, cut}(转发 = 远端 A → 远端 B,数据不经操作端;dir =

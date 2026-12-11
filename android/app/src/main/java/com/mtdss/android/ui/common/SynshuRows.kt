@@ -1,6 +1,7 @@
 package com.mtdss.android.ui.common
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.animation.core.EaseInOut
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import kotlin.math.roundToInt
@@ -432,6 +434,13 @@ fun SwipeRevealRow(
     actions: List<SwipeActionSpec>,
     onAction: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    /** R6k:外部 Animatable 注入(直控收口面;缺省自建=浏览行零改)。 */
+    externalOffsetX: Animatable<Float, *>? = null,
+    /** R6f#3 互斥面:他行在场揭示时本行应收起(外驱收口——HistList 单
+     * 揭示槽;浏览行缺省不参与)。真 = 有人揭示且不是自己 → 收。 */
+    collapseSignal: Boolean = false,
+    /** R6f#3:本行揭示/收起上报(互斥槽的登记面)。 */
+    onRevealChange: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     if (actions.isEmpty()) {
@@ -440,9 +449,28 @@ fun SwipeRevealRow(
     }
     val density = LocalDensity.current
     val revealWidthPx = with(density) { (SwipeButtonWidth * actions.size).toPx() }
-    val offsetX = remember(actions.size) { Animatable(0f) }
+    val offsetX = externalOffsetX ?: remember(actions.size) { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val settled = offsetX.value != 0f
+    // 外驱收口:collapseSignal 翻真即收(已在收位零动作)
+    LaunchedEffect(collapseSignal) {
+        if (collapseSignal && offsetX.value != 0f) {
+            onRevealChange?.invoke(false)
+            offsetX.animateTo(0f, tween(200))
+        }
+    }
+
+    // R6i 自动回收(用户钦定):揭示后 5s 无点按 = 用户不想删,自动收回
+    // 防误触。LaunchedEffect(offsetX.value) 随值翻新重起计时。
+    LaunchedEffect(offsetX.value) {
+        if (offsetX.value != 0f) {
+            delay(5000)
+            if (offsetX.value != 0f) {
+                onRevealChange?.invoke(false)
+                offsetX.animateTo(0f, tween(200))
+            }
+        }
+    }
 
     Box(modifier.fillMaxWidth()) {
         // 背景:动作簇贴尾缘(破坏面钮 = 簇内末位贴缘,spec §2.2;iOS reversed
@@ -486,6 +514,7 @@ fun SwipeRevealRow(
                         onDragEnd = {
                             // 无全滑:松手落最近锚点(揭示/回弹),不触发动作
                             val target = if (offsetX.value < -revealWidthPx / 2f) -revealWidthPx else 0f
+                            onRevealChange?.invoke(target != 0f)
                             scope.launch { offsetX.animateTo(target, tween(200)) }
                         },
                         onDragCancel = {
@@ -495,18 +524,10 @@ fun SwipeRevealRow(
                 },
         ) {
             content()
-            // 揭示态透明拦截层:点内容先合左滑(iOS 同构;不复触行点按)
-            if (settled) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures {
-                                scope.launch { offsetX.animateTo(0f, tween(200)) }
-                            }
-                        },
-                )
-            }
+            // R6j 用户钦定:撤拦截层——点行 = 行自身 clickable(展开)直接触
+            // 发 + 滑面经 HistList 哨兵收口(onToggle → revealedId="" →
+            // collapseSignal → LaunchedEffect 收)。旧拦截层「先合滑不复触
+            // 行点按」= 点行只收不展的根因。
         }
     }
 }

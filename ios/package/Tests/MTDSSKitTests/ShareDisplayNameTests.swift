@@ -1,5 +1,5 @@
-/// ShareDisplayName 取名链单测(R5/J2):suggested → 落地名 → asset 原名 →
-/// 兜底四道;纯扩展名下沉/扩展名补齐不丢不改/净化同锚。
+/// ShareDisplayName 取名链单测(R5/J2 四道;R1#5a 重排):asset 原名 →
+/// suggested → 落地名 → 兜底;纯扩展名下沉/扩展名补齐不丢不改/净化同锚。
 import XCTest
 @testable import MTDSSKit
 
@@ -7,7 +7,22 @@ final class ShareDisplayNameTests: XCTestCase {
 
     // MARK: 四道优先级
 
+    func testAsset名在场直收压过Suggested() {
+        // R1#5a 用户实机:iOS 26 相册流 suggested = 泛化标签「文稿」(无点
+        // 无扩展);探针命中 PHAsset 原名 = 权威,压过 suggested
+        XCTAssertEqual(
+            ShareDisplayName.resolve(
+                suggested: "文稿", loadedName: "0F9EC731-1B53", assetName: "IMG_1234.HEIC",
+                fallbackExt: ""),
+            "IMG_1234.HEIC")
+        XCTAssertEqual(
+            ShareDisplayName.resolve(
+                suggested: "文稿", loadedName: nil, assetName: "IMG_0001.mov", fallbackExt: "mov"),
+            "IMG_0001.mov")
+    }
+
     func testSuggested在场直收() {
+        // 非相册源(探针 nil):suggested 完整文件名照旧第一有效道
         XCTAssertEqual(
             ShareDisplayName.resolve(
                 suggested: "IMG_1234.jpg", loadedName: nil, assetName: nil, fallbackExt: "jpg"),
@@ -113,14 +128,48 @@ final class ShareDisplayNameTests: XCTestCase {
 
     // MARK: 链序钉死
 
-    func test落地名在场压过Asset名() {
-        // brief 钦定链序:② 落地名(哪怕系统临时名)先于 ③ asset 原名;
-        // asset 只在无落地 URL 形生效
+    func testAsset名在场压过落地名() {
+        // R1#5a 重排:asset 原名(权威源名)压过落地名(哪怕系统临时名)。
+        // 旧 J2 形(落地名压 asset)被 R1#5a 实机证伪——落地名可以是系统
+        // 临时 UUID 形(本例即),asset 原名才是权威
+        XCTAssertEqual(
+            ShareDisplayName.resolve(
+                suggested: nil, loadedName: "0F9EC731-1B53.jpeg", assetName: "IMG_1.jpg",
+                fallbackExt: "jpg"),
+            "IMG_1.jpg")
+        // 扩展名语义不随重排变:asset 名扩展与落地类型异名 → 追加不剥不改
+        // (交付字节即落地类型,扩展如实)
         XCTAssertEqual(
             ShareDisplayName.resolve(
                 suggested: nil, loadedName: "0F9EC731-1B53.jpeg", assetName: "IMG_1.jpg",
                 fallbackExt: "jpeg"),
-            "0F9EC731-1B53.jpeg")
+            "IMG_1.jpg.jpeg")
+    }
+
+    // MARK: item 手递对象提取(R1#5a;QueueWriter 探针消费的纯面)
+
+    func testItemFilenameURL末段即原名() {
+        // iOS 26 相册流文件 URL 手递:末段 = 源文件名
+        XCTAssertEqual(
+            ShareDisplayName.itemFilename(
+                URL(fileURLWithPath: "/var/mobile/Media/DCIM/100APPLE/IMG_1234.HEIC")),
+            "IMG_1234.HEIC")
+        XCTAssertEqual(
+            ShareDisplayName.itemFilename(NSURL(fileURLWithPath: "/tmp/VID_9.MOV") as Any),
+            "VID_9.MOV")
+    }
+
+    func testItemFilename路径串同面() {
+        XCTAssertEqual(
+            ShareDisplayName.itemFilename("/private/var/tmp/IMG_9.JPG" as NSString), "IMG_9.JPG")
+    }
+
+    func testItemFilename无扩展与非名形下沉() {
+        // 无扩展末段 = 目录/泛化占位,不算名
+        XCTAssertNil(ShareDisplayName.itemFilename(URL(fileURLWithPath: "/tmp/文稿")))
+        XCTAssertNil(ShareDisplayName.itemFilename("文稿" as NSString))
+        // 其余手递形(UIImage/Data 等)不参与
+        XCTAssertNil(ShareDisplayName.itemFilename(Data()))
     }
 
     func testIsPureExtension判定面() {

@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.os.Bundle
+import com.mtdss.android.clipboard.ForegroundCapture
+import com.mtdss.android.clipboard.SyncWriteBack
 import com.mtdss.android.data.MtdssEventHub
 import com.mtdss.android.data.MtdssRepository
 import com.mtdss.android.engine.MtdssEngine
@@ -55,7 +57,8 @@ import java.io.File
  * 应用级装配(单例;MtdssApplication.onCreate 初始化):IpcClient + 事件
  * hub + 仓库 + fdpass 查询通道 + 收件箱发布器 + 发送链(SAF 面/授权根账本/
  * 源应答 Provider)+ 任务面 VM + 更新编排器(T12)+ 会话/设置 VM + 快捷目录
- * store/watcher(T9,构造即订阅事件流),一次构造、进程生命周期共享。
+ * store/watcher(T9,构造即订阅事件流)+ 前台捕获/同步写回(V4-2m T7/T8),
+ * 一次构造、进程生命周期共享。
  *
  * **构造序即协议序**:hub 与 InboxProvider/SourceProvider 在此订阅事件流
  * (先于任何屏面动作——收件方向的发布/查询请求与发送方向的 startUpload 都
@@ -220,6 +223,42 @@ class Graph(context: Context) {
         loggedIn = session.state.map { it.loggedIn },
         hub = hub,
         scope = appScope,
+    )
+
+    /**
+     * 前台文字捕获实例(V4-2m Task 7 建件;Task 8 上提 app 级单例):观察者
+     * 挂/摘仍归 AppNav 登录态分支宿主(分支重组即挂/摘,行为不变)。上提
+     * 根因 = 同步写回([SyncWriteBack])需读其前台旗(isForeground),原
+     * 实例局部于组合跨层不可达——最小侵入 = 实例住 Graph、宿主改挂本实例
+     * (控制器裁定「上提最小访问」档)。
+     */
+    /** R6h:捕获开关缓存(设置页「自动发送剪切板内容」;app 级单源,
+     * ForegroundCapture 第三闸;默认 true——设置面打开时权威值回填)。 */
+    val clipCaptureEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
+
+    val clipCapture: ForegroundCapture = ForegroundCapture(
+        context = context.applicationContext,
+        ipc = { ipc },
+        loggedIn = { session.state.value.loggedIn == true },
+        engineUp = { MtdssEngine.status.value.phase == MtdssEngine.Phase.RUNNING },
+        scope = appScope,
+        captureEnabled = { clipCaptureEnabled.get() },
+    )
+
+    /**
+     * 同步写回环(V4-2m Task 8;spec §4 裁定 #6):event.clipboard_changed
+     * (hub 分接)→ 登录/开关双闸 → 拉 current 首条 → SyncToSystem 纯决策
+     * → 前台写板(成功 noteEcho 防自捕回环)/toast。构造即订阅 +
+     * clipSyncGet 启动读一次(FavoritesWatcher 同纪律);开关翻转经设置面
+     * 回填(onSyncSetApplied),零轮询。
+     */
+    val syncWriteBack: SyncWriteBack = SyncWriteBack(
+        context = context.applicationContext,
+        ipc = { ipc },
+        loggedIn = { session.state.value.loggedIn == true },
+        foreground = clipCapture::isForeground,
+        scope = appScope,
+        events = hub.clipboardChanged,
     )
 
     /**

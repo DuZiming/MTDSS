@@ -1,0 +1,1593 @@
+# Review package: c1c6a29..7e42321
+
+## Commits
+7e42321 fix(v4p2): T7 评审携带——list 文本预览帽+clipboard.get 全文臂+杂项
+431cfe9 feat(v4p2): 捕获构建核心(1MiB/64 文件/缩略图预算/截断可见)
+32b8ddf docs(v4p2): T7 评审裁定入册——list 文本预览帽 4KiB+clipboard.get 全文臂
+
+## Files changed
+ crates/daemon/Cargo.toml                           |   5 +
+ crates/daemon/src/api.rs                           | 125 ++++-
+ crates/daemon/src/clipboard/capture.rs             | 609 +++++++++++++++++++++
+ crates/daemon/src/clipboard/mod.rs                 |  38 +-
+ crates/daemon/src/clipboard/store.rs               |   4 +-
+ crates/daemon/src/settings.rs                      |   2 +-
+ crates/daemon/src/state.rs                         |   8 +-
+ crates/daemon/tests/clipboard_api_e2e.rs           |  70 ++-
+ crates/daemon/tests/contract_golden.rs             |  77 ++-
+ crates/ipc/contract/clipboard.get.files.req.json   |   1 +
+ crates/ipc/contract/clipboard.get.files.resp.json  |   1 +
+ crates/ipc/contract/clipboard.get.missing.req.json |   1 +
+ .../ipc/contract/clipboard.get.missing.resp.json   |   1 +
+ crates/ipc/contract/clipboard.get.req.json         |   1 +
+ crates/ipc/contract/clipboard.get.resp.json        |   1 +
+ .../ipc/contract/clipboard.list.history.resp.json  |   2 +-
+ crates/ipc/contract/clipboard.list.page.resp.json  |   2 +-
+ .../plans/2026-12-04-mtdss-v4p2-clipboard.md       |   2 +-
+ proto/tests/proto_roundtrip.rs                     |   2 +-
+ 19 files changed, 899 insertions(+), 53 deletions(-)
+
+## Diff
+diff --git a/crates/daemon/Cargo.toml b/crates/daemon/Cargo.toml
+index 2e2c95a..b6762bb 100644
+--- a/crates/daemon/Cargo.toml
++++ b/crates/daemon/Cargo.toml
+@@ -70,20 +70,25 @@ winreg.workspace = true
+ jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+ # Shell 缩略图后端(V4-1 T7):IShellItemImageFactory COM 类型化绑定。
+ # 经 notify-rust→tauri-winrt-notification 链已在 Windows 构建树内
+ # (Cargo.lock 同版 0.62),此处显式直依 + 特性增配,零新增下载。
+ windows = { version = "0.62", features = [
+     "Win32_Foundation",
+     "Win32_Graphics_Gdi",
+     "Win32_System_Com",
+     "Win32_UI_Shell",
+ ] }
++# V4-2 T8 capture 缩略图预算面:JPEG 解码+重编码(Shell q90 产物与远端
++# 字节超 64 KiB 帽时的步降收口;仅 jpeg 特性,免默认全家桶)。V4-1
++# 「Windows 依赖图零增」注的范畴是缩略图**生成**(Shell COM 不动);capture
++# 的字节面预算需要进程内 JPEG 重编,纯 Rust 零 C 依赖。
++image = { version = "0.25", default-features = false, features = ["jpeg"] }
+ # 托盘图标资产解码(V3-2):双弧 S 单色 PNG(brand/exported 四态)
+ png.workspace = true
+ # 文档目录解析(V3-2):收件箱默认落点 文档\MTDSS
+ dirs.workspace = true
+ # 托盘线程的 win32 消息泵(与 tray-icon 内部实现同源,版本对齐其依赖)
+ windows-sys = { version = "0.59", features = [
+     "Win32_Foundation",
+     "Win32_UI_WindowsAndMessaging",
+     # HEIC 转码面(V4-1 T6):libheif.dll 运行时动态加载
+     # (LoadLibraryW/GetProcAddress;仅 heic feature 代码消费,常开零负担)
+diff --git a/crates/daemon/src/api.rs b/crates/daemon/src/api.rs
+index 6fdc8e4..7952644 100644
+--- a/crates/daemon/src/api.rs
++++ b/crates/daemon/src/api.rs
+@@ -22,22 +22,25 @@
+ //! 服务器 qr-claim/qr-approve——候选面拍平投影/裁决状态投影,令牌不出
+ //! IPC);`update.prefs.get/set` 读写更新器偏好(检查/
+ //! 安装开关,M4b Task 10;关检查连带关安装,矛盾组合 -32602);
+ //! `update.check/state/apply` 为更新核心面(M4b Task 11:强制检查/状态
+ //! 快照/下载至 ready;M4 仅 Windows——非 Windows 全臂 UNSUPPORTED_PLATFORM);
+ //! `roots.set` 为授权根热注册(V3-4 §4.1:spec 集整单换入即时生效,空集
+ //! = 恢复直通;非法根服务端丢弃留痕不报错;隐藏根 visible=false 可授权而
+ //! 不可见——对端根列表只出 visible 条目);`preview_open`/`preview_close`
+ //! 为预览回环面(V4-1 T4):文件标识换短时回环句柄 + 127.0.0.1 口凭据
+ //! (仅本机 UI 消费;handle 引用计数/60s 空闲兜底回收,见 preview::handles);
+-//! `clipboard.*` 为超级剪切板面(V4-2 T7,七臂):list(双页投影/过滤/
+-//! 分页)/thumb(b64)/confirm(确定=粘贴+置顶:翻 last_* max-wins + 对端
++//! `clipboard.*` 为超级剪切板面(V4-2 T7 起七臂,T8 评审裁定加 **get**
++//! 臂):list(双页投影/过滤/分页;**text 预览帽**——4 KiB 字节面字符边
++//! 界切,截断附 `text_truncated:true`)/get(条目全文 JSON——text 完整
++//! 无帽,文件条目 files 全列 ≤64;UI 展开行经本臂取全文)/thumb(b64)
++//! /confirm(确定=粘贴+置顶:翻 last_* max-wins + 对端
+ //! 增量推 + event.clipboard_changed;粘贴动作沿 clipwin 命令缝
+ //! clipboard::cmd,Task 9 消费)/delete(墓碑+广播)/import(pending 形态,
+ //! 真读取 Task 9 接线)/capture_get|set(自动捕获开关,settings 默认关,
+ //! 开关沿命令缝通知 clipwin);
+ //! 未知方法回
+ //! -32601。错误码约定:-32602 参数缺失/
+ //! 非法;1 业务失败(验证码错误、服务器拒绝、传输失败报告、远端浏览/操作
+ //! 失败、跨设备拒绝、transfer.* 语义校验[策略超限/dir 非法/任务不存在或
+ //! 已终态]等),message 携带上下文;2 发送互斥占用(仅遗留 send);3 对端
+ //! 离线(list/stat/delete/move/copy,目录快照 online=false 或信令未就绪;
+@@ -165,20 +168,21 @@ impl Dispatcher for ApiDispatcher {
+                 "update.state" => update_state(&state),
+                 "update.apply" => update_apply(&state, params).await,
+                 "list" => ctrl_list(&state, &ctrl, params).await,
+                 "stat" => ctrl_stat(&state, &ctrl, params).await,
+                 "delete" => ctrl_delete(&state, &ctrl, params).await,
+                 "move" => ctrl_move(&state, &ctrl, params).await,
+                 "copy" => ctrl_copy(&state, &ctrl, params).await,
+                 "preview_open" => preview_open(&state, params).await,
+                 "preview_close" => preview_close(&state, params).await,
+                 "clipboard.list" => clipboard_list(&state, params).await,
++                "clipboard.get" => clipboard_get(&state, params).await,
+                 "clipboard.thumb" => clipboard_thumb(&state, params).await,
+                 "clipboard.confirm" => clipboard_confirm(&state, params).await,
+                 "clipboard.delete" => clipboard_delete(&state, params).await,
+                 "clipboard.import" => clipboard_import(&state).await,
+                 "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
+                 "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
+                 other => Err(RpcError {
+                     code: ERR_METHOD_NOT_FOUND,
+                     message: format!("method not found: {other}"),
+                     data: None,
+@@ -2183,25 +2187,26 @@ fn opt_u64(params: &Value, key: &str) -> Result<Option<u64>, RpcError> {
+ }
+ 
+ /// 本机时钟(Unix 毫秒;时钟回拨退 0,store 同款口径)。
+ fn clipboard_now_ms() -> u64 {
+     std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map(|d| d.as_millis() as u64)
+         .unwrap_or(0)
+ }
+ 
+-/// 条目 JSON 投影(纯函数):id/kind/chars/files[{name,size}]/total_size/
+-/// origin_device/last_device/last_copied_ms/thumbs_n 恒在;text 仅文字条目
+-/// (文件条目整键缺省,kind 已判别);truncated_total 仅截断时(未截断整键
+-/// 缺省,与 dir_entry children 同 optional 语义)。键序走 serde_json Value
+-/// 字母序(与 contract golden 同一实现序列化)。
++/// 条目 JSON 投影(**全文形态**,clipboard.get 臂形态):id/kind/chars/
++/// files[{name,size}]/total_size/origin_device/last_device/last_copied_ms/
++/// thumbs_n 恒在;text 仅文字条目且**完整无帽**(文件条目整键缺省,kind
++/// 已判别);truncated_total 仅截断时(未截断整键缺省,与 dir_entry
++/// children 同 optional 语义)。键序走 serde_json Value 字母序(与
++/// contract golden 同一实现序列化)。
+ fn clipboard_entry_json(e: &ClipEntry) -> Value {
+     let mut v = json!({
+         "id": e.id,
+         "kind": if e.is_files { "files" } else { "text" },
+         "chars": e.chars,
+         "files": e
+             .files
+             .iter()
+             .map(|f| json!({ "name": f.name, "size": f.size }))
+             .collect::<Vec<_>>(),
+@@ -2213,20 +2218,54 @@ fn clipboard_entry_json(e: &ClipEntry) -> Value {
+     });
+     if !e.is_files {
+         v["text"] = json!(e.text);
+     }
+     if let Some(t) = e.truncated_total {
+         v["truncated_total"] = json!(t);
+     }
+     v
+ }
+ 
++/// list 页 text 预览帽(4 KiB,**字节面**):超帽在字符边界切(不劈
++/// UTF-8 多字节),截断附 `text_truncated:true`。list 是列表行/卡片预览
++/// 面,巨型文字整段入行既拖 IPC 又拖渲染;展开行的全文经 clipboard.get
++/// 取(控制器裁定,T8)。
++const CLIP_TEXT_PREVIEW_BYTES: usize = 4096;
++
++/// 预览切面:(前缀, 是否截断)。恰帽/帽内原样(false);超帽取前
++/// 4096 字节的字符边界收缩位(true)。
++fn clip_text_preview(text: &str) -> (&str, bool) {
++    if text.len() <= CLIP_TEXT_PREVIEW_BYTES {
++        return (text, false);
++    }
++    let mut cut = CLIP_TEXT_PREVIEW_BYTES;
++    while !text.is_char_boundary(cut) {
++        cut -= 1;
++    }
++    (&text[..cut], true)
++}
++
++/// 条目 JSON 投影(list 页形态):全文投影 + text 预览帽(仅文字条目;
++/// 截断附 text_truncated 键,未截断整键缺省——truncated_total 同 optional
++/// 语义)。
++fn clipboard_entry_list_json(e: &ClipEntry) -> Value {
++    let mut v = clipboard_entry_json(e);
++    if !e.is_files {
++        let (preview, cut) = clip_text_preview(&e.text);
++        v["text"] = json!(preview);
++        if cut {
++            v["text_truncated"] = json!(true);
++        }
++    }
++    v
++}
++
+ /// current 页投影(纯函数):每 last_device 最新一条——entries() 降序
+ /// (平局 id 升序)保序去重,首见即该设备最新(平局取 id 小者,确定性);
+ /// 出序即整体降序。
+ fn clipboard_project_current(entries: Vec<ClipEntry>) -> Vec<ClipEntry> {
+     let mut seen = std::collections::HashSet::new();
+     entries
+         .into_iter()
+         .filter(|e| seen.insert(e.last_device.clone()))
+         .collect()
+ }
+@@ -2270,41 +2309,56 @@ async fn clipboard_list(state: &Arc<DaemonState>, params: Value) -> Result<Value
+         ClipListTab::Current => clipboard_project_current(entries),
+         ClipListTab::History => clipboard_filter_entries(entries, filter, &q),
+     };
+     let total = page_entries.len();
+     let entries_page: Vec<Value> = page_entries
+         .into_iter()
+         // u64 → usize:64 位目标无损;越界值(理论不可达,参数面已校验
+         // 非负)钳到 usize::MAX = 全跳,语义仍是空窗
+         .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+         .take(usize::try_from(limit).unwrap_or(CLIP_LIST_LIMIT_CAP as usize))
+-        .map(|e| clipboard_entry_json(&e))
++        .map(|e| clipboard_entry_list_json(&e))
+         .collect();
+     Ok(json!({ "entries": entries_page, "total": total }))
+ }
+ 
++/// `clipboard.get {id}` → 条目全文 JSON(text 完整无预览帽;文件条目与
++/// list 同形,files 全列 ≤64)。list 页 text 有 4 KiB 预览帽(UI 展开行
++/// 经本臂取全文,控制器裁定 T8)。未知 id = 业务错(状态相关,非参数错)。
++async fn clipboard_get(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
++    let id = need_str(&params, "id")?;
++    let entry = state
++        .clipboard()
++        .get(&id)
++        .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
++    Ok(clipboard_entry_json(&entry))
++}
++
+ /// `clipboard.thumb {id, index}` → `{jpeg_b64}`。index 须落在条目缩略图
+ /// 张数内(越界 = 业务错);blob 缺席(退役/悬空引用)= 业务错「缩略图
+ /// 缺席」——UI 回退类型图标的判据文案。未知 id 同业务错(状态相关,非
+ /// 参数错)。
+ async fn clipboard_thumb(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+     let id = need_str(&params, "id")?;
+     let index = opt_u64(&params, "index")?.ok_or_else(|| RpcError {
+         code: ERR_INVALID_PARAMS,
+         message: "缺少或非法参数: index".into(),
+         data: None,
+     })?;
+     let store = state.clipboard();
+     let entry = store.get(&id).ok_or_else(|| {
+         RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}"))
+     })?;
+-    let r = entry.thumbs.get(index as usize).ok_or_else(|| {
++    // u64 → usize 一致性(T8 评审携带;32 位目标下巨下标即参数错,不截断)
++    let index =
++        usize::try_from(index).map_err(|_| RpcError::new(ERR_INVALID_PARAMS, "非法参数: index"))?;
++    let r = entry.thumbs.get(index).ok_or_else(|| {
+         RpcError::new(ERR_BUSINESS, format!("缩略图下标越界: {index}"))
+     })?;
+     let bytes = store.thumb_bytes(r).ok_or_else(|| {
+         RpcError::new(ERR_BUSINESS, "缩略图缺席".to_string())
+     })?;
+     use base64::Engine as _;
+     Ok(json!({
+         "jpeg_b64": base64::engine::general_purpose::STANDARD.encode(bytes),
+     }))
+ }
+@@ -2793,24 +2847,25 @@ mod tests {
+             text: text.to_string(),
+             chars: text.chars().count() as u32,
+             origin_device: dev.into(),
+             last_device: dev.into(),
+             last_copied_ms: ts,
+             origin_ms: ts,
+             ..Default::default()
+         }
+     }
+ 
+-    /// 条目 JSON 形状(键面/可选键语义):文字条目带 text、无
+-    /// truncated_total;文件条目带 truncated_total、text 整键缺省;files
+-    /// 元素恰 {name,size};键名 snake_case(UI/契约面)。serde_json Value
+-    /// 键序字母序,与 contract golden 同一实现序列化。
++    /// 条目 JSON 形状(键面/可选键语义;**全文投影** = clipboard.get 臂
++    /// 形态):文字条目带 text(完整)、无 truncated_total;文件条目带
++    /// truncated_total、text 整键缺省;files 元素恰 {name,size};键名
++    /// snake_case(UI/契约面)。serde_json Value 键序字母序,与 contract
++    /// golden 同一实现序列化。
+     #[test]
+     fn clipboard_entry_json_shapes() {
+         let t = clip_text("契约 Hello", 42, "dev-a");
+         let v = clipboard_entry_json(&t);
+         assert_eq!(
+             v,
+             json!({
+                 "id": t.id,
+                 "kind": "text",
+                 "text": "契约 Hello",
+@@ -2855,20 +2910,64 @@ mod tests {
+                 "origin_device": "dev-b",
+                 "last_device": "dev-b",
+                 "last_copied_ms": 7,
+                 "thumbs_n": 1,
+                 "truncated_total": 7,
+             }),
+             "文件条目形状(text 整键缺省): {v}"
+         );
+     }
+ 
++    /// list 预览帽(T8 评审裁定,4 KiB 字节面):短文原样无标记键;恰
++    /// 4096 字节不截;超帽字符边界切 + text_truncated:true(多字节不劈
++    /// ——切点收缩到边界);文件条目整键不受影响;get 投影(全文)不戴帽。
++    #[test]
++    fn clipboard_list_text_preview_cap() {
++        // 短文:list = 全文,无 text_truncated 键
++        let short = clip_text("契约 Hello", 42, "dev-a");
++        let v = clipboard_entry_list_json(&short);
++        assert_eq!(v["text"], json!("契约 Hello"));
++        assert!(v.get("text_truncated").is_none(), "未截断整键缺省");
++        // 恰帽(4096 ASCII 字节):不截
++        let exact = clip_text(&"a".repeat(CLIP_TEXT_PREVIEW_BYTES), 1, "dev-a");
++        let v = clipboard_entry_list_json(&exact);
++        assert_eq!(v["text"].as_str().map(str::len), Some(CLIP_TEXT_PREVIEW_BYTES));
++        assert!(v.get("text_truncated").is_none(), "恰帽不截");
++        // 超帽(4097 ASCII):切 4096 + 标记
++        let over = clip_text(&"a".repeat(CLIP_TEXT_PREVIEW_BYTES + 1), 1, "dev-a");
++        let v = clipboard_entry_list_json(&over);
++        assert_eq!(v["text"].as_str().map(str::len), Some(CLIP_TEXT_PREVIEW_BYTES));
++        assert_eq!(v["text_truncated"], json!(true));
++        // 多字节边界:3 字节汉字排满切点附近——切点必须落在字符边界
++        // (4096 = 1365×3 + 1 → 收缩到 4095 = 恰 1365 个整字)
++        let mb = "\u{6587}".repeat(2000); // 6000 字节
++        let v = clipboard_entry_list_json(&clip_text(&mb, 1, "dev-a"));
++        let preview = v["text"].as_str().unwrap();
++        assert!(preview.len() < CLIP_TEXT_PREVIEW_BYTES, "切点收缩: {}", preview.len());
++        assert_eq!(preview.len() % 3, 0, "整字边界: {}", preview.len());
++        assert_eq!(preview, "\u{6587}".repeat(1365), "4095 字节 = 1365 整字");
++        assert_eq!(v["text_truncated"], json!(true));
++        // get 投影(全文形态)对同条目不截、无标记键
++        let g = clipboard_entry_json(&clip_text(&mb, 1, "dev-a"));
++        assert_eq!(g["text"].as_str().map(str::len), Some(6000));
++        assert!(g.get("text_truncated").is_none());
++        // 文件条目:list 投影不进 text 预览面(text 整键缺省保持)
++        let f = ClipEntry {
++            id: "f".into(),
++            is_files: true,
++            ..clip_text("ignored", 1, "dev-a")
++        };
++        let v = clipboard_entry_list_json(&f);
++        assert!(v.get("text").is_none());
++        assert!(v.get("text_truncated").is_none());
++    }
++
+     /// current 投影:每 last_device 恰一条(最新;输入降序时首见即最新,
+     /// 平局 id 升序取小者),出序整体降序。
+     #[test]
+     fn clipboard_project_current_keeps_latest_per_device() {
+         let entries = vec![
+             clip_text("f", 100, "dev-b"),
+             clip_text("a2", 90, "dev-a"), // dev-a 最新
+             clip_text("a1", 80, "dev-a"), // dev-a 旧(出局)
+             clip_text("b-old", 70, "dev-b"), // dev-b 旧(出局)
+             clip_text("c", 70, "dev-c"),  // 平局时刻在列
+diff --git a/crates/daemon/src/clipboard/capture.rs b/crates/daemon/src/clipboard/capture.rs
+new file mode 100644
+index 0000000..cb05176
+--- /dev/null
++++ b/crates/daemon/src/clipboard/capture.rs
+@@ -0,0 +1,609 @@
++//! 捕获构建纯核心(V4-2 T8):系统剪切板内容 → 剪切板条目的预算收口面。
++//!
++//! 三个入口(语义 brief 钉死):
++//! - [`build_text_entry`]:文字条目。超 [`TEXT_CAPTURE_CAP`] 拒收(恰 1 MiB
++//!   收;字节面比较);chars = UTF-16 码元数(Windows 剪切板语义,非
++//!   `chars().count()`);total_size = UTF-8 字节长。
++//! - [`build_files_entry`]:文件条目本机源(CF_HDROP 路径表)。存在性过滤
++//!   (metadata ok 且 is_file;**目录剔除**——CF_HDROP 可携文件夹,本波只
++//!   收文件,文件夹复制留待后续任务),剔空 None;先按 path 排序规范化
++//!   再截 [`FILES_PER_ENTRY_CAP`] 帽(id 稳定面,store 边界同口径);截断
++//!   时 `truncated_total = Some(post-filter 真实总数)`;前 ≤
++//!   [`THUMBS_PER_ENTRY`] 张图片类文件(扩展名表)生缩略图。
++//! - [`remote_thumbs`]:in-Synshu 远端复制(Task 10 接线)的对端缩略图拉
++//!   取——镜像 preview 的 ThumbRequest 发起缝
++//!   ([`CtrlPool::preview_thumb`](crate::ctrl::CtrlPool::preview_thumb)),
++//!   至多 4 路径,错误/空字节跳过该张(少于 4 张合法);纯传输面,零
++//!   store 写。
++//!
++//! ## 缩略图预算(by construction,不靠运气)
++//!
++//! 单张恒 ≤[`THUMB_MAX_BYTES`],收口在 [`budget_thumb`]/[`encode_budgeted`]:
++//! - 帽内字节**原样过**(零重编,字节保真——对端/Shell 产物不劣化);
++//! - 超帽:解码 → 预缩到 [`THUMB_WIDTH`] 宽内 → 质量步降重编码(q=85 起,
++//!   每轮 −10,地板 40;q=40 仍超 → 0.75× 降采样后从 85 重启;尺寸地板
++//!   16px,再不可压 = 弃该张 None)。每轮产出一检查一,循环必有界(尺寸
++//!   严格递减),输出超帽的字节**不可能**离开本函数。
++//!
++//! ## 结构拆分裁定(本文件核心形态)
++//!
++//! 纯核心 [`build_files_entry_with_thumbs`] + 薄包装 [`build_files_entry`]:
++//! 核心收 id/total_size/排序/缩略图预算/store 落 blob(注入 store,零
++//! 文件系统/COM 触碰),测试以合成缩略图字节直驱;包装只做存在性过滤、
++//! 元数据读取与本机缩略图生成。**拆分原因**:本机缩略图后端是平台缝——
++//! Windows 走 Shell COM(`thumb_win::shell_thumbnail`,覆盖图片/视频/
++//! PDF/HEIC),非 Windows 走 image 解码;COM 面不适合作单测断言(实机
++//! 冒烟波覆盖,preview/thumb*.rs 既有 COM 行为测试同口径),核心的预算
++//! 与 id 语义才是本任务的契约,必须可直驱。
++//!
++//! 依赖注:`image`(jpeg 编解码)本就全平台进 daemon 依赖图(非
++//! Windows 是缩略图后端;Windows 侧 V4-2 起补 jpeg 特性——预算重编需要
++//! 进程内 JPEG 解码,Shell 产物/远端字节超帽时收口,零 C 依赖)。
++//! 缩略图刻意**不走** preview 的 thumb-tmp LRU 缓存:捕获是人手速事件,
++//! 重生成廉价,缓存属预览浏览面的收益面。
++
++use std::io::Cursor;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use super::{
++    files_entry_id, text_entry_id, ClipEntry, ClipFile, ThumbRef, FILES_PER_ENTRY_CAP,
++    TEXT_CAPTURE_CAP, THUMB_MAX_BYTES, THUMB_WIDTH, THUMBS_PER_ENTRY,
++};
++use super::ClipboardStore;
++use crate::state::DaemonState;
++
++/// 文字条目构建(见模块注):超帽 None,其余字段按捕获语义落定
++/// (origin/last_device 同源,时刻 = now_ms)。
++pub(crate) fn build_text_entry(device: &str, text: &str, now_ms: u64) -> Option<ClipEntry> {
++    // 帽在字节面(严格大于才拒;恰 1 MiB 收)。String 恒合法 UTF-8,无
++    // 半字符面;截断不拒收的口径下超限 = 事件整体不入条(brief 钉死 None)。
++    if text.len() > TEXT_CAPTURE_CAP {
++        return None;
++    }
++    Some(ClipEntry {
++        id: text_entry_id(text),
++        is_files: false,
++        text: text.to_string(),
++        // Windows 剪切板语义:UTF-16 码元计数(≠ chars().count();代理对
++        // 计 2)。
++        chars: text.encode_utf16().count() as u32,
++        total_size: text.len() as u64,
++        origin_device: device.to_string(),
++        last_device: device.to_string(),
++        last_copied_ms: now_ms,
++        origin_ms: now_ms,
++        ..Default::default()
++    })
++}
++
++/// 文件条目构建本机源(薄包装;语义见模块注)。剔空 None。
++pub(crate) fn build_files_entry(
++    store: &Arc<ClipboardStore>,
++    origin_device: &str,
++    paths: &[PathBuf],
++    now_ms: u64,
++) -> Option<ClipEntry> {
++    // 存在性过滤:metadata ok 且 is_file(目录剔除——CF_HDROP 可携文件夹,
++    // 本波只收文件,见模块注;缺席/StatError 路径静默剔除)。
++    let mut files: Vec<ClipFile> = Vec::new();
++    for p in paths {
++        let Ok(meta) = std::fs::metadata(p) else {
++            continue;
++        };
++        if !meta.is_file() {
++            continue;
++        }
++        files.push(ClipFile {
++            path: p.to_string_lossy().into_owned(),
++            name: p
++                .file_name()
++                .map(|n| n.to_string_lossy().into_owned())
++                .unwrap_or_default(),
++            size: meta.len(),
++            mtime: meta
++                .modified()
++                .ok()
++                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
++                .and_then(|d| i64::try_from(d.as_millis()).ok())
++                .unwrap_or(0),
++        });
++    }
++    // 截断面按 post-filter 真实总数计(brief 钉死口径):排序规范化先行
++    // (id 稳定面,store 边界同口径),剔空 None,再截帽。
++    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
++    let total = files.len();
++    if total == 0 {
++        return None;
++    }
++    files.truncate(FILES_PER_ENTRY_CAP);
++    // 缩略图:前 ≤4 张图片类文件(截帽后的保留面)本机生成。
++    let thumb_paths: Vec<PathBuf> = files.iter().map(|f| PathBuf::from(&f.path)).collect();
++    let thumbs: Vec<Vec<u8>> = pick_thumb_paths(&thumb_paths)
++        .iter()
++        .filter_map(|p| local_thumb_jpeg(p))
++        .collect();
++    let mut e = build_files_entry_with_thumbs(store, origin_device, files, thumbs);
++    // 截断可见面与时刻面归包装(核心签名无 now/总数入参,拆分裁定)。
++    e.truncated_total = (total > FILES_PER_ENTRY_CAP)
++        .then(|| u32::try_from(total).unwrap_or(u32::MAX));
++    e.last_copied_ms = now_ms;
++    e.origin_ms = now_ms;
++    Some(e)
++}
++
++/// 文件条目构建纯核心(brief 拆分裁定):files_meta 取已截帽的 ≤64 条
++/// (超帽真实总数与时刻面由调用方补——truncated_total 语义归包装),缩略
++/// 图传任意来源的 JPEG 字节,预算收口在本核心(见模块注)。
++pub(crate) fn build_files_entry_with_thumbs(
++    store: &Arc<ClipboardStore>,
++    origin_device: &str,
++    mut files_meta: Vec<ClipFile>,
++    thumbs: Vec<Vec<u8>>,
++) -> ClipEntry {
++    // id 稳定面:排序规范化先行(乱序载荷同 id;store upsert 再兜一道)。
++    files_meta.sort_unstable_by(|a, b| a.path.cmp(&b.path));
++    let total_size = files_meta.iter().map(|f| f.size).sum();
++    // 缩略图:张数帽 + 逐张预算收口(by construction ≤ THUMB_MAX_BYTES;
++    // 不可压/解不开的弃张)→ store 落 blob 换引用。
++    let refs: Vec<ThumbRef> = thumbs
++        .into_iter()
++        .take(THUMBS_PER_ENTRY)
++        .filter_map(budget_thumb)
++        .map(|jpeg| store.put_thumb(&jpeg))
++        .collect();
++    ClipEntry {
++        id: files_entry_id(origin_device, &files_meta),
++        is_files: true,
++        // 文字面恒空(文件条目无文字,model 注)
++        text: String::new(),
++        chars: 0,
++        files: files_meta,
++        thumbs: refs,
++        total_size,
++        origin_device: origin_device.to_string(),
++        last_device: origin_device.to_string(),
++        // 时刻面与截断面由调用方补(包装);直驱方(Task 10)同规。
++        last_copied_ms: 0,
++        origin_ms: 0,
++        truncated_total: None,
++    }
++}
++
++/// 远端缩略图拉取(Task 10 接线;见模块注):前 [`THUMBS_PER_ENTRY`] 路
++/// 径逐张走 ThumbRequest;错误/空字节跳过。预算不在此(核心收口)。
++pub(crate) async fn remote_thumbs(
++    state: &Arc<DaemonState>,
++    device: &str,
++    paths: &[PathBuf],
++) -> Vec<Vec<u8>> {
++    let mut out = Vec::new();
++    for p in paths.iter().take(THUMBS_PER_ENTRY) {
++        // mtime/size 恒 0 =「不可得」proto 口径(路径表入参无元数据;源端
++        // thumb 应答不做声明 size 核对,键面一致性归 0 值稳定键)。
++        let req = mtdss_proto::ctrl::ThumbRequest {
++            path: p.to_string_lossy().into_owned(),
++            mtime: 0,
++            size: 0,
++            width: THUMB_WIDTH,
++        };
++        match state.ctrl().preview_thumb(state, device, req).await {
++            Ok(r) if !r.jpeg.is_empty() => out.push(r.jpeg),
++            // 空字节 = 源端提不出缩略图(降级面);错误 = 对端离线/旧端不
++            // 识变体——均跳过该张(fewer than 4 合法)。
++            Ok(_) => {}
++            Err(err) => {
++                tracing::debug!(?err, device, "远端缩略图拉取失败,跳过该张");
++            }
++        }
++    }
++    out
++}
++
++/// 图片类路径挑选(扩展名表;输入序前 [`THUMBS_PER_ENTRY`] 张)。
++fn pick_thumb_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
++    paths
++        .iter()
++        .filter(|p| is_image_ext(p))
++        .take(THUMBS_PER_ENTRY)
++        .cloned()
++        .collect()
++}
++
++/// 图片类扩展名判定(brief 钉死词表;大小写不敏感)。
++fn is_image_ext(path: &Path) -> bool {
++    matches!(
++        path.extension()
++            .and_then(|e| e.to_str())
++            .map(|e| e.to_ascii_lowercase())
++            .as_deref(),
++        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "tiff")
++    )
++}
++
++/// 本机源缩略图生成(平台缝,见模块注):None = 无后端/提不出缩略图。
++/// Windows 臂与 preview 同源后端(Shell COM,覆盖图片/视频/PDF/HEIC;
++/// SIIGBF_THUMBNAILONLY 提不出如实失败),产物 q90 JPEG → 字节面预算。
++#[cfg(windows)]
++fn local_thumb_jpeg(path: &Path) -> Option<Vec<u8>> {
++    budget_thumb(crate::preview::thumb_win::shell_thumbnail(path, THUMB_WIDTH)?)
++}
++
++/// 本机源缩略图生成(非 Windows:image 解码臂,preview/thumb.rs
++/// image_thumb 同口径:扩展名预筛 + 解码 + 预缩)→ 像素面预算。
++#[cfg(not(windows))]
++fn local_thumb_jpeg(path: &Path) -> Option<Vec<u8>> {
++    let img = image::ImageReader::open(path).ok()?.decode().ok()?;
++    encode_budgeted(img.thumbnail(THUMB_WIDTH, u32::MAX))
++}
++
++/// 字节面预算收口(见模块注):帽内原样过;超帽解码重编。
++fn budget_thumb(bytes: Vec<u8>) -> Option<Vec<u8>> {
++    if bytes.len() <= THUMB_MAX_BYTES {
++        return Some(bytes);
++    }
++    let img = image::load_from_memory(&bytes).ok()?;
++    encode_budgeted(img.thumbnail(THUMB_WIDTH, u32::MAX))
++}
++
++/// 像素面预算编码(见模块注):质量步降 + 0.75× 降采样重试。恒 ≤ 帽
++/// (逐轮产出一检查一;尺寸地板 16px,再不可压 = 弃张 None)。
++fn encode_budgeted(img: image::DynamicImage) -> Option<Vec<u8>> {
++    let mut img = img;
++    let mut q: u8 = 85;
++    loop {
++        let mut out = Vec::new();
++        image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut out), q)
++            .encode_image(&img)
++            .ok()?;
++        if out.len() <= THUMB_MAX_BYTES {
++            return Some(out);
++        }
++        if q > 40 {
++            q = 40.max(q.saturating_sub(10));
++            continue;
++        }
++        // q=40 仍超:0.75× 降采样,质量重启 85;地板 16px 以下放弃。
++        let (w, h) = (img.width(), img.height());
++        if w <= 16 || h <= 16 {
++            return None;
++        }
++        img = img.resize(w * 3 / 4, h * 3 / 4, image::imageops::FilterType::Triangle);
++        q = 85;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    use std::sync::Arc;
++
++    /// 测试 store(临时 home)。
++    fn test_store() -> (tempfile::TempDir, Arc<ClipboardStore>) {
++        let dir = tempfile::tempdir().unwrap();
++        let store = ClipboardStore::start(dir.path());
++        (dir, store)
++    }
++
++    /// 合成小 JPEG(8×8 纯色 q85;恒 ≤ 帽,直过预算面)。
++    fn tiny_jpeg() -> Vec<u8> {
++        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
++            8,
++            8,
++            image::Rgb([10, 200, 30]),
++        ));
++        let mut out = Vec::new();
++        image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut out), 85)
++            .encode_image(&img)
++            .expect("小图现编");
++        assert!(out.len() <= THUMB_MAX_BYTES, "夹具应帽内: {}", out.len());
++        out
++    }
++
++    /// 合成高熵大 JPEG(512×512 伪噪声 q100;恒超帽——预算步降面的输入)。
++    fn big_noise_jpeg() -> Vec<u8> {
++        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(512, 512, |x, y| {
++            // 确定性伪噪声(逐像素哈希;JPEG 最坏输入)
++            let v = (x.wrapping_mul(73856_093).wrapping_mul(31) ^ y.wrapping_mul(19349_663)) as u8;
++            image::Rgb([v, v.rotate_left(3), !v])
++        }));
++        let mut out = Vec::new();
++        image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut out), 100)
++            .encode_image(&img)
++            .expect("噪声大图现编");
++        assert!(out.len() > THUMB_MAX_BYTES, "夹具必须超帽: {}", out.len());
++        out
++    }
++
++    /// 造临时真实文件,返回路径(内容 n 字节,便于 size 断言)。
++    fn tmp_file(dir: &Path, name: &str, bytes: usize) -> PathBuf {
++        let p = dir.join(name);
++        std::fs::write(&p, vec![b'a'; bytes]).expect("夹具建文件");
++        p
++    }
++
++    // ---------- ① 文字帽(brief Step 1①:恰 1 MiB 收、1 MiB+1 丢) ----------
++
++    #[test]
++    fn text_exact_cap_passes_and_over_rejected() {
++        let exact = "a".repeat(TEXT_CAPTURE_CAP);
++        let e = build_text_entry("dev-a", &exact, 42).expect("恰 1 MiB 必收");
++        assert_eq!(e.total_size as usize, TEXT_CAPTURE_CAP, "total_size = UTF-8 字节");
++        assert_eq!(e.chars as usize, TEXT_CAPTURE_CAP, "ASCII: UTF-16 码元 = 字节");
++        assert_eq!(e.id, text_entry_id(&exact));
++        assert_eq!(e.text, exact);
++        assert!(!e.is_files);
++        assert_eq!(e.origin_device, "dev-a");
++        assert_eq!(e.last_device, "dev-a", "捕获即最后复制者");
++        assert_eq!(e.last_copied_ms, 42);
++        assert_eq!(e.origin_ms, 42);
++        assert_eq!(e.truncated_total, None, "文字条目无截断面");
++
++        let over = "a".repeat(TEXT_CAPTURE_CAP + 1);
++        assert!(build_text_entry("dev-a", &over, 42).is_none(), "1 MiB+1 必丢");
++
++        // 多字节边界:349525×3 + 1 = 1048576 = 恰帽(尾接 ASCII 补齐边界)
++        let cjk = "\u{6587}".repeat(349_525); // 「文」3 字节
++        let exact_mb = format!("{cjk}a");
++        assert_eq!(exact_mb.len(), TEXT_CAPTURE_CAP);
++        let e = build_text_entry("dev-a", &exact_mb, 1).expect("多字节恰帽必收");
++        assert_eq!(e.chars as usize, 349_525 + 1, "BMP 汉字 = 1 个 UTF-16 码元");
++        let over_mb = format!("{exact_mb}a");
++        assert_eq!(over_mb.len(), TEXT_CAPTURE_CAP + 1);
++        assert!(build_text_entry("dev-a", &over_mb, 1).is_none(), "帽比较在字节面");
++    }
++
++    /// chars = UTF-16 码元(Windows 剪切板语义):emoji = 代理对 2 码元
++    /// (`chars().count()` 是 1——本断言钉死两者区分)。
++    #[test]
++    fn text_chars_are_utf16_units() {
++        let s = "a\u{1F600}\u{6587}"; // a + 😀(代理对)+ 文
++        assert_eq!(s.chars().count(), 3);
++        let e = build_text_entry("dev-a", s, 1).expect("小文必收");
++        assert_eq!(e.chars, 4, "UTF-16 码元:1 + 2(代理对)+ 1");
++        assert_eq!(e.total_size, 8, "UTF-8 字节:1 + 4 + 3");
++    }
++
++    // ---------- ② 文件帽/过滤(brief Step 1②/④) ----------
++
++    #[test]
++    fn files_filtering_dirs_missing_and_truncation() {
++        let (dir, store) = test_store();
++        // 65 真实文件 + 1 目录 + 1 不存在路径
++        let mut paths: Vec<PathBuf> = (0..65)
++            .map(|i| tmp_file(dir.path(), &format!("f{i:02}.txt"), 10))
++            .collect();
++        let subdir = dir.path().join("子目录");
++        std::fs::create_dir_all(&subdir).unwrap();
++        paths.push(subdir);
++        paths.push(dir.path().join("不存在的文件.txt"));
++
++        let e = build_files_entry(&store, "dev-a", &paths, 42).expect("65 真实文件在场");
++        assert_eq!(e.files.len(), FILES_PER_ENTRY_CAP, "截到帽 64");
++        assert_eq!(
++            e.truncated_total,
++            Some(65),
++            "truncated_total = post-filter 真实总数(目录/缺席不计)"
++        );
++        // 排序规范化 + 目录/缺席剔除
++        let names: Vec<&str> = e.files.iter().map(|f| f.name.as_str()).collect();
++        assert!(names.iter().all(|n| n.ends_with(".txt")), "目录剔除: {names:?}");
++        let mut sorted = e.files.clone();
++        sorted.sort_by(|a, b| a.path.cmp(&b.path));
++        assert_eq!(e.files, sorted, "files 已按 path 规范化排序");
++        assert_eq!(e.total_size, 640, "total_size = 64×10 字节");
++
++        // 恰 64 真实 → 不截断(None)
++        let paths64: Vec<PathBuf> = paths.iter().take(64).cloned().collect();
++        let e = build_files_entry(&store, "dev-a", &paths64, 42).expect("64 文件在场");
++        assert_eq!(e.files.len(), 64);
++        assert_eq!(e.truncated_total, None, "恰帽不截断");
++
++        // 64 真实 + 1 缺席 → post-filter 64 = 不截断(None)
++        let mut mix = paths64.clone();
++        mix.push(dir.path().join("缺席.txt"));
++        let e = build_files_entry(&store, "dev-a", &mix, 42).expect("仍 64 在场");
++        assert_eq!(e.files.len(), 64);
++        assert_eq!(e.truncated_total, None, "截断面按 post-filter 计,缺席不触发");
++
++        // 全缺席 / 空表 → None
++        let ghosts = vec![dir.path().join("幽灵1"), dir.path().join("幽灵2")];
++        assert!(build_files_entry(&store, "dev-a", &ghosts, 42).is_none(), "剔空 None");
++        assert!(build_files_entry(&store, "dev-a", &[], 42).is_none(), "空表 None");
++    }
++
++    /// 元数据面:name = file_name(lossy)、size = 实字节、mtime 毫秒 > 0
++    /// (刚写盘的真实文件)。origin/last 字段按捕获语义落定。
++    #[test]
++    fn files_metadata_fields_and_capture_fields() {
++        let (dir, store) = test_store();
++        let p = tmp_file(dir.path(), "报告 最终版.txt", 123);
++        let e = build_files_entry(&store, "dev-b", &[p.clone()], 99).expect("在场");
++        assert_eq!(e.files.len(), 1);
++        let f = &e.files[0];
++        assert_eq!(f.name, "报告 最终版.txt");
++        assert_eq!(f.size, 123);
++        assert!(f.mtime > 0, "刚写盘文件 mtime 可得: {}", f.mtime);
++        assert_eq!(e.origin_device, "dev-b");
++        assert_eq!(e.last_device, "dev-b");
++        assert_eq!(e.last_copied_ms, 99);
++        assert_eq!(e.origin_ms, 99);
++        assert!(e.is_files);
++    }
++
++    /// ④ id 稳定(brief Step 1④):同集不同序输入 → 同 id(排序规范化
++    /// 先于 id 计算);异集异 id。
++    #[test]
++    fn files_id_stable_under_reordering() {
++        let (dir, store) = test_store();
++        let a = tmp_file(dir.path(), "a.txt", 1);
++        let b = tmp_file(dir.path(), "b.txt", 2);
++        let c = tmp_file(dir.path(), "c.txt", 3);
++        let e1 = build_files_entry(&store, "dev-a", &[a.clone(), b.clone(), c.clone()], 1)
++            .expect("在场");
++        let e2 = build_files_entry(&store, "dev-a", &[c, a.clone(), b], 1).expect("在场");
++        assert_eq!(e1.id, e2.id, "乱序输入排序规范化后同 id");
++        assert_eq!(e1.files, e2.files, "文件表逐项一致(含排序)");
++        // 异集(少一份)异 id
++        let e3 = build_files_entry(&store, "dev-a", &[a], 1).expect("在场");
++        assert_ne!(e1.id, e3.id, "集合变化必须换 id");
++    }
++
++    // ---------- ③ 缩略图预算(brief Step 1③) ----------
++
++    /// 扩展名判定矩阵(brief 词表;大小写不敏感;非图片/无扩展名 false)。
++    #[test]
++    fn image_ext_matrix() {
++        for yes in [
++            "a.jpg", "a.jpeg", "a.PNG", "x.GIF", "b.webp", "b.bmp", "照片.heic", "t.TIFF",
++        ] {
++            assert!(is_image_ext(Path::new(yes)), "{yes} 应判图片");
++        }
++        for no in ["a.txt", "a.jpgx", "noext", "a.", "a.tar.gz"] {
++            assert!(!is_image_ext(Path::new(no)), "{no} 不应判图片");
++        }
++    }
++
++    /// 挑选面:输入序前 4 张图片类;非图片不产(空)。
++    #[test]
++    fn pick_thumb_paths_caps_at_four_and_skips_non_image() {
++        let mk = |n: &str| PathBuf::from(n);
++        let paths = vec![
++            mk("1.txt"),
++            mk("2.jpg"),
++            mk("3.png"),
++            mk("4.jpeg"),
++            mk("5.webp"),
++            mk("6.bmp"),
++            mk("7.heic"),
++            mk("8.txt"),
++        ];
++        let picked = pick_thumb_paths(&paths);
++        assert_eq!(
++            picked,
++            vec![mk("2.jpg"), mk("3.png"), mk("4.jpeg"), mk("5.webp")],
++            "输入序前 4 张图片类(第 7 张越帽不取)"
++        );
++        assert!(pick_thumb_paths(&[mk("a.txt")]).is_empty(), "非图片不产缩略图");
++    }
++
++    /// 核心预算面(brief Step 1③ 的纯核心直驱形态):超帽大图走重编码
++    /// 路径 → 产出 ≤64KiB 且可解码、宽 ≤256;帽内小图字节保真直过;5 张
++    /// 输入收 4 张帽;核心 truncated_total 恒 None(截断面归包装)。
++    #[test]
++    fn core_thumb_budget_cap_and_passthrough() {
++        let (_dir, store) = test_store();
++        let small = tiny_jpeg();
++        let big = big_noise_jpeg();
++        let files_meta = vec![ClipFile {
++            path: "C:\\x\\a.png".into(),
++            name: "a.png".into(),
++            size: 3,
++            mtime: 5,
++        }];
++        let thumbs = vec![
++            small.clone(),
++            small.clone(),
++            small.clone(),
++            big.clone(),
++            small.clone(), // 第 5 张:越 THUMBS_PER_ENTRY 帽不取
++        ];
++        let e = build_files_entry_with_thumbs(&store, "dev-a", files_meta.clone(), thumbs);
++        assert_eq!(e.thumbs.len(), 4, "缩略图 4 张帽");
++        assert!(e.truncated_total.is_none(), "核心不设截断面(包装补)");
++        assert_eq!(e.total_size, 3);
++        assert_eq!(e.id, files_entry_id("dev-a", &files_meta));
++        // 字节面:逐张 ≤ 帽;前 3 张 = 小图字节保真(零重编直过)
++        let mut saw_big = false;
++        for (i, r) in e.thumbs.iter().enumerate() {
++            let bytes = store.thumb_bytes(r).expect("blob 在场");
++            assert!(bytes.len() <= THUMB_MAX_BYTES, "第 {i} 张 {} 超帽", bytes.len());
++            if bytes == small {
++                continue;
++            }
++            // 大图那张:重编码产物可解码且预缩到 THUMB_WIDTH 宽内
++            saw_big = true;
++            let img = image::load_from_memory(&bytes).expect("重编码产物可解码");
++            assert!(img.width() <= THUMB_WIDTH, "预算面预缩宽 ≤256: {}", img.width());
++        }
++        assert!(saw_big, "超帽夹具必经重编码臂(字节保真面之外)");
++    }
++
++    /// 预算函数直驱:小图恒等过;大图噪声(重编码最坏输入)经步降+降采
++    /// 样后 ≤ 帽且可解码。
++    #[test]
++    fn budget_thumb_passthrough_and_recompress() {
++        let small = tiny_jpeg();
++        assert_eq!(budget_thumb(small.clone()).unwrap(), small, "帽内字节保真");
++        let big = big_noise_jpeg();
++        let out = budget_thumb(big).expect("噪声大图应可压入帽(步降+降采样)");
++        assert!(out.len() <= THUMB_MAX_BYTES, "预算输出 {} 必 ≤ 帽", out.len());
++        image::load_from_memory(&out).expect("预算输出可解码");
++        // 解不开的垃圾字节(名义超帽)→ 弃该张(None)
++        let junk = vec![0xFFu8; THUMB_MAX_BYTES + 1];
++        assert!(budget_thumb(junk).is_none(), "解码失败弃张");
++    }
++
++    /// 核心排序面:乱序 files_meta → 排序规范化后铸 id(与手排一致)。
++    #[test]
++    fn core_sorts_files_meta_before_id() {
++        let (_dir, store) = test_store();
++        let mk = |p: &str, s: u64| ClipFile {
++            path: p.into(),
++            name: "n".into(),
++            size: s,
++            mtime: 1,
++        };
++        let fwd = vec![mk("C:\\a", 1), mk("C:\\b", 2)];
++        let rev = vec![mk("C:\\b", 2), mk("C:\\a", 1)];
++        let e1 = build_files_entry_with_thumbs(&store, "dev-a", fwd.clone(), vec![]);
++        let e2 = build_files_entry_with_thumbs(&store, "dev-a", rev, vec![]);
++        assert_eq!(e1.id, e2.id, "核心先排序再铸 id");
++        assert_eq!(e1.id, files_entry_id("dev-a", &fwd), "规范化序 = 手排升序");
++        assert_eq!(e1.files, fwd);
++    }
++
++    // ---------- remote_thumbs(离线快错面) ----------
++
++    /// 离线(无会话)对端:快错路径 → 空表(少 4 张合法;不 panic 不悬等)
++    /// 。在线拉取面 = ctrl e2e 域( ThumbRequest 发起缝既有),此处只钉
++    /// 纯传输面的降级语义。
++    #[tokio::test]
++    async fn remote_thumbs_offline_is_empty() {
++        let home = tempfile::tempdir().unwrap();
++        let state = test_state(home.path());
++        let paths = vec![PathBuf::from("/远端/a.jpg"), PathBuf::from("/远端/b.png")];
++        let out = remote_thumbs(&state, "dev-离线", &paths).await;
++        assert!(out.is_empty(), "离线快错 = 空表: {}", out.len());
++    }
++
++    /// 测试态(独立临时 home;preview/thumb.rs tests 同款装配面)。
++    fn test_state(home: &Path) -> Arc<DaemonState> {
++        let (events, _) = tokio::sync::broadcast::channel(16);
++        #[cfg(windows)]
++        let update = Arc::new(crate::update::UpdateService::new(
++            crate::update::UpdateConfig::default(),
++            events.clone(),
++            tokio::sync::watch::channel(false).0,
++        ));
++        #[cfg(not(windows))]
++        let update = ();
++        Arc::new(
++            DaemonState::load(
++                home,
++                home.join("inbox"),
++                None,
++                crate::inbox_dest::staging_dir(home),
++                false,
++                false,
++                Default::default(),
++                Default::default(),
++                crate::ctrl::ctrl_default_tuning(),
++                events,
++                update,
++            )
++            .expect("测试态装配"),
++        )
++    }
++}
+diff --git a/crates/daemon/src/clipboard/mod.rs b/crates/daemon/src/clipboard/mod.rs
+index 1c6a52f..39785ff 100644
+--- a/crates/daemon/src/clipboard/mod.rs
++++ b/crates/daemon/src/clipboard/mod.rs
+@@ -1,60 +1,60 @@
+ //! 剪切板(V4-2 超级剪切板):条目模型、合并规则与本地存储。
+ //!
+-//! 本模块汇出五面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
++//! 本模块汇出六面:[`model`](T2:条目/文件/墓碑类型、id 哈希、proto 双向
+ //! 转换、常量)、[`merge`](T4:合并规则/轮换/digest 折叠哈希)、[`store`]
+ //! (T3:内存权威 + 250ms 去抖原子写 + 轮换/保险丝 + blob)、[`serve`]
+ //! (T5:ctrl 响应端三臂 digest/push 单帧、fetch 流式,serve 双缝链头)、
+-//! [`sync`](T6:发起端同步 actor——连接即对账/在线增量广播/旧端跳过)。
++//! [`sync`](T6:发起端同步 actor——连接即对账/在线增量广播/旧端跳过)、
++//! [`cmd`](T7:clipwin 命令缝与变更事件)、[`capture`](T8:捕获构建纯
++//! 核心——上限/缩略图预算/远端缩略图拉取)。
+ //!
+-//! **窄豁免注**(T3 摘除 T2 的模块级 `#![allow]` 后的逐面留因):捕获
+-//! (Task 8)面接线前,`model` 的捕获上限、id 哈希面在 crate 内尚无消费
+-//! 点(proto 转换面已由 T5 serve 接线),`store` 的 api/capture 面消费
+-//! 未齐(api 七臂 T7/capture T8;sync 面 T6 已接)——各自 `#[allow]` 上
+-//! 注明接线任务,到任务即摘。
++//! **豁免注**:T2/T3 的模块级 `#[allow(dead_code)]`(model/store)已随
++//! T8 捕获面接线摘除——model 的捕获上限、id 哈希与 store 的 put_thumb
++//! 自 T8 起有 crate 消费点;`capture` 自身仍带豁免(接线面挂线于 T9
++//! clipwin 与 T10 远端复制,到任务即摘)。
+ 
+ pub(crate) mod merge;
+-// model 内捕获(Task 8)面接线前暂无 crate 消费点(proto 转换面 T5 起
+-// 经 serve 消费)。
+-#[allow(dead_code)]
++// model 消费面已齐(T5 proto 转换 + T7 api/id 缝 + T8 捕获上限与 id 哈希
++// )——T3 挂的模块级豁免摘除。
+ pub(crate) mod model;
+-// store 的消费面 T5 已接 state 句柄/serve 三臂/digest;T6 已接 sync
+-// 面(digest/entries/get/tombstones/thumb_bytes/upsert/delete/sweep);
+-// T7 已接 api 七臂(entries/get/upsert/delete/tombstones/thumb_bytes/
+-// put_thumb/flush 间接);剩余面挂线于 Task 8(capture):接线前整模块
+-// 暂宽 dead_code,消费齐即摘。
+-#[allow(dead_code)]
++// store 消费面已齐(T5/T6/T7 + T8 capture 的 put_thumb)——豁免摘除。
+ pub(crate) mod store;
+ /// ctrl 响应端三臂(V4-2 T5):serve 双缝统一链头,语义见 [`serve`]。
+ pub(crate) mod serve;
+ /// 发起端同步 actor(V4-2 T6):连接即对账/在线增量/旧端跳过,语义见
+ /// [`sync`]。
+ pub(crate) mod sync;
+ /// 命令通道缝与变更事件(V4-2 T7):ClipCmd 类型、通道常量与
+ /// event.clipboard_changed 唯一发射点,语义见 [`cmd`]。
+ pub(crate) mod cmd;
++/// 捕获构建纯核心(V4-2 T8):文字/文件条目构建、缩略图预算与远端缩略
++/// 图拉取,语义见 [`capture`]。接线面挂线于 T9(clipwin 读现行剪切板 →
++/// build_*)与 T10(in-Synshu 远端复制 → remote_thumbs/core)——接线前
++/// 暂宽 dead_code,消费即摘。
++#[allow(dead_code)]
++pub(crate) mod capture;
+ 
+ // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
+ // 与存储常量。
+ pub(crate) use model::{
+     ClipEntry, ClipFile, ClipTomb, ThumbRef, HISTORY_KEEP, HISTORY_TTL_MS, STORE_FUSE_BYTES,
+     TOMB_TTL_MS, WRITE_DEBOUNCE_MS,
+ };
+ pub(crate) use store::ClipboardStore;
+ 
+ // 已接线(T6 ctrl.rs 连接钩点消费面):sync actor 的对账入口。
+ pub(crate) use sync::on_peer_ready;
+ 
+ // 已接线(T5 serve 的线上形态转换):serve.rs 为 crate 内唯一消费面。
+ pub(crate) use model::{from_proto, to_proto};
+ 
+ // 已接线(T7 api 七臂 + state 通道缝):命令类型与事件发射点(事件名
+ // 常量 cmd 内自消费,不外借)。
+ pub(crate) use cmd::{emit_changed, ClipCmd, CLIP_CMD_CAP};
+ 
+-// 待接线(Task 8 捕获的上限与 id 哈希;id 哈希的 text_entry_id 已由 T5
+-// lib.rs 注入缝消费,其余待 Task 8):窄豁免至接线即摘。
+-#[allow(unused_imports)]
++// 已接线(T8 capture 消费的上限与 id 哈希;text_entry_id 另有 T5 lib.rs
++// 注入缝)。
+ pub(crate) use model::{
+     files_entry_id, text_entry_id, FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES,
+     THUMB_WIDTH, THUMBS_PER_ENTRY,
+ };
+diff --git a/crates/daemon/src/clipboard/store.rs b/crates/daemon/src/clipboard/store.rs
+index 60375dc..b931d3d 100644
+--- a/crates/daemon/src/clipboard/store.rs
++++ b/crates/daemon/src/clipboard/store.rs
+@@ -78,21 +78,23 @@ struct StoreInner {
+     /// id → 墓碑(30 天 TTL 过期同写路径清扫)。
+     tombs: HashMap<String, ClipTomb>,
+ }
+ 
+ /// 剪切板本地存储(见模块注)。
+ pub(crate) struct ClipboardStore {
+     /// 内存权威面。
+     inner: Mutex<StoreInner>,
+     /// 写线程邮槽(Dirty/Flush)。
+     tx: Sender<WriteMsg>,
+-    /// 写线程成功落盘计数(测试缝:去抖合并断言面,生产零负担)。
++    /// 写线程成功落盘计数(测试缝:去抖合并断言面,生产零负担——仅
++    /// 测试构建消费,模块豁免摘除后的窄留因)。
++    #[cfg_attr(not(test), allow(dead_code))]
+     writes: Arc<AtomicU64>,
+     /// 数据根(home)。
+     home: PathBuf,
+ }
+ 
+ impl ClipboardStore {
+     /// 启动装配:建 home、读镜像入内存(损坏改名 `.bad-<ts>` 留底后从
+     /// 空重开,自愈走对端对账——见模块注)、拉起专属写线程。任何异常
+     /// 不拦 daemon 启动(可丢便利数据口径)。
+     pub(crate) fn start(home: &Path) -> Arc<Self> {
+diff --git a/crates/daemon/src/settings.rs b/crates/daemon/src/settings.rs
+index 756aa90..2b31186 100644
+--- a/crates/daemon/src/settings.rs
++++ b/crates/daemon/src/settings.rs
+@@ -20,21 +20,21 @@ use crate::session::write_private;
+ 
+ /// update_auto_check 的 serde 字段缺省(D8:自动检查默认开)。
+ fn default_true() -> bool {
+     true
+ }
+ 
+ /// settings.json 内容:字段缺失或整个文件缺失均回退默认(serde default;
+ /// Default 手写即 D8 默认面:autostart=false、recv_dir=None、
+ /// update_auto_check=true(检查默认开)、update_auto_install=false(安装
+ /// 默认关)、V4-2 T7 clipboard_capture=false(spec §1#12 自动捕获默认
+-/// 关))。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
++/// 关)。文件缺失与字段缺失同口径——两条路径都从本实现取值,默认
+ /// 只写一处,不因派生 Default 的 bool 零值把检查默认翻成关)。
+ #[derive(Serialize, Deserialize, Debug, Clone)]
+ #[serde(default)]
+ pub struct Settings {
+     /// 开机自启(Windows 上与 HKCU Run 的 MTDSS 值同步)。
+     pub autostart: bool,
+     /// 接收目录覆盖;None = 使用 `{home}/inbox`。存字符串便于手改。
+     pub recv_dir: Option<String>,
+     /// 自动检查更新(D8 默认开;D4 父子耦合:关闭即连带关自动安装,
+     /// 收口在 DaemonState::set_update_check 一处)。
+diff --git a/crates/daemon/src/state.rs b/crates/daemon/src/state.rs
+index b3d15b5..2befcf9 100644
+--- a/crates/daemon/src/state.rs
++++ b/crates/daemon/src/state.rs
+@@ -531,23 +531,25 @@ impl DaemonState {
+         settings.update_auto_install = enabled;
+         settings.save(&self.home)?;
+         Ok(())
+     }
+ 
+     /// 剪切板自动捕获开关(V4-2 T7,settings 权威;spec §1#12 默认关)。
+     pub(crate) fn clipboard_capture(&self) -> bool {
+         self.settings.lock().unwrap().clipboard_capture
+     }
+ 
+-    /// 设置剪切板自动捕获:仅持久化(先落盘后翻内存,set_update_install
+-    /// 同款写序)。监听挂/摘的 clipwin 通知不在本方法——api 臂在成功返回
+-    /// 后沿命令通道发 Listen(纯持久化失败即不发,开关与监听不劈叉)。
++    /// 设置剪切板自动捕获:仅持久化(先翻内存后落盘,set_update_install
++    /// 同款写序——落盘失败内存已翻,读面即时生效;开关可重入,重启读盘
++    /// 回旧值,无危害半程态)。监听挂/摘的 clipwin 通知不在本方法——api
++    /// 臂在成功返回后沿命令通道发 Listen(纯持久化失败即不发,开关与监
++    /// 听不劈叉)。
+     pub(crate) fn set_clipboard_capture(&self, enabled: bool) -> Result<()> {
+         let mut settings = self.settings.lock().unwrap();
+         settings.clipboard_capture = enabled;
+         settings.save(&self.home)?;
+         Ok(())
+     }
+ 
+     /// 剪切板命令通道 best-effort 发送(V4-2 T7;语义见 clipboard::cmd):
+     /// 满即弃 + debug 留痕(clipwin 滞塞不回压 IPC 面);接收端已被领走且
+     /// 弃(窗亡)同路径。无窗在场时命令照常缓冲(Task 9 接线瞬间不丢)。
+diff --git a/crates/daemon/tests/clipboard_api_e2e.rs b/crates/daemon/tests/clipboard_api_e2e.rs
+index 823de2e..6b244af 100644
+--- a/crates/daemon/tests/clipboard_api_e2e.rs
++++ b/crates/daemon/tests/clipboard_api_e2e.rs
+@@ -1,15 +1,17 @@
+-//! 剪切板 IPC 七臂行为测试(V4-2 T7,daemon_basic 同款:进程内单 daemon
+-//! + IpcClient,离线稳态——七臂全部纯本地面,不涉 ctrl/信令):
++//! 剪切板 IPC 面行为测试(V4-2 T7 七臂 + T8 评审裁定的 get 臂,daemon_basic
++//! 同款:进程内单 daemon + IpcClient,离线稳态——各臂纯本地面,不涉
++//! ctrl/信令):
+ //! - list:空仓双页、降序、current 每 last_device 最新投影、filter/q
+ //!   (不区分大小写子串)、offset/limit 分页(total=过滤后计数)、参数
+-//!   校验 -32602;
++//!   校验 -32602;text 预览帽(4 KiB 字节面字符边界切 + text_truncated);
++//! - get:全文臂(text 完整无帽;文件条目与 list 同形;未知 id 业务错);
+ //! - thumb:b64 往返、越界/缺 blob/未知 id 的业务错误;
+ //! - confirm:置顶语义——同文不重复、last_device/last_copied_ms 翻新、
+ //!   event.clipboard_changed 广播、未知 id 业务错误;
+ //! - delete:墓碑落库(条目消失)+ 幂等(条目不在场同样 ok);
+ //! - import:pending 形态(真读取 Task 9 clipwin 接线);
+ //! - capture_get/set:默认 OFF(spec §1#12)、set 翻面、跨重启持久。
+ 
+ use base64::Engine as _;
+ use mtdss_daemon::{Daemon, DaemonOpts};
+ use mtdss_ipc::{EventFrame, IpcClient, RpcError};
+@@ -343,20 +345,82 @@ async fn import_returns_pending_shape() {
+     let c = IpcClient::connect(home.path()).await.unwrap();
+     let r = call(&c, "clipboard.import", json!({})).await.unwrap();
+     assert_eq!(
+         r,
+         json!({ "entry_id": Value::Null, "pending": true }),
+         "本波 pending 形态(真读取 Task 9 接线)"
+     );
+     daemon.shutdown().await.unwrap();
+ }
+ 
++/// get 臂(T8 评审裁定)+ list 预览帽联动:短文 list=get 同文;长文
++/// (>4 KiB)list 页 text 截到 4096 字节(字符边界)+ text_truncated
++/// 标记,get 臂回完整全文无标记键;未知 id 业务错误。
++#[tokio::test]
++async fn get_returns_full_text_and_list_previews_cap() {
++    let home = tempfile::tempdir().unwrap();
++    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
++    let c = IpcClient::connect(home.path()).await.unwrap();
++
++    // 短文:list 与 get 同文(无标记键)
++    let id_short = inject_text(&daemon, "契约短文", now_ms(), "dev-a");
++    let r = clip_list(&c, "history", "text", "", 0, 60).await;
++    let card = r["entries"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|e| e["id"] == json!(id_short))
++        .unwrap();
++    assert_eq!(card["text"], json!("契约短文"));
++    assert!(card.get("text_truncated").is_none());
++
++    // 长文(13 + 5000 = 5013 字节 > 帽 4096;13 字节前缀 + x 序,切点落边界)
++    let big = format!("{}{}", "契约长文:", "x".repeat(5000));
++    let id_big = inject_text(&daemon, &big, now_ms(), "dev-a");
++    let r = clip_list(&c, "history", "text", "", 0, 60).await;
++    let card = r["entries"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|e| e["id"] == json!(id_big))
++        .unwrap()
++        .clone();
++    assert_eq!(
++        card["text"].as_str().map(str::len),
++        Some(4096),
++        "list 页 text 恰前 4096 字节: {}",
++        card["text"].as_str().unwrap().len()
++    );
++    assert_eq!(card["text"], json!(format!("{}{}", "契约长文:", "x".repeat(4083))));
++    assert_eq!(card["text_truncated"], json!(true));
++
++    // get:全文 5013 字节,无截断键
++    let full = call(&c, "clipboard.get", json!({ "id": id_big })).await.unwrap();
++    assert_eq!(full["text"], json!(big), "get 回完整全文");
++    assert_eq!(full["text"].as_str().map(str::len), Some(5013));
++    assert!(full.get("text_truncated").is_none(), "get 无预览截断键");
++
++    // 文件条目 get:与 list 同形(无 text 键)
++    let id_file = inject_file(&daemon, "样本.png", now_ms(), "dev-a", b"jpeg");
++    let full = call(&c, "clipboard.get", json!({ "id": id_file })).await.unwrap();
++    assert_eq!(full["kind"], "files");
++    assert!(full.get("text").is_none());
++    assert_eq!(full["files"][0]["name"], json!("样本.png"));
++
++    // 未知 id 业务错误
++    let e = call(&c, "clipboard.get", json!({ "id": "不存在" })).await.unwrap_err();
++    assert_eq!(e.code, 1);
++    assert_eq!(e.message, "条目不存在: 不存在");
++
++    daemon.shutdown().await.unwrap();
++}
++
+ #[tokio::test]
+ async fn capture_switch_defaults_off_and_persists_across_restart() {
+     let home = tempfile::tempdir().unwrap();
+     let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+     let c = IpcClient::connect(home.path()).await.unwrap();
+ 
+     let r = call(&c, "clipboard.capture_get", json!({})).await.unwrap();
+     assert_eq!(r, json!({ "enabled": false }), "默认 OFF(spec §1#12)");
+ 
+     let r = call(&c, "clipboard.capture_set", json!({ "enabled": true })).await.unwrap();
+diff --git a/crates/daemon/tests/contract_golden.rs b/crates/daemon/tests/contract_golden.rs
+index ffcc74e..6b289d3 100644
+--- a/crates/daemon/tests/contract_golden.rs
++++ b/crates/daemon/tests/contract_golden.rs
+@@ -143,20 +143,29 @@ const RECV_DIR_SAMPLE: &str = "/mtdss/contract-inbox";
+ // 永久可复现。id = sha256(文本)/文件 id = sha256(device+有序 path+size+
+ // mtime)(model.rs 同算法,本文件自算;不入 golden 的字段不预置,serde
+ // default 补齐)。
+ const CLIP_TEXT_A: &str = "契约文本·甲";
+ const CLIP_TEXT_B: &str = "契约文本·乙";
+ const CLIP_DEV_A: &str = "dev-甲机";
+ const CLIP_DEV_B: &str = "dev-乙机";
+ const CLIP_TS_A: u64 = 1_760_000_000_000;
+ const CLIP_TS_B: u64 = 1_760_000_050_000;
+ const CLIP_TS_FILE: u64 = 1_760_000_100_000;
++/// 长文样本时刻(比 CLIP_TS_A 旧 1s:current 页 dev-甲机 取 text-a,
++/// 长文不进卡——current golden 不因本样本漂移;仅 history 页在列)。
++const CLIP_TS_BIG: u64 = CLIP_TS_A - 1_000;
++/// list text 预览帽(T8 评审裁定)的固定样本:5013 字节(13 + 5000)>帽
++/// 4096。q 过滤词「契约文本」不命中本样本(「契约长文」)——既有 q golden
++/// 不漂移。id 随文(clip_text_id),get 臂回全文(5013 字节)钉「无帽」。
++fn clip_big_text() -> String {
++    format!("{}{}", "契约长文:", "x".repeat(5000))
++}
+ const CLIP_FILE_NAME: &str = "样本.png";
+ const CLIP_FILE_PATH: &str = "C:\\契约\\样本.png";
+ const CLIP_FILE_SIZE: u64 = 4096;
+ const CLIP_FILE_MTIME: i64 = 1_760_000_000_000;
+ /// 文件条目 truncated_total 线形态样本(capture 只在 >64 文件截断时置值,
+ /// spec §2;此处钉「可选键在场 + 整数形态」,数值非生产可达形态,
+ /// list.resp.entries.json 样本帧同一手法)。
+ const CLIP_TRUNCATED_TOTAL: u32 = 7;
+ /// 缩略图 blob 名与固定字节(preset 落盘,thumb golden = 其 b64;悬挂引用
+ /// 样本:引用在场而 blob 缺席 = UI 回退类型图标的「缩略图缺席」错误契约)。
+@@ -514,24 +523,27 @@ fn preset_home(home: &Path, self_id: &str) {
+         },
+     ]);
+     std::fs::write(
+         home.join("tasks.json"),
+         serde_json::to_string_pretty(&recs).expect("任务记录序列化"),
+     )
+     .expect("写预置 tasks.json");
+ 
+     // ---- V4-2 T7 剪切板预置:clipboard.json + 缩略图 blob ----
+     // 两条文字条目(两设备)+ 一条带缩略图与 truncated_total 的文件条目 +
+-    // 一条悬挂缩略图引用(ghost blob 不落盘)的条目——「缩略图缺席」错误
+-    // 契约的原料。store::load 不轮换(写路径收口),超龄时标原样入内存。
++    // 一条 >4 KiB 长文(T8 list 预览帽/get 全文臂契约的原料)+ 一条悬挂
++    // 缩略图引用(ghost blob 不落盘)的条目——「缩略图缺席」错误契约的
++    // 原料。store::load 不轮换(写路径收口),超龄时标原样入内存。
+     let id_a = clip_text_id(CLIP_TEXT_A);
+     let id_b = clip_text_id(CLIP_TEXT_B);
++    let big_text = clip_big_text();
++    let id_big = clip_text_id(&big_text);
+     let files_b = vec![serde_json::json!({
+         "path": CLIP_FILE_PATH,
+         "name": CLIP_FILE_NAME,
+         "size": CLIP_FILE_SIZE,
+         "mtime": CLIP_FILE_MTIME,
+     })];
+     let id_file = clip_files_id(CLIP_DEV_B, CLIP_FILE_PATH, CLIP_FILE_SIZE, CLIP_FILE_MTIME);
+     let clip = serde_json::json!({
+         "entries": [
+             {
+@@ -548,20 +560,26 @@ fn preset_home(home: &Path, self_id: &str) {
+                 "thumbs": [{ "file": CLIP_THUMB_GHOST }],
+                 "originDevice": CLIP_DEV_B, "lastDevice": CLIP_DEV_B,
+                 "lastCopiedMs": CLIP_TS_B, "originMs": CLIP_TS_B,
+             },
+             {
+                 "id": id_a, "isFiles": false,
+                 "text": CLIP_TEXT_A, "chars": CLIP_TEXT_A.chars().count(),
+                 "originDevice": CLIP_DEV_A, "lastDevice": CLIP_DEV_A,
+                 "lastCopiedMs": CLIP_TS_A, "originMs": CLIP_TS_A,
+             },
++            {
++                "id": id_big, "isFiles": false,
++                "text": big_text, "chars": big_text.chars().count(),
++                "originDevice": CLIP_DEV_A, "lastDevice": CLIP_DEV_A,
++                "lastCopiedMs": CLIP_TS_BIG, "originMs": CLIP_TS_BIG,
++            },
+         ],
+         "tombstones": [],
+     });
+     std::fs::write(
+         home.join("clipboard.json"),
+         serde_json::to_string_pretty(&clip).expect("剪切板预置序列化"),
+     )
+     .expect("写预置 clipboard.json");
+     let thumbs_dir = home.join("clipboard-thumbs");
+     std::fs::create_dir_all(&thumbs_dir).expect("建缩略图 blob 目录");
+@@ -1308,40 +1326,54 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
+             .await;
+         assert_eq!(parse_result(&resp), json!({ "entries": [], "total": 0 }));
+         put(&mut g, "clipboard.list", req, resp);
+         drop(c0);
+         pristine.shutdown().await.expect("pristine daemon 收摊");
+     }
+ 
+     // 预置态 id(与 preset_home 同源;golden 断言与帧共用):
+     let id_a = clip_text_id(CLIP_TEXT_A);
+     let id_b = clip_text_id(CLIP_TEXT_B);
++    let id_big = clip_text_id(&clip_big_text());
+     let id_file = clip_files_id(CLIP_DEV_B, CLIP_FILE_PATH, CLIP_FILE_SIZE, CLIP_FILE_MTIME);
+ 
+-    // 历史页:预置三条按 last_copied_ms 降序(文件条目 > text-b > text-a);
+-    // 键序走 serde_json Value 字母序(daemon 侧同实现,逐字节可比)。
++    // 历史页:预置四条按 last_copied_ms 降序(文件条目 > text-b > text-a >
++    // 长文);键序走 serde_json Value 字母序(daemon 侧同实现,逐字节可比)。
++    // 长文条目钉 list 预览帽契约(T8 评审裁定):text = 前 4096 字节
++    // (「契约长文:」13 字节 + 4083 个 x,恰在字符边界)+ 截断标记键。
++    let big_text = clip_big_text();
+     let (req, resp) = c
+         .rpc(
+             "clipboard.list",
+             json!({ "tab": "history", "filter": "all", "q": "", "offset": 0, "limit": 60 }),
+         )
+         .await;
+     let r = parse_result(&resp);
+-    assert_eq!(r["total"], 3, "预置三条: {r}");
+-    assert_eq!(r["entries"].as_array().map(Vec::len), Some(3));
++    assert_eq!(r["total"], 4, "预置四条: {r}");
++    assert_eq!(r["entries"].as_array().map(Vec::len), Some(4));
+     assert_eq!(r["entries"][0]["id"], id_file);
+     assert_eq!(r["entries"][0]["kind"], "files");
+     assert_eq!(r["entries"][0]["truncated_total"], CLIP_TRUNCATED_TOTAL);
+     assert_eq!(r["entries"][1]["id"], id_b, "text-b 次新");
+     assert_eq!(r["entries"][1]["kind"], "text");
+     assert!(r["entries"][1].get("truncated_total").is_none(), "未截断缺省: {r}");
++    assert!(r["entries"][1].get("text_truncated").is_none(), "短文无预览截断键: {r}");
+     assert_eq!(r["entries"][2]["id"], id_a);
++    assert_eq!(r["entries"][3]["id"], id_big, "长文殿后(最旧)");
++    assert_eq!(r["entries"][3]["text_truncated"], json!(true), "预览帽截断标记: {r}");
++    let preview_text = r["entries"][3]["text"].as_str().expect("预览 text 在场");
++    assert_eq!(preview_text.len(), 4096, "list 页 text 恰前 4096 字节");
++    assert_eq!(
++        preview_text,
++        format!("{}{}", "契约长文:", "x".repeat(4096 - 13)),
++        "切点在字符边界(帽内完整字节,无半字)"
++    );
+     put(&mut g, "clipboard.list.history", req, resp);
+ 
+     // 当前页:每 last_device 最新一条投影(dev-乙机=文件条目,dev-甲机=
+     // text-a),再整体降序 = 2 张卡片;total = 卡片数。filter/q 不作用于
+     // 本页(投影语义,api.rs 注)。
+     let (req, resp) = c
+         .rpc(
+             "clipboard.list",
+             json!({ "tab": "current", "filter": "all", "q": "", "offset": 0, "limit": 60 }),
+         )
+@@ -1358,30 +1390,30 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
+             "clipboard.list",
+             json!({ "tab": "history", "filter": "all", "q": "契约文本", "offset": 0, "limit": 60 }),
+         )
+         .await;
+     let r = parse_result(&resp);
+     assert_eq!(r["total"], 2, "q 命中两条文字条目: {r}");
+     assert_eq!(r["entries"][0]["id"], id_b);
+     assert_eq!(r["entries"][1]["id"], id_a);
+     put(&mut g, "clipboard.list.q", req, resp);
+ 
+-    // 过滤 + 分页:filter=text 收两条,offset=1 limit=1 取第二条(text-a);
+-    // total = 过滤后计数(分页不减)。
++    // 过滤 + 分页:filter=text 收三条(text-b/text-a/长文),offset=1
++    // limit=1 取第二条(text-a);total = 过滤后计数(分页不减)。
+     let (req, resp) = c
+         .rpc(
+             "clipboard.list",
+             json!({ "tab": "history", "filter": "text", "q": "", "offset": 1, "limit": 1 }),
+         )
+         .await;
+     let r = parse_result(&resp);
+-    assert_eq!(r["total"], 2, "total 为过滤后计数: {r}");
++    assert_eq!(r["total"], 3, "total 为过滤后计数: {r}");
+     assert_eq!(r["entries"].as_array().map(Vec::len), Some(1));
+     assert_eq!(r["entries"][0]["id"], id_a, "窗口取过滤序第 2 条");
+     put(&mut g, "clipboard.list.page", req, resp);
+ 
+     // 缩略图:blob 在场 → jpeg_b64(固定字节固定编码);
+     // 悬挂引用(blob 缺席)→ 业务错误「缩略图缺席」(UI 回退类型图标)。
+     let (req, resp) = c
+         .rpc("clipboard.thumb", json!({ "id": id_file, "index": 0 }))
+         .await;
+     let r = parse_result(&resp);
+@@ -1394,20 +1426,47 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
+     put(&mut g, "clipboard.thumb", req, resp);
+ 
+     let (req, resp) = c
+         .rpc("clipboard.thumb", json!({ "id": id_b, "index": 0 }))
+         .await;
+     let (code, msg) = parse_error(&resp);
+     assert_eq!(code, 1, "缩略图缺席是业务错误");
+     assert_eq!(msg, "缩略图缺席", "文案钉死(UI 回退判据)");
+     put(&mut g, "clipboard.thumb.missing", req, resp);
+ 
++    // get(T8 评审裁定):全文臂——长文条目回完整 text(5013 字节,无
++    // text_truncated 键;list 预览帽只作用于 list 页);文件条目与 list
++    // 同形(files 全列);未知 id = 业务错。时点在 confirm/delete 之前
++    // (写路径轮换会把超龄条目退役,见 fixture 注)。
++    let (req, resp) = c.rpc("clipboard.get", json!({ "id": id_big })).await;
++    let r = parse_result(&resp);
++    assert_eq!(r["text"], json!(big_text), "get 回完整全文(无预览帽)");
++    assert_eq!(r["text"].as_str().map(str::len), Some(5013));
++    assert!(r.get("text_truncated").is_none(), "get 无预览截断键");
++    assert_eq!(r["kind"], "text");
++    assert_eq!(r["chars"], big_text.chars().count());
++    put(&mut g, "clipboard.get", req, resp);
++
++    let (req, resp) = c.rpc("clipboard.get", json!({ "id": id_file })).await;
++    let r = parse_result(&resp);
++    assert_eq!(r["kind"], "files");
++    assert!(r.get("text").is_none(), "文件条目 text 整键缺省");
++    assert_eq!(r["files"][0]["name"], CLIP_FILE_NAME);
++    assert_eq!(r["files"][0]["size"], CLIP_FILE_SIZE);
++    put(&mut g, "clipboard.get.files", req, resp);
++
++    let (req, resp) = c.rpc("clipboard.get", json!({ "id": "不存在的 id" })).await;
++    let (code, msg) = parse_error(&resp);
++    assert_eq!(code, 1, "未知 id 是业务错误");
++    assert_eq!(msg, "条目不存在: 不存在的 id");
++    put(&mut g, "clipboard.get.missing", req, resp);
++
+     // import(手动导入):daemon 侧本波为「测试注入缝」形态——命令入
+     // clipwin 缝,真读取 Task 9 接线;响应恒 pending 形态。
+     let (req, resp) = c.rpc("clipboard.import", json!({})).await;
+     assert_eq!(parse_result(&resp), json!({ "entry_id": null, "pending": true }));
+     put(&mut g, "clipboard.import", req, resp);
+ 
+     // 自动捕获开关:缺省 OFF(spec §1#12,fixture home 无 settings.json =
+     // 全新装机同源)→ set 落盘翻面 → get true。
+     let (req, resp) = c.rpc("clipboard.capture_get", json!({})).await;
+     assert_eq!(parse_result(&resp), json!({ "enabled": false }), "默认关");
+diff --git a/crates/ipc/contract/clipboard.get.files.req.json b/crates/ipc/contract/clipboard.get.files.req.json
+new file mode 100644
+index 0000000..131370b
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.get.files.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.get","params":{"id":"3d3c4f6cc539b93c9f9cef4786378d0c21b64a7f57c89b9057f77773bfd13474"}}
+diff --git a/crates/ipc/contract/clipboard.get.files.resp.json b/crates/ipc/contract/clipboard.get.files.resp.json
+new file mode 100644
+index 0000000..8c0d3b3
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.get.files.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"chars":0,"files":[{"name":"样本.png","size":4096}],"id":"3d3c4f6cc539b93c9f9cef4786378d0c21b64a7f57c89b9057f77773bfd13474","kind":"files","last_copied_ms":1760000100000,"last_device":"dev-乙机","origin_device":"dev-乙机","thumbs_n":1,"total_size":4096,"truncated_total":7}}
+diff --git a/crates/ipc/contract/clipboard.get.missing.req.json b/crates/ipc/contract/clipboard.get.missing.req.json
+new file mode 100644
+index 0000000..ac1ce39
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.get.missing.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.get","params":{"id":"不存在的 id"}}
+diff --git a/crates/ipc/contract/clipboard.get.missing.resp.json b/crates/ipc/contract/clipboard.get.missing.resp.json
+new file mode 100644
+index 0000000..fbb4bb2
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.get.missing.resp.json
+@@ -0,0 +1 @@
++{"error":{"code":1,"message":"条目不存在: 不存在的 id"},"id":1}
+diff --git a/crates/ipc/contract/clipboard.get.req.json b/crates/ipc/contract/clipboard.get.req.json
+new file mode 100644
+index 0000000..29ae495
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.get.req.json
+@@ -0,0 +1 @@
++{"id":1,"jsonrpc":"2.0","method":"clipboard.get","params":{"id":"ef3d85d4b6f60ee687edc6245a2ea6c48e90b41e93b3ae26f62ac85f7612c9f4"}}
+diff --git a/crates/ipc/contract/clipboard.get.resp.json b/crates/ipc/contract/clipboard.get.resp.json
+new file mode 100644
+index 0000000..adf6f45
+--- /dev/null
++++ b/crates/ipc/contract/clipboard.get.resp.json
+@@ -0,0 +1 @@
++{"id":1,"result":{"chars":5005,"files":[],"id":"ef3d85d4b6f60ee687edc6245a2ea6c48e90b41e93b3ae26f62ac85f7612c9f4","kind":"text","last_copied_ms":1759999999000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约长文:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","thumbs_n":0,"total_size":0}}
+diff --git a/crates/ipc/contract/clipboard.list.history.resp.json b/crates/ipc/contract/clipboard.list.history.resp.json
+index c751806..88b6e5f 100644
+--- a/crates/ipc/contract/clipboard.list.history.resp.json
++++ b/crates/ipc/contract/clipboard.list.history.resp.json
+@@ -1 +1 @@
+-{"id":1,"result":{"entries":[{"chars":0,"files":[{"name":"样本.png","size":4096}],"id":"3d3c4f6cc539b93c9f9cef4786378d0c21b64a7f57c89b9057f77773bfd13474","kind":"files","last_copied_ms":1760000100000,"last_device":"dev-乙机","origin_device":"dev-乙机","thumbs_n":1,"total_size":4096,"truncated_total":7},{"chars":6,"files":[],"id":"048669702a7b91043fb42f296808277374cfcb31956d346785949052fd54a2df","kind":"text","last_copied_ms":1760000050000,"last_device":"dev-乙机","origin_device":"dev-乙机","text":"契约文本·乙","thumbs_n":1,"total_size":0},{"chars":6,"files":[],"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4","kind":"text","last_copied_ms":1760000000000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":3}}
++{"id":1,"result":{"entries":[{"chars":0,"files":[{"name":"样本.png","size":4096}],"id":"3d3c4f6cc539b93c9f9cef4786378d0c21b64a7f57c89b9057f77773bfd13474","kind":"files","last_copied_ms":1760000100000,"last_device":"dev-乙机","origin_device":"dev-乙机","thumbs_n":1,"total_size":4096,"truncated_total":7},{"chars":6,"files":[],"id":"048669702a7b91043fb42f296808277374cfcb31956d346785949052fd54a2df","kind":"text","last_copied_ms":1760000050000,"last_device":"dev-乙机","origin_device":"dev-乙机","text":"契约文本·乙","thumbs_n":1,"total_size":0},{"chars":6,"files":[],"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4","kind":"text","last_copied_ms":1760000000000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0},{"chars":5005,"files":[],"id":"ef3d85d4b6f60ee687edc6245a2ea6c48e90b41e93b3ae26f62ac85f7612c9f4","kind":"text","last_copied_ms":1759999999000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约长文:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","text_truncated":true,"thumbs_n":0,"total_size":0}],"total":4}}
+diff --git a/crates/ipc/contract/clipboard.list.page.resp.json b/crates/ipc/contract/clipboard.list.page.resp.json
+index 28bd4ff..f8ba7b6 100644
+--- a/crates/ipc/contract/clipboard.list.page.resp.json
++++ b/crates/ipc/contract/clipboard.list.page.resp.json
+@@ -1 +1 @@
+-{"id":1,"result":{"entries":[{"chars":6,"files":[],"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4","kind":"text","last_copied_ms":1760000000000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":2}}
++{"id":1,"result":{"entries":[{"chars":6,"files":[],"id":"80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4","kind":"text","last_copied_ms":1760000000000,"last_device":"dev-甲机","origin_device":"dev-甲机","text":"契约文本·甲","thumbs_n":0,"total_size":0}],"total":3}}
+diff --git a/docs/superpowers/plans/2026-12-04-mtdss-v4p2-clipboard.md b/docs/superpowers/plans/2026-12-04-mtdss-v4p2-clipboard.md
+index 25b0fa5..66d8fae 100644
+--- a/docs/superpowers/plans/2026-12-04-mtdss-v4p2-clipboard.md
++++ b/docs/superpowers/plans/2026-12-04-mtdss-v4p2-clipboard.md
+@@ -151,21 +151,21 @@
+ - [ ] **Step 5: Commit**——`git commit -m "feat(v4p2): 剪切板同步 actor(连接即对账/增量推/墓碑传播/旧端跳过)"`
+ 
+ ### Task 7: settings 开关 + IPC 方法面 + 契约 golden
+ 
+ **Files:**
+ - Modify: `crates/daemon/src/settings.rs`(Settings 加 `clipboard_capture: bool`,Default=false,serde default 前向兼容)、`crates/daemon/src/api.rs`(dispatch 表加 7 臂)、`crates/daemon/src/state.rs`(set_clipboard_capture 通知 clipwin 重挂/摘监听的通道缝,本任务先落通道类型)
+ - Test: `crates/daemon/tests/contract_golden.rs`(加 clipboard 契约)、settings 单测
+ 
+ **Interfaces:**
+ - Produces(api.rs 各 fn,JSON 契约钉死):
+-  - `clipboard.list {tab:"current"|"history", filter:"all"|"text"|"files", q:string, offset, limit}` → `{entries:[{id,kind:"text"|"files",text?,chars,files:[{name,size}],total_size,origin_device,last_device,last_copied_ms,thumbs_n,truncated_total?}], total}`(tab=current=每 last_device 最新一条投影;truncated_total=截断可见面,未截断缺省)
++  - `clipboard.list {tab:"current"|"history", filter:"all"|"text"|"files", q:string, offset, limit}` → `{entries:[{id,kind:"text"|"files",text?(**预览帽 4KiB,char 边界安全,text_truncated? 为真时截断),chars,files:[{name,size}],total_size,origin_device,last_device,last_copied_ms,thumbs_n,truncated_total?}], total}`(tab=current=每 last_device 最新一条投影;truncated_total=截断可见面,未截断缺省;**T7 评审裁定(T8 落地):全文经新增 `clipboard.get {id}` 臂按需拉取,展开行消费**)
+   - `clipboard.thumb {id, index}` → `{jpeg_b64}`
+   - `clipboard.confirm {id}` → `{ok:true}`(文字=写系统剪切板+置顶;文件=挂延迟渲染壳+置顶;置顶=upsert max-wins+broadcast)
+   - `clipboard.delete {id}` → `{ok:true}`(墓碑+广播+清 clip-cache)
+   - `clipboard.import {}` → `{entry_id|null}`(读现行系统剪切板手动入条;本任务 daemon 侧为「测试注入缝」形态,真读取 Task 9 clipwin 接线)
+   - `clipboard.capture_get` → `{enabled}`;`clipboard.capture_set {enabled}` → `{ok}`(写 settings;变更沿通道通知 clipwin)
+   - 事件 `event.clipboard_changed {ids:[…]}`(store 任何变更后广播)
+ 
+ - [ ] **Step 1: 写失败测试**——contract_golden.rs 钉 clipboard.list 空态与插条后两形态的 JSON 快照;settings 加载老 settings.json 不破+缺省 false;capture_set 落盘断言
+ - [ ] **Step 2: 跑测试确认失败**——`cargo test -p mtdss-daemon --test contract_golden`,Expected: FAIL
+ - [ ] **Step 3: 实现七臂+settings 字段+事件广播**
+diff --git a/proto/tests/proto_roundtrip.rs b/proto/tests/proto_roundtrip.rs
+index c72b70e..fbcbe11 100644
+--- a/proto/tests/proto_roundtrip.rs
++++ b/proto/tests/proto_roundtrip.rs
+@@ -422,21 +422,21 @@ fn clipboard_roundtrip() {
+         other => panic!("expected clipboard_fetch, got {other:?}"),
+     }
+     let batch = ClipboardBatch {
+         entries: vec![ClipboardEntry {
+             id: "d".repeat(64),
+             is_files: false,
+             text: "契约 全量".into(),
+             chars: 5,
+             files: vec![],
+             thumbs: vec![],
+-            total_size: 15,
++            total_size: 13, // UTF-8 字节面(4 中文×3 + 1 空格;T8 评审携带订正)
+             origin_device: "dev-a".into(),
+             last_device: "dev-a".into(),
+             last_copied_ms: 1_760_000_300_000,
+             origin_ms: 1_760_000_300_000,
+             truncated_total: 0, // 未截断(V4-2 T8:缺省形 0 = None)
+         }],
+         tombstones: vec![ClipboardTombstone {
+             id: "e".repeat(64),
+             deleted_ms: 1_760_000_400_000,
+             deleted_by: "dev-b".into(),

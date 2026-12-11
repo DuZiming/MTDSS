@@ -25,6 +25,10 @@
 //!   后 daemon 侧连带关安装,安装项去勾+禁用;切换沿开机自启的「成功才
 //!   落勾、失败回读」回滚模式,与 `update.prefs.set` RPC 同一
 //!   `state.set_update_check/set_update_install` 路径)、
+//!   「设置 ▸ 超级剪切板 ▸ 自动接收剪切板内容 / 自动发送剪切板内容」
+//!   (V4-2 R1 双开关:嵌套子菜单,种子取 settings 权威值;捕获项与
+//!   `clipboard.capture_set` RPC 同一 setter + Listen 开关沿,同步项同一
+//!   setter 无通知面;同回滚模式)、
 //!   「检查更新…」(Task 14:强制检查,三分支——有新版 → 通知
 //!   「发现新版本 X」+ 拉起更新窗;无更新 → 「已是最新版本」;失败 →
 //!   「检查更新失败」。检查是 async,托盘线程以专属 current-thread
@@ -190,6 +194,17 @@ pub fn update_install_toggle_checked(install_current: bool, target: bool, set_ok
     }
 }
 
+/// 通用设置开关切换的勾选落定(纯函数,跨平台可测;V4-2 R1 剪切板双
+/// 开关消费,与开机自启/自动安装同款「成功才落勾、失败回读」回滚模式):
+/// 成功 = 目标态,失败回读当前权威值。
+pub fn setting_toggle_checked(current: bool, target: bool, set_ok: bool) -> bool {
+    if set_ok {
+        target
+    } else {
+        current
+    }
+}
+
 /// 32×32 托盘图标(V3-2 双弧 S 单色资产:登录态 × 任务栏深浅选取,现场
 /// PNG 解码为 RGBA)。资产由 brand/exported 生成,色深/尺寸由内联单测钉。
 #[cfg(windows)]
@@ -269,8 +284,9 @@ fn tray_event_opens_main(event: &tray_icon::TrayIconEvent) -> bool {
 }
 
 /// 托盘线程主体:建菜单与图标 → 消息泵循环 → 收尾 drop。
-/// 菜单(设计 §5.1 + Task 14):打开主窗口 / 登录·登出 /
-/// 设置▸(开机自启·自动更新·自动安装)/ 检查更新… / 退出;
+/// 菜单(设计 §5.1 + Task 14 + V4-2 R1):打开主窗口 / 登录·登出 /
+/// 设置▸(开机自启·自动更新·自动安装·超级剪切板▸[自动接收剪切板内容·
+/// 自动发送剪切板内容])/ 检查更新… / 退出;
 /// 托盘图标双击 = 唤起主窗(fix-wave:TrayIconEvent 通道接线)。
 #[cfg(windows)]
 fn tray_thread(
@@ -304,11 +320,28 @@ fn tray_thread(
         state.update_auto_install(),
         None,
     );
+    // 剪切板双开关(V4-2 R1 重裁定):嵌套「超级剪切板」子菜单,两项
+    // 勾选态种子取 settings 权威;「自动接收剪切板内容」点击与 clipboard.capture_set
+    // RPC 同一 state.set_clipboard_capture 路径 + Listen 开关沿;「自动同步
+    // 到系统剪切板」同一 state.set_clipboard_sync_to_system 路径(引擎逐
+    // 变更读权威值,无通知面)。
+    let clip_sub = Submenu::new("超级剪切板", true);
+    let clip_capture_item =
+        CheckMenuItem::new("自动接收剪切板内容", true, state.clipboard_capture(), None);
+    let clip_sync_item = CheckMenuItem::new(
+        "自动发送剪切板内容",
+        true,
+        state.clipboard_sync_to_system(),
+        None,
+    );
     let check_update_item = MenuItem::new("检查更新…", true, None);
     let quit_item = MenuItem::new("退出", true, None);
     settings_sub
-        .append_items(&[&autostart_item, &auto_check_item, &auto_install_item])
+        .append_items(&[&autostart_item, &auto_check_item, &auto_install_item, &clip_sub])
         .context("装配「设置」子菜单失败")?;
+    clip_sub
+        .append_items(&[&clip_capture_item, &clip_sync_item])
+        .context("装配「超级剪切板」子菜单失败")?;
     menu.append_items(&[
         &open_item,
         &login_item,
@@ -424,6 +457,36 @@ fn tray_thread(
                     tracing::info!(auto_install = target, "托盘切换更新自动安装");
                 } else {
                     tracing::warn!("托盘切换更新自动安装失败");
+                }
+                continue;
+            }
+            if event.id == *clip_capture_item.id() {
+                // 勾选态以 settings 为权威:目标 = 当前取反;成功才落勾,
+                // 失败回读(回滚模式)。成功沿命令缝发 Listen 开关沿——与
+                // clipboard.capture_set RPC 同一接线(挂/摘 WM_CLIPBOARDUPDATE
+                // 监听;持久化失败即不发,开关与监听不劈叉)。
+                let current = state.clipboard_capture();
+                let target = !current;
+                let set_ok = state.set_clipboard_capture(target).is_ok();
+                clip_capture_item.set_checked(setting_toggle_checked(current, target, set_ok));
+                if set_ok {
+                    state.clip_cmd_send(crate::clipboard::ClipCmd::Listen { on: target });
+                    tracing::info!(enabled = target, "托盘切换剪切板自动捕获");
+                } else {
+                    tracing::warn!("托盘切换剪切板自动捕获失败");
+                }
+                continue;
+            }
+            if event.id == *clip_sync_item.id() {
+                // 同回滚模式;无通知面(autosync 引擎逐变更读 settings 权威)
+                let current = state.clipboard_sync_to_system();
+                let target = !current;
+                let set_ok = state.set_clipboard_sync_to_system(target).is_ok();
+                clip_sync_item.set_checked(setting_toggle_checked(current, target, set_ok));
+                if set_ok {
+                    tracing::info!(enabled = target, "托盘切换剪切板自动同步");
+                } else {
+                    tracing::warn!("托盘切换剪切板自动同步失败");
                 }
                 continue;
             }

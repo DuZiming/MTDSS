@@ -40,6 +40,20 @@ public enum Ops {
     public static let transferClear = "transfer.clear"
     public static let previewOpen = "preview_open"
     public static let previewClose = "preview_close"
+    /// 超级剪切板 RPC(V4-2m iOS 波;daemon crates/daemon/src/api.rs
+    /// clipboard_* 臂,golden crates/ipc/contract/clipboard.* 同源锁定;
+    /// 类型化调用面 = IpcClient clip* 扩展)。get/delete/make_newest 共用
+    /// {id};thumb {id, index};sync_set {enabled};capture_text {text}。
+    public static let clipList = "clipboard.list"
+    public static let clipGet = "clipboard.get"
+    public static let clipThumb = "clipboard.thumb"
+    public static let clipDelete = "clipboard.delete"
+    public static let clipMakeNewest = "clipboard.make_newest"
+    public static let clipSyncGet = "clipboard.sync_get"
+    public static let clipSyncSet = "clipboard.sync_set"
+    public static let clipCaptureGet = "clipboard.capture_get"
+    public static let clipCaptureSet = "clipboard.capture_set"
+    public static let clipCaptureText = "clipboard.capture_text"
     /// r50 #1:宿主网络变化通知(纯通知面:引擎 kick 信令重连 + ctrl 池
     /// 全量驱逐 + 5s best-effort 等在线;无参幂等)。
     public static let networkChanged = "network.changed"
@@ -50,6 +64,10 @@ public enum Ops {
     /// 账号数据变更通告(V3-3 spec §7;params {key} = 变更 KV 键,
     /// 客户端凭 key 重拉全量,favorites 消费面)。
     public static let eventDataChanged = "event.data_changed"
+    /// 超级剪切板历史变更(V4-2 spec §5;params {ids} = 变更条目 id 集。
+    /// 移动端本波无剪切板 UI,但内嵌 daemon 已被动接收/合并历史
+    /// (spec §1#15),事件解析为契约面;UI 消费随移动端波实装)。 */
+    public static let eventClipboardChanged = "event.clipboard_changed"
     public static let eventApproval = "event.approval"
     public static let eventDeviceEvicted = "event.device_evicted"
     public static let eventOnline = "event.online"
@@ -718,6 +736,10 @@ public enum IpcEvent: Equatable, Sendable {
     /// event.data_changed {key}:账号 KV 变更通告(V3-3 spec §7;key =
     /// 变更 KV 键,客户端凭 key 重拉全量,favorites 消费面)。
     case dataChanged(key: String)
+    /// event.clipboard_changed {ids}:超级剪切板历史变更通告(V4-2;
+    /// ids = 变更条目 id 集。移动端波 UI 前的契约解析面,daemon 被动
+    /// 接收照发)。
+    case clipboardChanged(ids: [String])
 
     /// 通知帧参数 → 类型化事件;未知方法 → nil。
     static func parse(method: String, params: JSONValue) -> IpcEvent? {
@@ -814,6 +836,10 @@ public enum IpcEvent: Equatable, Sendable {
         case Ops.eventDataChanged:
             guard let key = try? params.req("key").asString() else { return nil }
             return .dataChanged(key: key)
+        case Ops.eventClipboardChanged:
+            guard let arr = try? params.req("ids").asArray(),
+                  let ids = try? arr.map({ try $0.asString() }) else { return nil }
+            return .clipboardChanged(ids: ids)
         default:
             return nil
         }
@@ -979,12 +1005,15 @@ public enum Contract {
     }
 
     /// transfer.start 下载 {kind:"download", device, paths, dir, skip, overwrite, cut}。
-    /// dir 收件箱哨兵 "inbox"(安卓平台投影)或绝对路径。
+    /// dir 收件箱哨兵 "inbox"(安卓平台投影)或绝对路径。bytesTotalHint =
+    /// 可选总量提示(daemon R6f:发起端已知精确总量时携,seed_total_floor
+    /// 托起传输快照/活动帧分母;nil/≤0 = 不携键,既有 golden 字节面不变)。
     public static func transferStartDownloadParams(
         device: String, paths: [String], dir: String,
         skip: [String] = [], overwrite: [String] = [], cut: Bool = false,
+        bytesTotalHint: Int64? = nil,
     ) -> JSONValue {
-        .object([
+        var params: [String: JSONValue] = [
             "kind": .string("download"),
             "device": .string(device),
             "paths": .array(paths.map { .string($0) }),
@@ -992,7 +1021,11 @@ public enum Contract {
             "skip": .array(skip.map { .string($0) }),
             "overwrite": .array(overwrite.map { .string($0) }),
             "cut": .bool(cut),
-        ])
+        ]
+        if let hint = bytesTotalHint, hint > 0 {
+            params["bytes_total_hint"] = .int(hint)
+        }
+        return .object(params)
     }
 
     /// transfer.start 远端调度 {kind:"remote_copy", from, paths, to, dir,

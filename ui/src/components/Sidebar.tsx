@@ -519,6 +519,9 @@ export default function Sidebar({
 
   return (
     <div className="sidebar">
+      {/* 超级剪切板侧栏入口(V4-2 Task 11)已于 R2 摘除:入口收敛到主窗
+          操作栏「超级剪切板」图标钮(Toolbar,V4-2 R2)+ Alt+Shift+V
+          热键双路由不变 */}
       {showFavorites && (
         <>
           {/* 快捷区组行(返工裁定五 §17.1,推翻 §15.2 落收件箱):与

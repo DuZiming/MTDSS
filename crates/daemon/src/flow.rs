@@ -586,9 +586,6 @@ pub(crate) async fn path_sources(paths: &[PathBuf]) -> Result<Vec<(SourceFile, S
 /// 事件方法名:接收完成通知(常驻接收轮落盘 ≥1 文件时广播,UI 徽标/弹窗
 /// 消费;与系统通知 notify_one 共用同一文案)。
 const EV_NOTIFY: &str = "event.notify";
-/// 系统通知标题(恒定;body 携带对端名、目录与数量;V3-2 品牌 → Synshu,
-/// final review C3:收件完成 toast 与 event.notify 帧共用)。
-const NOTIFY_TITLE: &str = "Synshu";
 
 /// 发送定向规格(M3c Task 5):随 ConnectRequest 走密封信封(服务器不可
 /// 见,ws 帧与 signal.proto 不动)。全空 = legacy M2 行为(默认收件目录、
@@ -607,6 +604,8 @@ pub(crate) struct SendSpec {
     pub display_name: String,
     /// 冲突策略(skip/overwrite,引擎形态;空表 → 线上不携带 policy)。
     pub policy: mtdss_core::transport::intake::TransferPolicy,
+    /// R6g:源端清单字节合计(接收端匿名卡进度分母托底;0 = 不托)。
+    pub total_bytes: u64,
 }
 
 /// 发送编排控制柄(M3c Task 6:jobs 驱动的暂停/取消/进度注入面;全空 =
@@ -966,6 +965,8 @@ async fn send_round(ctx: &SendCtx<'_>) -> Result<transfer::SendReport, transfer:
                 // 端会话行非空取之(空 = 旧端形态,对端回退现状)
                 display_name: ctx.spec.display_name.clone(),
                 policy: TransferPolicySig::from_engine(&ctx.spec.policy),
+                // R6g:清单合计(SendSpec 携;0 缺省不编码)
+                total_bytes: ctx.spec.total_bytes,
                 // V3-5 Stage B T5:暖复用请求位——①暖资格三闸全过才置
                 // true(接收端据此走暖传输轮,见 warm_xfer_round);旧端/
                 // 禁用/占用/中继恒 false(接收端回既有握手,互通不破)
@@ -1198,16 +1199,49 @@ async fn send_round(ctx: &SendCtx<'_>) -> Result<transfer::SendReport, transfer:
         ));
     }
     let relay_sid = relay_path.as_ref().map(|rp| rp.sid);
+    // 竞速子形态一(2026-12-11 CI 两连红根修):select 双臂齐备时随机取一
+    // ——随机取了传输臂,dead_watch 已消费的 Dead{sid} 死因随败臂丢弃,
+    // 缓冲里也收不回(broadcast 收过即过)。臂体内先捕获死因,让下方收束
+    // 面确定性拿到,不再赌随机。
+    let mut dead_reason: Option<String> = None;
     let dead_watch = async {
         match relay_sid {
             Some(sid) => fallback::wait_relay_dead(&mut relay_rx, sid).await,
             None => std::future::pending::<String>().await,
         }
     };
-    tokio::select! {
+    let r = tokio::select! {
         r = transfer::send_files(&conn, ctx.man, ctx.items, &progress, &send_opts) => r,
-        reason = dead_watch => Err(fallback::relay_dead_err(&reason)),
+        reason = dead_watch => {
+            let e = fallback::relay_dead_err(&reason);
+            dead_reason = Some(reason);
+            Err(e)
+        }
+    };
+    // 竞速收束(终局死因不误判 retryable):数据面(QUIC)与信令面(Dead
+    // 广播)无跨信道顺序保证——负载下 send_files 的 Network 错常先于信令
+    // 面 Dead{sid} 帧到达,select 归 Network → retryable()=true → 空耗
+    // 一轮重试(quota_kill_terminal 两连红:「共尝试 2 轮」)。传输臂网络
+    // 错时按两路补死因:select 已捕获的(双臂齐备子形态)优先;否则
+    // 1s 有界宽限扫描广播缓冲(竞速子形态二:数据面错先达、死因帧
+    // 随后落盘;250ms 在 2026-12-11 极慢跑机上仍漏——Dead 帧跨信道
+    // 迟滞可超 250ms,纯错误路径有界 1s 不伤成功路径)。命中按
+    // relay_dead_err 收束——quota/disabled 终局,
+    // idle/空良性死因仍 Network 可重试不放大;窗尽无 Dead = 真网络错,
+    // 原错误原样上报不另造。dead_watch 臂(Dead 先达的正常序)不受影响。
+    if matches!(r, Err(transfer::SendError::Network(_))) {
+        if dead_reason.is_none() {
+            if let Some(sid) = relay_sid {
+                dead_reason =
+                    fallback::wait_relay_dead_grace(&mut relay_rx, sid, Duration::from_millis(1000))
+                        .await;
+            }
+        }
+        if let Some(reason) = dead_reason {
+            return Err(fallback::relay_dead_err(&reason));
+        }
     }
+    r
 }
 
 /// 重试分类:仅网络层错误值得重连;对端明确拒绝与协议违规是终局,
@@ -1318,6 +1352,8 @@ struct IncomingRequest {
     policy: Option<TransferPolicySig>,
     warm_reuse: bool,
     rendezvous: String,
+    /// R6g:源端清单合计(接收端匿名卡 seed_total_floor 托进度分母)。
+    total_bytes: u64,
 }
 
 /// 直读枢纽来件请求通道等第一条 ConnectRequest:发送方未知,不能用
@@ -1340,6 +1376,7 @@ async fn wait_incoming_request(
                     policy,
                     warm_reuse,
                     rendezvous,
+                    total_bytes,
                 },
             )) => {
                 return Ok(IncomingRequest {
@@ -1348,6 +1385,7 @@ async fn wait_incoming_request(
                     target_dir,
                     job_id,
                     display_name,
+                    total_bytes,
                     policy,
                     warm_reuse,
                     rendezvous,
@@ -1985,6 +2023,7 @@ async fn recv_round_task(
         policy,
         warm_reuse,
         rendezvous,
+        total_bytes,
     } = req;
     // 发送方公钥:枢纽缓存(开箱时已经服务器目录解析 + TOFU 固定,
     // 常态必命中;未命中属防御分支,弃轮等重试)
@@ -2212,6 +2251,11 @@ async fn recv_round_task(
     // 微窗竞速(两次绑定之间被取消)下 RefusedTerminal 的取消 watch
     // 已驱动本轮 round_ctl——轮在传输 select 处死,数据不落地。
     state.jobs().bind_incoming(&eff_job_id, handle);
+    // R6g:源端 ConnectRequest 携的清单合计 → 接收卡进度分母托底(清单
+    // 到达前 bar 即有真实比例;0 = 旧发送端,不托——清单后自然填)。
+    if total_bytes > 0 {
+        state.jobs().seed_total_floor(&eff_job_id, total_bytes);
+    }
     let ctx = RecvRound {
         out_dir: &effective_dir,
         // Arc 身份按代际共享(V3-6):借 Arc 内值(auto-deref),轮内用法
@@ -2371,22 +2415,23 @@ async fn recv_round_task(
             // 计,可大于发端 files_total(只数数据文件);计数口径差
             // 属展示面,记档不改。)
             if !landed.paths.is_empty() {
-                let peer = peer_display_name(&state, &from_device);
+                let _peer = peer_display_name(&state, &from_device);
                 let body = format!(
-                    "«{peer}» 向 {} 写入 {} 个文件",
+                    "{} — {} 个文件已保存",
                     ctx.out_dir.display(),
                     landed.paths.len()
                 );
+                let notify_title = "Synshu 传输成功";
                 // 系统通知(android/ios 剔除,设计 §4.1 桌面专属模块
                 // cfg 门,P5 iOS 收敛同款:notify-rust 走 DBus,mobile
                 // 无总线);下方的 event.notify 帧照发,Kotlin/Swift
                 // UI 消费同一文案
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                crate::notify::notify_one(NOTIFY_TITLE, &body);
+                crate::notify::notify_one(notify_title, &body);
                 let _ = state.events().send(mtdss_ipc::EventFrame {
                     method: EV_NOTIFY.into(),
                     params: serde_json::json!({
-                        "title": NOTIFY_TITLE,
+                        "title": notify_title,
                         "body": body,
                     }),
                 });

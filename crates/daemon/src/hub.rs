@@ -949,7 +949,7 @@ async fn run_connected(
 /// 目录(信封内 sender 字段未签名)。`h` 是本连接代际句柄:派发只触达其
 /// 广播与两条定向通道发送端,保证来件永远落在本代通道里。
 async fn open_and_broadcast(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     events: &broadcast::Sender<EventFrame>,
     session: &Session,
     me: &DeviceIdentity,
@@ -1056,7 +1056,7 @@ fn route_relay_evt(ch: &broadcast::Sender<RelayEvt>, ev: ClientEvent) {
 /// (与在线循环的 AuthDenied 处置同收口 state.update_session;此处通常
 /// 紧随握手、令牌新鲜,自愈多半不触发,uniform 接线为零行为差)。
 async fn refresh_snapshot(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     events: &broadcast::Sender<EventFrame>,
     session: &Session,
 ) -> anyhow::Result<()> {
@@ -1065,9 +1065,35 @@ async fn refresh_snapshot(
     })
     .await?;
     let snap = build_snapshot(&raw, state.self_device_id().as_deref(), true);
+    // R5 对账触发补面(presence 翻面驱动):既有钩点全在「ctrl 连接建立」
+    // 面(拨号/accept/暖连),对端上线但暖拨未成(退避/冷却/NAT)时无人
+    // 拉起剪切板对账——新终端上线不同步的根因。此缝是快照刷新单咽喉
+    // (登录/重连/devices_changed 都过此):翻上线的对端逐个触发 reconcile
+    // (sync actor 冷却+单飞幂等;对账自拨 ctrl 连接,不依赖暖连先建立);
+    // 首拍(旧快照缺席)= 全部在线对端(本机刚上线的收口面)。
+    fn online_id(d: &serde_json::Value) -> Option<String> {
+        d.get("online")?.as_bool()?.then(|| {
+            d.get("device_id").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        })
+    }
+    let prev_online: Option<Vec<String>> =
+        state.devices().map(|old| old.iter().filter_map(online_id).collect());
+    let self_id = state.self_device_id();
+    let newly_online: Vec<String> = snap
+        .iter()
+        .filter_map(online_id)
+        .filter(|id| !id.is_empty() && Some(id) != self_id.as_ref())
+        .filter(|id| match &prev_online {
+            None => true,
+            Some(old) => !old.contains(id),
+        })
+        .collect();
     state.set_devices(snap);
     state.hub().load_pks(&raw);
     emit_current(state, events);
+    for id in newly_online {
+        crate::clipboard::on_peer_ready(state, &id);
+    }
     Ok(())
 }
 
@@ -1232,6 +1258,7 @@ mod tests {
                 policy: None,
                 warm_reuse: false,
                 rendezvous: String::new(),
+                total_bytes: 0,
             },
         ));
         let _ = tx.send((
@@ -1287,6 +1314,7 @@ mod tests {
                 policy: None,
                 warm_reuse: false,
                 rendezvous: String::new(),
+                total_bytes: 0,
             },
         );
         let got = tokio::time::timeout(Duration::from_millis(500), req_rx.recv())

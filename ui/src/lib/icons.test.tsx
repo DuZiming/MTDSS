@@ -20,6 +20,8 @@ const EXPORT_NAMES = [
   "IcBack", "IcForward", "IcUp", "IcChevronRight", "IcChevronDown",
   // 操作
   "IcCut", "IcCopy", "IcPaste", "IcDelete",
+  // 剪切板入口/设为最新(V4-2 R2)
+  "IcClip", "IcToTop",
   // 菜单
   "IcSort", "IcView",
   // 主题
