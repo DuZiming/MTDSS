@@ -73,15 +73,18 @@ final class ShareQueueWriter {
 
     /// 单条 attachment 装载:按注册类型逐个尝试文件表示(图片/通用文件
     /// 都可出文件表示;纯文本/URL 无 → noFileRepresentation)。相册源原名
-    /// 探针(R5/J2 取名链 ③)在装载前并走,见 [probeAssetFilename]。
+    /// 探针(R5/J2 取名链;R1#5a 后探针命中 = 权威原名,在 ``ShareDisplayName/
+    /// resolve`` 内压过 suggested 泛化标签)在装载前并走,见 [probeAssetFilename]。
     private func loadPayload(provider: NSItemProvider) async throws -> SharePayload {
         let identifiers = provider.registeredTypeIdentifiers
         // 纯文本/URL 类靠后(它们通常无文件表示;具体媒体/文件类优先)
         let ordered = identifiers.sorted { lhs, _ in
             !(UTType(lhs)?.conforms(to: .text) ?? false)
         }
-        // 取名链 ③ 探针仅在 suggested 缺席/纯扩展名时启(① 在场即必胜,
-        // 探针纯开销);探不到 PHAsset → nil,取名链自然下沉 ②/④。
+        // 探针仅在 suggested 缺席/非完整文件名(无点)时启——iOS 26 相册流
+        // suggested = 泛化标签「文稿」(无点)即落此门;suggested 本就是完整
+        // 文件名(带点)时探针纯开销,免(R1#5a)。探不到 → nil,链序自然
+        // 下沉 ②/③/④。
         let suggested = provider.suggestedName
         let weakSuggested = suggested?.isEmpty != false || suggested?.contains(".") != true
         let assetName = weakSuggested ? await Self.probeAssetFilename(provider: provider) : nil
@@ -95,12 +98,15 @@ final class ShareQueueWriter {
         throw ShareEnqueueError.noFileRepresentation
     }
 
-    /// 相册源原名探针(取名链 ③):attachment 若为相册直挂的 PHAsset,取
-    /// ``PHAssetResource/originalFilename``(IMG_xxx.JPG);非相册源探不到
-    /// PHAsset → nil。loadItem 对非相册源可能触发解码等重活 → 竞窗 2s
+    /// 相册源原名探针(取名链 ①;R1#5a 权威面):attachment 若为相册直挂
+    /// 的 PHAsset 取 ``PHAssetResource/originalFilename``,文件 URL 手递形取
+    /// URL 末段(iOS 26 相册流主形);非相册源探不到 → nil,resolve 链序
+    /// 与 R5/J2 旧案无差。loadItem 对部分源可能触发解码等重活 → 竞窗 2s
     /// 限时收口(扩展秒级寿命;取消感知回调,迟到回调吞)。
     static func probeAssetFilename(provider: NSItemProvider) async -> String? {
-        let identifiers = provider.registeredTypeIdentifiers
+        // 探针类型序:url 类先行(文件 URL 手递 = 零解码快路,R1#5a);其余
+        // 类型 loadItem 可能触发整图解码(2s 竞窗兜底,不拖垮装载)。
+        let identifiers = Self.probeOrderedIdentifiers(provider.registeredTypeIdentifiers)
         // firstOrTimeout 自带回 nil(超时);取消路径经 withCallbackValue 落
         // 空串(resolver 空名下沉,与 nil 同效)。两层合一即 String?——再套
         // 内层 Optional 必成 String??(Xcode 26 实证;多语句体须显式 return)
@@ -111,8 +117,16 @@ final class ShareQueueWriter {
         }
     }
 
+    /// 探针类型重排:url/url-file 类在前(稳定 filter 拼接,非 sort——
+    /// 保 provider 原序内的相对次序)。
+    private static func probeOrderedIdentifiers(_ identifiers: [String]) -> [String] {
+        identifiers.filter { UTType($0)?.conforms(to: .url) ?? false }
+            + identifiers.filter { !(UTType($0)?.conforms(to: .url) ?? false) }
+    }
+
     /// 逐注册类型试探(系统队列回调面):首个 PHAsset 的照片/视频资源
-    /// 原名;探不到即空串(对象手递形态,无解码路径)。
+    /// 原名,或文件 URL 手递的 URL 末段;探不到即空串(对象手递形态,无
+    /// 解码路径)。
     private static func firstAssetFilename(
         provider: NSItemProvider, identifiers: [String],
         onDone: @escaping @Sendable (String) -> Void,
@@ -131,9 +145,14 @@ final class ShareQueueWriter {
         }
     }
 
-    /// PHAsset → 原名(photo 优先,video 次之;无名 → nil)。
+    /// item 手递对象 → 原名(PHAsset → photo/video 资源原名,权威;URL/
+    /// 路径串 → ``ShareDisplayName/itemFilename``;无名 → nil)。
     private static func originalFilename(ofItem item: NSSecureCoding?) -> String? {
-        guard let asset = item as? PHAsset else { return nil }
+        guard let asset = item as? PHAsset else {
+            // URL/NSString 手递形(R1#5a iOS 26 相册流主形;Kit 纯提取面,
+            // 宿主单测覆盖)
+            return item.flatMap { ShareDisplayName.itemFilename($0) }
+        }
         let resources = PHAssetResource.assetResources(for: asset)
         let resource = resources.first { $0.type == .photo } ?? resources.first { $0.type == .video }
         let filename = resource?.originalFilename ?? ""
@@ -159,8 +178,9 @@ final class ShareQueueWriter {
                     }
                     do {
                         let ext = (type?.preferredFilenameExtension ?? url.pathExtension).lowercased()
-                        // 取名链(R5/J2):suggested → 落地件真实名 → 相册 asset
-                        // 原名 → 兜底;净化/扩展名补齐在 resolve 内收口
+                        // 取名链(R5/J2 四道;R1#5a 重排):相册 asset 原名 →
+                        // suggested → 落地件真实名 → 兜底;净化/扩展名补齐在
+                        // resolve 内收口
                         let fileName = ShareDisplayName.resolve(
                             suggested: provider.suggestedName,
                             loadedName: url.lastPathComponent,

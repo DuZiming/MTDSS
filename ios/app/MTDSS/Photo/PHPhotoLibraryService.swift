@@ -9,10 +9,12 @@
 ///   denied(不可用同出指引面)。
 /// - **相册**:最近项目(smartAlbumUserLibrary)恒首(标题钉「最近项目」
 ///   中文,与全 App 语言一致)+ 用户相册(albumRegular,系统本地化名);
-///   计数 = 相册内照片数(mediaType image 谓词,v1 不含视频)。
-/// - **资产**:照片 only,新→旧;原始文件名走 `asset.value(forKey:
-///   "filename")` KVC(简报钦定口径);资源字节数走 `PHAssetResource`
-///   KVC "fileSize"(0x06 文件项 size,声明值面)。
+///   计数 = 相册内媒体数(照片+视频谓词,R1#5b)。
+/// - **资产**:照片+视频(R1#5b:旧 mediaType == image 谓词把视频全滤掉
+///   ——PC/安卓照片浏览本就视频化[时长角标/缩略图/点播渲染],iOS 是唯一
+///   缺口),新→旧;原始文件名走 `asset.value(forKey: "filename")` KVC
+///   (简报钦定口径;视频同为 IMG_/VID_xxx.MOV 真名);资源字节数走
+///   `PHAssetResource` KVC "fileSize"(0x06 文件项 size,声明值面)。
 /// - **导出**:`PHAssetResourceManager.writeData` 落**原始字节**(HEIC/JPG
 ///   不转码;iCloud 资产放行网络拉取)——文件名 = ``PhotoAssetNaming``
 ///   (Kit 纯函数),批内撞名 ` (n)` 顺延。
@@ -112,9 +114,8 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
                 recentsCollection = collection
             }
         }
-        // 最近项目计数 = 全库照片数(Recents ≡ v1 照片 only 面的全集;同时
-        // 规避 collection 域拉取的另一潜在挂面)
-        let total = PHAsset.fetchAssets(with: Self.imageFetchOptions()).count
+        // 最近项目计数 = 全库媒体数(Recents ≡ 全集;R1#5b 起照片+视频)
+        let total = PHAsset.fetchAssets(with: Self.mediaFetchOptions()).count
         result.append(PhotoAlbum(
             id: recentsCollection?.localIdentifier ?? "recents",
             name: "最近项目",
@@ -128,7 +129,7 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
             result.append(PhotoAlbum(
                 id: collection.localIdentifier,
                 name: collection.localizedTitle ?? "未命名相册",
-                count: Self.imageCount(in: collection),
+                count: Self.mediaCount(in: collection),
             ))
         }
         albumsCacheLock.lock()
@@ -137,14 +138,19 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
         return result
     }
 
-    private static func imageFetchOptions() -> PHFetchOptions {
+    /// 媒体谓词(照片+视频,R1#5b;图片/视频混合按创建时间排序见
+    /// fetchAssets。0x06 线上形态本就携 duration_secs/width/height——
+    /// V4-1 T21/V4-1b T10 机会主义字段,PC/安卓浏览端时长角标即消费)。
+    private static func mediaFetchOptions() -> PHFetchOptions {
         let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        options.predicate = NSPredicate(
+            format: "mediaType == %d OR mediaType == %d",
+            PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
         return options
     }
 
-    private static func imageCount(in collection: PHAssetCollection) -> Int {
-        PHAsset.fetchAssets(in: collection, options: imageFetchOptions()).count
+    private static func mediaCount(in collection: PHAssetCollection) -> Int {
+        PHAsset.fetchAssets(in: collection, options: mediaFetchOptions()).count
     }
 
     // MARK: 资产
@@ -167,8 +173,8 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
     }
 
     private func fetchAssets(albumId: String?) async throws -> [PhotoAsset] {
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        // R1#5b:照片+视频(旧 image-only 谓词 = PC 看不到 iOS 相册视频根因)
+        let options = Self.mediaFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         let fetch: PHFetchResult<PHAsset>
         if let albumId,
@@ -176,7 +182,7 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
                withLocalIdentifiers: [albumId], options: nil).firstObject {
             fetch = PHAsset.fetchAssets(in: collection, options: options)
         } else {
-            // 最近项目缺省档 = 全库照片过滤
+            // 最近项目缺省档 = 全库媒体过滤
             fetch = PHAsset.fetchAssets(with: options)
         }
         var result: [PhotoAsset] = []
@@ -189,8 +195,8 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
                 // 清单以导出件 fstat 为准,此处偏差无害)。KVC "fileSize" 为
                 // PHAssetResource 事实口径(公开 API 无尺寸面);不可得 → nil。
                 resourceSize: Self.resourceSize(of: asset),
-                // 媒体时长秒(V4-1 T21 机会主义:PHAsset.duration 在册元数据,
-                // 零额外资源拉取;图片恒 0,照片根视频化时视频行即携时长)
+                // 媒体时长秒(V4-1 T21;视频行即携真时长,图片恒 0——
+                // 0x06 面时长仅在 >0 时落键,PC/安卓角标按在场判视频)
                 durationSecs: asset.duration,
                 // 像素宽/高(V4-1b T10 机会主义:PHAsset 在册元数据,零额外拉取)
                 width: asset.pixelWidth,
@@ -238,11 +244,16 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
         return urls
     }
 
-    /// 原始资源择优:.photo(原片字节,HEIC/JPG 保真)→ .fullSizePhoto
-    /// → .alternatePhoto(编辑版)→ 兜底首个;全空 = nil(异常资产,拒导)。
+    /// 原始资源择优(照片/视频双族,R1#5b):.photo(原片字节,HEIC/JPG
+    /// 保真)→ .fullSizePhoto → .alternatePhoto(编辑版);.video(原片字节,
+    /// MOV 保真)→ .fullSizeVideo → .alternateVideo;兜底首个;全空 = nil
+    /// (异常资产,拒导)。
     private static func originalResource(of asset: PHAsset) -> PHAssetResource? {
         let resources = PHAssetResource.assetResources(for: asset)
-        let order: [PHAssetResourceType] = [.photo, .fullSizePhoto, .alternatePhoto]
+        let order: [PHAssetResourceType] = [
+            .photo, .fullSizePhoto, .alternatePhoto,
+            .video, .fullSizeVideo, .alternateVideo,
+        ]
         for type in order {
             if let match = resources.first(where: { $0.type == type }) { return match }
         }
@@ -254,8 +265,8 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
     /// 资产文件 URL 直读:`requestContentEditingInput`(公开 API)取底层
     /// 文件 URL——图片 = ``PHContentEditingInput/fullSizeImageURL``(未编辑
     /// 件 = 图库原片文件),视频 = `audiovisualAsset as? AVURLAsset` 的原流
-    /// URL(brief AVURLAsset 面;v1 照片根仅图片,本臂为照片根视频化时挂
-    /// 接)→ open(2) 只读 fd——随机读免整件导出(预览 seek 源原语;Android
+    /// URL(brief AVURLAsset 面;照片根视频化 R1#5b 后视频行在册即走本臂)
+    /// → open(2) 只读 fd——随机读免整件导出(预览 seek 源原语;Android
     /// openSeekable 同构)。**未卸载 iCloud 项先判**:isNetworkAccessAllowed
     /// = false——input 缺席且 PHImageResultIsInCloudKey = true →
     /// `.icloudNotLocal`(不静默全量拉;桥上拒开词面 `icloud_not_local`,
