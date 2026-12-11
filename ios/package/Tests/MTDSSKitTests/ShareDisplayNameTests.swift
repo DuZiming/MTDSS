@@ -135,8 +135,15 @@ final class ShareDisplayNameTests: XCTestCase {
         XCTAssertEqual(
             ShareDisplayName.resolve(
                 suggested: nil, loadedName: "0F9EC731-1B53.jpeg", assetName: "IMG_1.jpg",
-                fallbackExt: "jpeg"),
+                fallbackExt: "jpg"),
             "IMG_1.jpg")
+        // 扩展名语义不随重排变:asset 名扩展与落地类型异名 → 追加不剥不改
+        // (交付字节即落地类型,扩展如实)
+        XCTAssertEqual(
+            ShareDisplayName.resolve(
+                suggested: nil, loadedName: "0F9EC731-1B53.jpeg", assetName: "IMG_1.jpg",
+                fallbackExt: "jpeg"),
+            "IMG_1.jpg.jpeg")
     }
 
     // MARK: item 手递对象提取(R1#5a;QueueWriter 探针消费的纯面)
