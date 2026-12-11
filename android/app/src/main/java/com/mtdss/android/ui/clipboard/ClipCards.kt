@@ -5,10 +5,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -329,7 +329,7 @@ private fun TextFace(entry: ClipEntry, modifier: Modifier = Modifier) {
 
 /** 文件正文:摘要由 chip 行副题承担;四缩略格 = 前 4 个成员(真缩略经
  *  共享 [rememberThumb] 取图,#T4c 缓存去重;缩略缺席/失败 = 类型字形兜底,
- *  历史页 ThumbCell 同构)。 */
+ *  历史页 ThumbCell 同构;行垂直居中 = iOS filesBody alignment .center 同)。 */
 @Composable
 private fun FilesFace(
     ipc: IpcClient,
@@ -339,6 +339,7 @@ private fun FilesFace(
     Row(
         modifier,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         entry.files.take(4).forEachIndexed { i, f ->
             FileThumbCell(ipc, entry.id, i, f, Modifier.weight(1f))
@@ -347,7 +348,13 @@ private fun FilesFace(
 }
 
 /** 文件缩略格(缩略下标 = 成员位次,daemon thumbs 逐成员序同前;真图
- *  Crop 满格,字形兜底分目录/文档两形)。 */
+ *  Crop 满格,字形兜底分目录/文档两形)。
+ *  R2#1:方格边 = min(格宽, 剩高)——格宽 = 卡面内容宽/N(weight 定宽),
+ *  成员少时格宽可达整卡宽,而 fillMaxWidth+aspectRatio(1f) 在定宽入参下
+ *  恒取宽为边(高仅被 maxHeight 钳制),满宽方格撑满整个正文区且文件名
+ *  被挤到零高不可见;改为 weight(fill=false) 喂剩高(正文高 − 名高),
+ *  BoxWithConstraints 双界取小定方(iOS aspectRatio(1, .fit) 同口径,
+ *  名恒可见)。 */
 @Composable
 private fun FileThumbCell(
     ipc: IpcClient,
@@ -362,30 +369,34 @@ private fun FileThumbCell(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .aspectRatio(1f)
-                .background(MaterialTheme.colorScheme.surfaceContainer, ChipShape),
+        BoxWithConstraints(
+            Modifier.weight(1f, fill = false),
             contentAlignment = Alignment.Center,
         ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = file.name,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                )
-            } else {
-                VectorGlyph(
-                    if (file.isDir) AppIcons.fileDir else AppIcons.fileDoc,
-                    18.dp,
-                    if (file.isDir) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
+            Box(
+                Modifier
+                    .size(minOf(maxWidth, maxHeight))
+                    .background(MaterialTheme.colorScheme.surfaceContainer, ChipShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = file.name,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else {
+                    VectorGlyph(
+                        if (file.isDir) AppIcons.fileDir else AppIcons.fileDoc,
+                        18.dp,
+                        if (file.isDir) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
             }
         }
         Text(
