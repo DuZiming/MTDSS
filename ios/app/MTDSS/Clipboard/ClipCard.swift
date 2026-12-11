@@ -214,7 +214,10 @@ struct ClipCardFace: View {
                 ClipIconButton(icon: "doc.on.doc", label: "复制", enabled: !busy) {
                     onAction(.copy) // hub:UIPasteboard setImage(thumbs JPEG)
                 }
-                ClipIconButton(icon: "photo.on.rectangle.ios", label: "保存到相册", enabled: !busy) {
+                // R2#2:合法 SF Symbol(photo.on rectangle 家族;旧
+                // 「photo.on.rectangle.ios」不在目录,Image 渲染空 = 钮面
+                // 有壳无字形,用户视作「保存到相册缺失」)
+                ClipIconButton(icon: "photo.on.rectangle", label: "保存到相册", enabled: !busy) {
                     onAction(.gallery) // hub:PHPhotoLibrary 落相册
                 }
             case .files:

@@ -515,8 +515,10 @@ private struct HistRow: View {
                 ClipHistIconButton(icon: "doc.on.doc", label: "复制", enabled: !busy) {
                     onCopy()
                 }
+                // R2#2:合法 SF Symbol(卡面同款;旧「photo.on.rectangle.ios」
+                // 不在目录 = 空字形钮,android AppIcons.actionGallery 同位)
                 ClipHistIconButton(
-                    icon: "photo.on.rectangle.ios", label: "保存到相册", enabled: !busy
+                    icon: "photo.on.rectangle", label: "保存到相册", enabled: !busy
                 ) {
                     onGallery()
                 }
