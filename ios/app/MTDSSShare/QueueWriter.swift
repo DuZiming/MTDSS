@@ -2,6 +2,9 @@
 /// 降级队列 = ``ShareQueueStore/enqueueFiles``——本文件只承担分享项装载):
 /// NSItemProvider → 临时副本(打开即启,「已在途即可」)→ 点设备后由
 /// ``DirectSendEngine`` 走直发或降级(两步拷贝语义在 Kit 单一实现)。
+/// R2#3 起装载两臂:具体媒体/文件类走文件表示(真字节),url 手递类走
+/// 引用文件拷贝臂(Kit ``ShareFileImport``——url 类型的文件表示是 URL
+/// 序列化壳[~1KB],绝不喂 loadFileRepresentation;零字节拒发)。
 ///
 /// 约束:扩展秒级寿命 + 内存限额 → 装载只出临时副本(系统给的临时文件
 /// 只在 loadFileRepresentation 回调内有效,回调内即拷出);引擎/网络面
@@ -71,16 +74,17 @@ final class ShareQueueWriter {
         return (items, failures)
     }
 
-    /// 单条 attachment 装载:按注册类型逐个尝试文件表示(图片/通用文件
-    /// 都可出文件表示;纯文本/URL 无 → noFileRepresentation)。相册源原名
-    /// 探针(R5/J2 取名链;R1#5a 后探针命中 = 权威原名,在 ``ShareDisplayName/
-    /// resolve`` 内压过 suggested 泛化标签)在装载前并走,见 [probeAssetFilename]。
+    /// 单条 attachment 装载(R2#3 两臂分发;类型序 = Kit
+    /// ``ShareFileImport/orderedIdentifiers`` 稳定三档——具体媒体/文件类
+    /// 先行,文件表示即真字节;url 手递类次之,走**引用文件拷贝臂**
+    /// ``loadURLItem``——iOS 26 相册流主形 = 文件 URL 手递,该类型的
+    /// 「文件表示」是 URL 本身的序列化(~1KB 壳)而非引用文件字节,视频
+    /// 发壳根因,绝不喂 loadFileRepresentation;文本垫底。旧面比较器只看
+    /// lhs 非 text 恒真,非严格弱序序不定)。相册源原名探针(R5/J2 取名
+    /// 链;R1#5a 后探针命中 = 权威原名,在 ``ShareDisplayName/resolve``
+    /// 内压过 suggested 泛化标签)在装载前并走,见 [probeAssetFilename]。
     private func loadPayload(provider: NSItemProvider) async throws -> SharePayload {
-        let identifiers = provider.registeredTypeIdentifiers
-        // 纯文本/URL 类靠后(它们通常无文件表示;具体媒体/文件类优先)
-        let ordered = identifiers.sorted { lhs, _ in
-            !(UTType(lhs)?.conforms(to: .text) ?? false)
-        }
+        let identifiers = ShareFileImport.orderedIdentifiers(provider.registeredTypeIdentifiers)
         // 探针仅在 suggested 缺席/非完整文件名(无点)时启——iOS 26 相册流
         // suggested = 泛化标签「文稿」(无点)即落此门;suggested 本就是完整
         // 文件名(带点)时探针纯开销,免(R1#5a)。探不到 → nil,链序自然
@@ -88,8 +92,15 @@ final class ShareQueueWriter {
         let suggested = provider.suggestedName
         let weakSuggested = suggested?.isEmpty != false || suggested?.contains(".") != true
         let assetName = weakSuggested ? await Self.probeAssetFilename(provider: provider) : nil
-        for identifier in ordered {
-            if let payload = try? await loadFileRepresentation(
+        for identifier in identifiers {
+            if ShareFileImport.isURLIdentifier(identifier) {
+                // url 手递臂(R2#3):引用文件字节落位,壳零容忍
+                if let payload = try? await loadURLItem(
+                    provider: provider, typeIdentifier: identifier, assetName: assetName)
+                {
+                    return payload
+                }
+            } else if let payload = try? await loadFileRepresentation(
                 provider: provider, typeIdentifier: identifier, assetName: assetName)
             {
                 return payload
@@ -190,6 +201,11 @@ final class ShareQueueWriter {
                         try FileManager.default.copyItem(at: url, to: dest)
                         let attrs = try FileManager.default.attributesOfItem(atPath: dest.path)
                         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                        // 壳拒发(R2#3 口径):零字节落地件 = 空表示/引用
+                        // 失效形,不装(装载失败计数呈现,不落壳件)
+                        guard size > 0 else {
+                            throw ShareEnqueueError.noFileRepresentation
+                        }
                         continuation.resume(returning: SharePayload(
                             id: id, name: fileName, size: size, tmpURL: dest))
                     } catch {
@@ -199,6 +215,53 @@ final class ShareQueueWriter {
             } catch {
                 // 类型未注册文件表示(同步抛)→ continuation 即刻收口
                 continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    /// url 手递臂(R2#3;Kit ``ShareFileImport/copyReferencedFile`` 拷贝面):
+    /// loadItem 取手递对象 → 文件 URL/路径串(URL 形直取,路径串形转 URL;
+    /// 其余手递形 = 本臂不适用,抛后下沉下一类型)→ **引用文件**字节保真
+    /// 拷入临时区(零字节/缺失/目录引用在 Kit 面拒)。取名链与
+    /// [loadFileRepresentation] 同炉:asset 原名 → suggested → 引用文件
+    /// 末段 → 兜底;扩展名按引用文件真扩展(fallbackExt)。url 类型的
+    /// loadItem 为零解码快路(R1#5a 探针同面),无 2s 竞窗必要;对象手递
+    /// 即回,回调缺席形无先例(同 loadFileRepresentation 无限时口径)。
+    private func loadURLItem(
+        provider: NSItemProvider, typeIdentifier: String, assetName: String?,
+    ) async throws -> SharePayload {
+        try fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let id = UUID()
+        let dir = stagingDir
+        let fm = fileManager
+        return try await withCheckedThrowingContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { obj, _ in
+                do {
+                    // 手递对象 → 源文件路径(URL 形直取,NSURL 经 `as?`
+                    // 桥接同收——Kit itemFilename 单测钉面;路径串形转 URL;
+                    // 其余手递形 = 引用臂不适用,下沉)
+                    let source: URL
+                    if let url = obj as? URL {
+                        source = url
+                    } else if let path = obj as? String {
+                        source = URL(fileURLWithPath: path)
+                    } else {
+                        throw ShareEnqueueError.noFileRepresentation
+                    }
+                    let ext = source.pathExtension.lowercased()
+                    let fileName = ShareDisplayName.resolve(
+                        suggested: provider.suggestedName,
+                        loadedName: source.lastPathComponent,
+                        assetName: assetName,
+                        fallbackExt: ext.isEmpty ? nil : ext)
+                    let dest = dir.appendingPathComponent("\(id.uuidString)-\(fileName)")
+                    let size = try ShareFileImport.copyReferencedFile(
+                        from: source, to: dest, fileManager: fm)
+                    continuation.resume(returning: SharePayload(
+                        id: id, name: fileName, size: size, tmpURL: dest))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
