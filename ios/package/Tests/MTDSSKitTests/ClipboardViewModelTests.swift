@@ -271,6 +271,49 @@ final class ClipboardViewModelTests: XCTestCase {
         return ClipboardViewModel(repo: MtdssRepository(client: client))
     }
 
+    /// 实时刷新形态 VM(事件流注入 + 短去抖窗;android liveDebounceMs = 20
+    /// 同裁)。返回伪 daemon 句柄供事件帧直推(events = client.events 单消费
+    /// 直驱——app 面 = hub.subscribe 分接,测试面无 hub 同语义)。
+    private func makeLiveVM(_ box: ScriptBox, debounceNs: UInt64 = 20_000_000)
+        -> (vm: ClipboardViewModel, fake: FakeDaemon) {
+        let fake = FakeDaemon()
+        fake.onLine = { conn, line in
+            guard let frame = try? JSONParser.parse(String(decoding: line, as: UTF8.self)) else {
+                return
+            }
+            box.record(frame)
+            box.handle(conn: conn, frame: frame)
+        }
+        let client = IpcClient(endpoint: fake)
+        let vm = ClipboardViewModel(
+            repo: MtdssRepository(client: client), events: client.events,
+            liveDebounceNs: debounceNs)
+        return (vm, fake)
+    }
+
+    /// 直推 event.clipboard_changed 通知帧(daemon 通知帧形状:无 id,方法
+    /// + params;ids 载荷本 VM 不消费,恒整拉)。
+    private nonisolated static func pushClipChanged(_ fake: FakeDaemon, ids: [String]) {
+        let frame = JSONValue.object([
+            "jsonrpc": .string("2.0"),
+            "method": .string("event.clipboard_changed"),
+            "params": .object(["ids": .array(ids.map { .string($0) })]),
+        ])
+        fake.connections.first?.sendLine(frame.canonical + "\n")
+    }
+
+    /// 已收 clipboard.list 帧中 tab=current 的请求计数(实时刷新刷数断言)。
+    private nonisolated static func currentCount(_ frames: [JSONValue]) -> Int {
+        frames.filter {
+            $0["method"] == .string("clipboard.list")
+                && $0["params"].flatMap { p -> Bool in
+                    guard case .object(let o) = p,
+                        case .string(let t)? = o["tab"] else { return false }
+                    return t == "current"
+                } ?? false
+        }.count
+    }
+
     /// 标准卡组脚本:三设备各一条(dev-a 100 / dev-b 300 / dev-c 200)+
     /// devices 快照(两台)。list 第二页 = 缩水两卡(dev-b/dev-c)。
     private func seedStandard(_ box: ScriptBox) {
@@ -846,5 +889,77 @@ final class ClipboardViewModelTests: XCTestCase {
         XCTAssertTrue(ok2)
         XCTAssertEqual(currentCount(), currentBefore + 1, "当前页整单重拉")
         XCTAssertEqual(Self.histListParams(box.frames).count, 2, "历史已启动随置顶整拉")
+    }
+
+    // MARK: 实时刷新(R1 #2 现场修;clipboard_changed → 去抖 → 两页整拉)
+
+    /// 单事件去抖后当前页整单重拉(远端新设备卡落到顶,``cards`` 可观察
+    /// 翻新——R1 #2「当前页不实时更新」钉面);历史未启动事件不打扰惰性
+    /// 装载闸;突发三连尾沿合并只补一刷(android 同名用例镜像)。
+    func testLiveRefreshUpdatesCardsHistUnstartedMergesBursts() async throws {
+        let box = ScriptBox()
+        seedStandard(box) // a(100)/b(300)/c(200) → 卡组 [b, c, a]
+        let (vm, fake) = makeLiveVM(box)
+        await vm.reload()
+        XCTAssertEqual(vm.cards.map(\.id), ["b", "c", "a"])
+        XCTAssertEqual(Self.currentCount(box.frames), 1, "初拉 = 1(current)")
+
+        // 单事件:去抖短窗后整单重拉 → dev-d 新卡(ms 900 最新)落顶
+        box.listPages = [(
+            [
+                Self.entryJSON(id: "d", origin: "dev-d", ms: 900),
+                Self.entryJSON(id: "b", origin: "dev-b", ms: 300),
+                Self.entryJSON(id: "c", origin: "dev-c", ms: 200),
+                Self.entryJSON(id: "a", origin: "dev-a", ms: 100),
+            ],
+            4,
+        )]
+        Self.pushClipChanged(fake, ids: ["d"])
+        try await awaitUntil { vm.cards.map(\.id) == ["d", "b", "c", "a"] }
+        XCTAssertEqual(Self.currentCount(box.frames), 2, "单事件去抖后恰好一刷")
+        XCTAssertEqual(
+            Self.histListParams(box.frames).count, 0, "历史未启动:事件不打扰惰性装载闸")
+
+        // 突发三连:尾沿合并 → 只补一刷(current 3 后不涨)
+        Self.pushClipChanged(fake, ids: ["x-0"])
+        Self.pushClipChanged(fake, ids: ["x-1"])
+        Self.pushClipChanged(fake, ids: ["x-2"])
+        try await awaitUntil { Self.currentCount(box.frames) == 3 }
+        try await Task.sleep(nanoseconds: 150_000_000) // > 7×短窗:未合并则余事件早已各补一刷
+        XCTAssertEqual(Self.currentCount(box.frames), 3, "突发合并:去抖 latest-wins 只补一刷")
+    }
+
+    /// 历史已启动随事件两页整拉(历史整拉 offset 0,行序随 daemon 降序
+    /// 重立;android 同名用例镜像)。
+    func testLiveRefreshStartedHistFollowsBothPages() async throws {
+        let box = ScriptBox()
+        seedStandard(box) // current 队列照答(事件路径当前页恒重拉)
+        seedHist(box, pages: [
+            (
+                [
+                    Self.histEntryJSON(id: "h-t1", ms: Self.noon(-3), kind: "text", chars: 5),
+                    Self.histEntryJSON(id: "h-f1", ms: Self.noon(-3, hour: 9), kind: "files", files: 2),
+                    Self.histEntryJSON(id: "h-i1", ms: Self.noon(-3, hour: 8), kind: "image", thumbs: 1),
+                ],
+                3,
+            ),
+            (
+                [
+                    Self.histEntryJSON(id: "h-t1", ms: Self.noon(-3), kind: "text", chars: 5),
+                    Self.histEntryJSON(id: "h-f1", ms: Self.noon(-3, hour: 9), kind: "files", files: 2),
+                ],
+                2,
+            ),
+        ])
+        let (vm, fake) = makeLiveVM(box)
+        await vm.histEnsureLoaded()
+        try await awaitUntil { vm.histEntries.count == 3 }
+
+        Self.pushClipChanged(fake, ids: ["h-f1"])
+        try await awaitUntil { vm.histEntries.count == 2 }
+        XCTAssertEqual(vm.histEntries.map(\.id), ["h-t1", "h-f1"], "历史随事件整拉重立")
+        XCTAssertEqual(
+            Self.histOffsets(box.frames), [0, 0], "历史整拉 offset 0(非续载游标推进)")
+        XCTAssertEqual(Self.currentCount(box.frames), 1, "当前页随事件整拉(未被打开,初拉即事件刷)")
     }
 }

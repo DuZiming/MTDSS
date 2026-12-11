@@ -26,10 +26,13 @@ struct ClipboardView: View {
             // T4 截图面;登录门照走,DEBUG 档——MTDSS_DEBUG_CLIP 同例报备)
             ClipboardScreen(
                 repo: repo, onClose: { dismiss() },
+                events: model.subscribeEvents(),
                 initialTab: ProcessInfo.processInfo.environment["MTDSS_DEBUG_CLIP_TAB"] == "1" ? 1 : 0)
                 .toast(syncToastBinding)
             #else
-            ClipboardScreen(repo: repo, onClose: { dismiss() })
+            ClipboardScreen(
+                repo: repo, onClose: { dismiss() },
+                events: model.subscribeEvents())
                 .toast(syncToastBinding)
             #endif
         } else {
@@ -56,10 +59,14 @@ struct ClipboardView: View {
 }
 
 /// 剪切板页屏面(壳 + 页签 + 当前页;VM/动作收口随屏生命周期,StateObject
-/// 首建持有——repo 换实例随屏重建,DevicesView 同款)。
+/// 首建持有——repo 换实例随屏重建,DevicesView 同款。``events`` =
+/// hub 分接流,VM 构造即订阅(clipboard_changed 实时刷新,R1 #2 现场修;
+/// android 构造即订阅同构;VM 生命周期 = 屏面,「仅页开时刷新」天然成立)。
 struct ClipboardScreen: View {
     let repo: MtdssRepository
     let onClose: () -> Void
+    /// 事件分接流(hub.subscribe;nil = 无 hub 形态不订阅,VM 闸内静默)。
+    let events: AsyncStream<IpcEvent>?
 
     @StateObject private var vm: ClipboardViewModel
     /// 动作收口(单实例跨两页;busy/toast 单槽——android ClipActionHub
@@ -69,10 +76,14 @@ struct ClipboardScreen: View {
     @State private var tab: Int
 
     /// initialTab = 冒烟钩子落点(DEBUG;产线缺省 0 = 当前页)。
-    init(repo: MtdssRepository, onClose: @escaping () -> Void, initialTab: Int = 0) {
+    init(
+        repo: MtdssRepository, onClose: @escaping () -> Void,
+        events: AsyncStream<IpcEvent>? = nil, initialTab: Int = 0
+    ) {
         self.repo = repo
         self.onClose = onClose
-        let vm = ClipboardViewModel(repo: repo)
+        self.events = events
+        let vm = ClipboardViewModel(repo: repo, events: events)
         _vm = StateObject(wrappedValue: vm)
         _actions = StateObject(wrappedValue: ClipActions(ipc: repo.ipc, vm: vm))
         _tab = State(initialValue: initialTab)

@@ -34,8 +34,14 @@
 /// - 置顶 ``makeNewest(id:)`` 成功 = 当前页回顶重拉 + **历史已启动随两页
 ///   整拉**(行序已变;未启动不打扰惰性装载闸)。
 ///
-/// 实时刷新(T8,clipboard_changed 去抖整拉)随波填。
-/// 每个仓库调用均经 ``RpcGuard/withTimeout(seconds:_:)`` 限时;宿主可测:
+/// 实时刷新(R1 #2 现场修;android ClipboardViewModel 构造即订阅同构):
+/// `event.clipboard_changed` 分接流(hub.subscribe)→ 尾沿去抖 latest-wins
+/// (``liveRefreshDebounceNs`` 短窗,突发合并)→ 当前页 + 历史页(已启动)
+/// 整单重拉。订阅生命周期 = VM 生命周期(deinit 取消——VM 由屏面 StateObject
+/// 持有,「仅页开时刷新」由生命周期天然成立,android scope 随屏离场同构,
+/// 零额外门);历史未启动不打扰惰性装载闸(histStarted 闸照走)。事件无
+/// 载荷消费需求(ids 集),恒整拉(重拉是既有幂等路径)。每个仓库调用均
+/// 经 ``RpcGuard/withTimeout(seconds:_:)`` 限时;宿主可测:
 /// 纯 MTDSSKit,无 SwiftUI(FakeDaemon 伪 daemon 直驱)。
 
 import Foundation
@@ -65,8 +71,54 @@ public final class ClipboardViewModel: ObservableObject {
     private var loaded = false
     private let repo: MtdssRepository
 
-    public init(repo: MtdssRepository) {
+    /// 实时刷新去抖窗(纳秒;尾沿 latest-wins,android
+    /// LIVE_REFRESH_DEBOUNCE_MS 同值 500ms;public = init 缺省参可见面)。
+    public static let liveRefreshDebounceNs: UInt64 = 500_000_000
+    /// 事件消费任务(hub 分接流逐帧入闸;deinit 取消 = 订阅随 VM 生命周期
+    /// 消亡——android scope 随 ClipboardScreen 离场同构)。
+    private var liveTask: Task<Void, Never>?
+    /// 去抖后的整拉任务(尾沿:新事件取消旧窗,静默满窗才整拉一次)。
+    private var liveJob: Task<Void, Never>?
+    /// 去抖窗(参数化保留纯面可测性,android liveDebounceMs 同裁)。
+    private let liveDebounceNs: UInt64
+
+    /// ``events`` = clipboard_changed 分接流(hub.subscribe;nil = 不订阅
+    /// ——既有单测缺省构造不受事件面影响,android emptyFlow 缺省同裁);
+    /// ``liveDebounceNs`` = 去抖窗(测试短窗)。
+    public init(
+        repo: MtdssRepository, events: AsyncStream<IpcEvent>? = nil,
+        liveDebounceNs: UInt64 = Self.liveRefreshDebounceNs
+    ) {
         self.repo = repo
+        self.liveDebounceNs = liveDebounceNs
+        guard let events else { return }
+        liveTask = Task { [weak self] in
+            for await event in events {
+                guard let self, case .clipboardChanged = event else { continue }
+                self.onLiveChanged()
+            }
+        }
+    }
+
+    deinit {
+        liveTask?.cancel()
+        liveJob?.cancel()
+    }
+
+    /// 事件入闸(尾沿去抖 latest-wins:突发多事件取消旧窗,静默满窗整拉
+    /// 一次——android clipChanged.debounce 同语义)。当前页恒整拉;历史
+    /// 已启动随两页整拉(未启动不打扰惰性装载闸)。
+    private func onLiveChanged() {
+        liveJob?.cancel()
+        let window = liveDebounceNs
+        liveJob = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: window)
+            guard !Task.isCancelled, let self else { return }
+            await self.reload()
+            if self.histStarted {
+                await self.histReload()
+            }
+        }
     }
 
     // MARK: 装载
