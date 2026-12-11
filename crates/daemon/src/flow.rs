@@ -1199,16 +1199,47 @@ async fn send_round(ctx: &SendCtx<'_>) -> Result<transfer::SendReport, transfer:
         ));
     }
     let relay_sid = relay_path.as_ref().map(|rp| rp.sid);
+    // 竞速子形态一(2026-12-11 CI 两连红根修):select 双臂齐备时随机取一
+    // ——随机取了传输臂,dead_watch 已消费的 Dead{sid} 死因随败臂丢弃,
+    // 缓冲里也收不回(broadcast 收过即过)。臂体内先捕获死因,让下方收束
+    // 面确定性拿到,不再赌随机。
+    let mut dead_reason: Option<String> = None;
     let dead_watch = async {
         match relay_sid {
             Some(sid) => fallback::wait_relay_dead(&mut relay_rx, sid).await,
             None => std::future::pending::<String>().await,
         }
     };
-    tokio::select! {
+    let r = tokio::select! {
         r = transfer::send_files(&conn, ctx.man, ctx.items, &progress, &send_opts) => r,
-        reason = dead_watch => Err(fallback::relay_dead_err(&reason)),
+        reason = dead_watch => {
+            let e = fallback::relay_dead_err(&reason);
+            dead_reason = Some(reason);
+            Err(e)
+        }
+    };
+    // 竞速收束(终局死因不误判 retryable):数据面(QUIC)与信令面(Dead
+    // 广播)无跨信道顺序保证——负载下 send_files 的 Network 错常先于信令
+    // 面 Dead{sid} 帧到达,select 归 Network → retryable()=true → 空耗
+    // 一轮重试(quota_kill_terminal 两连红:「共尝试 2 轮」)。传输臂网络
+    // 错时按两路补死因:select 已捕获的(双臂齐备子形态)优先;否则
+    // 250ms 有界宽限扫描广播缓冲(竞速子形态二:数据面错先达、死因帧
+    // 随后落盘)。命中按 relay_dead_err 收束——quota/disabled 终局,
+    // idle/空良性死因仍 Network 可重试不放大;窗尽无 Dead = 真网络错,
+    // 原错误原样上报不另造。dead_watch 臂(Dead 先达的正常序)不受影响。
+    if matches!(r, Err(transfer::SendError::Network(_))) {
+        if dead_reason.is_none() {
+            if let Some(sid) = relay_sid {
+                dead_reason =
+                    fallback::wait_relay_dead_grace(&mut relay_rx, sid, Duration::from_millis(250))
+                        .await;
+            }
+        }
+        if let Some(reason) = dead_reason {
+            return Err(fallback::relay_dead_err(&reason));
+        }
     }
+    r
 }
 
 /// 重试分类:仅网络层错误值得重连;对端明确拒绝与协议违规是终局,
