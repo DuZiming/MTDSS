@@ -1561,10 +1561,11 @@ async fn decline_serves_then_closes() {
 
         // 窗到即关:本端持 conn2 不放(排除对端先关的假象),2s 注入窗后
         // B 关连接,本端 closed() 应有界就绪(≈2s;旧 blind 覆写行为下
-        // conn2 入池永不关,本断言红)
-        tokio::time::timeout(Duration::from_secs(10), conn2.closed())
+        // conn2 入池永不关,本断言红)。30s 帽:语义=有界必关(对 blind
+        // 的恒不关),绝对值不敏感;慢跑机曾 10s 假红(2026-12-11 CI)。
+        tokio::time::timeout(Duration::from_secs(30), conn2.closed())
             .await
-            .expect("decline 连接应在限时窗到后被 B 关闭(10s 有界)");
+            .expect("decline 连接应在限时窗到后被 B 关闭(30s 有界)");
         assert_eq!(
             p.daemon_b.ctrl_warm_state(&p.dev_a),
             Some(false),
