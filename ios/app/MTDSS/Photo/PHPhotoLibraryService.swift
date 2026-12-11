@@ -246,13 +246,13 @@ final class PHPhotoLibraryService: PhotoLibraryService, @unchecked Sendable {
 
     /// 原始资源择优(照片/视频双族,R1#5b):.photo(原片字节,HEIC/JPG
     /// 保真)→ .fullSizePhoto → .alternatePhoto(编辑版);.video(原片字节,
-    /// MOV 保真)→ .fullSizeVideo → .alternateVideo;兜底首个;全空 = nil
-    /// (异常资产,拒导)。
+    /// MOV 保真)→ .fullSizeVideo → .adjustmentBaseVideo(编辑件基底);兜底
+    /// 首个;全空 = nil(异常资产,拒导)。
     private static func originalResource(of asset: PHAsset) -> PHAssetResource? {
         let resources = PHAssetResource.assetResources(for: asset)
         let order: [PHAssetResourceType] = [
             .photo, .fullSizePhoto, .alternatePhoto,
-            .video, .fullSizeVideo, .alternateVideo,
+            .video, .fullSizeVideo, .adjustmentBaseVideo,
         ]
         for type in order {
             if let match = resources.first(where: { $0.type == type }) { return match }
