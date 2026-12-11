@@ -21,7 +21,7 @@ settings:
     # Info.plist 两侧以 "$(MARKETING_VERSION)"/"$(CURRENT_PROJECT_VERSION)"
     # 引用(xcodebuild 处理 Info.plist 时展开,标准做法)。
     MARKETING_VERSION: "1.6.0"
-    CURRENT_PROJECT_VERSION: "20261211.1"
+    CURRENT_PROJECT_VERSION: "20261211.2"
     # 自动签名(T13):Apple ID 会话 + -allowProvisioningUpdates 自动注册
     # 双 App ID(top.mtdss.ios / top.mtdss.ios.share)与 App Group
     CODE_SIGN_STYLE: Automatic
