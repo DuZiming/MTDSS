@@ -72,8 +72,10 @@ public final class ClipboardViewModel: ObservableObject {
     private let repo: MtdssRepository
 
     /// 实时刷新去抖窗(纳秒;尾沿 latest-wins,android
-    /// LIVE_REFRESH_DEBOUNCE_MS 同值 500ms;public = init 缺省参可见面)。
-    public static let liveRefreshDebounceNs: UInt64 = 500_000_000
+    /// LIVE_REFRESH_DEBOUNCE_MS 同值 500ms;public nonisolated = init 缺省
+    /// 参引用面——缺省参表达式恒非隔离上下文,`Self` 前缀亦不可用(协变),
+    /// 引用处写全类型名)。
+    public nonisolated static let liveRefreshDebounceNs: UInt64 = 500_000_000
     /// 事件消费任务(hub 分接流逐帧入闸;deinit 取消 = 订阅随 VM 生命周期
     /// 消亡——android scope 随 ClipboardScreen 离场同构)。
     private var liveTask: Task<Void, Never>?
@@ -87,7 +89,7 @@ public final class ClipboardViewModel: ObservableObject {
     /// ``liveDebounceNs`` = 去抖窗(测试短窗)。
     public init(
         repo: MtdssRepository, events: AsyncStream<IpcEvent>? = nil,
-        liveDebounceNs: UInt64 = Self.liveRefreshDebounceNs
+        liveDebounceNs: UInt64 = ClipboardViewModel.liveRefreshDebounceNs
     ) {
         self.repo = repo
         self.liveDebounceNs = liveDebounceNs
