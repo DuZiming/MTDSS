@@ -119,6 +119,10 @@ private func glassBorder(_ scheme: ColorScheme) -> Color {
 private let glassShadow = Color(
     red: 0x12 / 255.0, green: 0x16 / 255.0, blue: 0x28 / 255.0, opacity: 0.14)
 
+/// 吸边落位动画时长(HistoryView histSnapDuration 同值;R1#1:裸赋值松手
+/// 一帧瞬移半屏,包 easeOut 滑落——android dragEnd snap 同象)。
+private let ballSnapDuration: TimeInterval = 0.2
+
 /// 悬浮球工具集合入口(壳级 overlay;行为面见文件头文档)。
 struct FloatingToolBall: View {
     /// 工具菜单(首枚「剪切板」= 契约 key;后续工具加枚自动均布)。
@@ -157,7 +161,10 @@ struct FloatingToolBall: View {
 
     @ViewBuilder
     private func content(in size: CGSize) -> some View {
-        ZStack {
+        // topLeading 对齐 = 球锚定容器左上角(R1#1:拖动逐帧落位走 offset
+        // 纯变换,不再逐帧重排包裹层;scrim 满铺/ToolRing .position 均与对
+        // 齐无关,形态不变)
+        ZStack(alignment: .topLeading) {
             if menuOpen {
                 // scrim(android R6#2 用户选型 B 同值 28% 黑):任意点按收
                 // 菜单;球/环形盘声明在后 = z 序更高,自身手势不受影响。
@@ -175,12 +182,17 @@ struct FloatingToolBall: View {
             }
             if !menuOpen {
                 // 球(R6c 用户钦定形态:菜单开 = 原位隐身,菜单关 = 回原拖
-                // 放位;球隐身无动画,android if !menuOpen 同口径)
+                // 放位;球隐身无动画,android if !menuOpen 同口径)。落位 =
+                // offset 变换式(R1#1:锚定左上角后平移到球心,拖动逐帧只走
+                // 渲染变换;`.position` 布局式逐帧重排,真机帧落读作拖拽滞
+                // 后——android Compose offset 同为变换式)
                 BallFace()
                     .frame(width: BallGeometry.ballSize, height: BallGeometry.ballSize)
                     .contentShape(Circle())
                     .gesture(dragGesture(in: size))
-                    .position(resolvedCenter(in: size))
+                    .offset(
+                        x: resolvedCenter(in: size).x - BallGeometry.ballSize / 2,
+                        y: resolvedCenter(in: size).y - BallGeometry.ballSize / 2)
                     .transition(.identity)
                     .accessibilityLabel("工具")
                     .accessibilityAddTraits(.isButton)
@@ -244,7 +256,8 @@ struct FloatingToolBall: View {
                 let snapped = CGPoint(
                     x: BallGeometry.snapEdge(x: cur.x, width: size.width),
                     y: BallGeometry.clampY(cur.y, span: size.height))
-                center = snapped
+                // 吸边滑落(R1#1:裸赋值 = 一帧瞬移半屏;histSnap 同炉 easeOut)
+                withAnimation(.easeOut(duration: ballSnapDuration)) { center = snapped }
                 posRaw = BallGeometry.encodePos(x: snapped.x, y: snapped.y)
             }
     }

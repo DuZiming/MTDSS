@@ -70,11 +70,11 @@ struct HistoryView: View {
 
     /// 展开单行互斥(页面态;PC expandedId 同构)。
     @State private var expandedId: String?
-    /// R6f#3 左滑互斥槽:单揭示(新揭示/点他行即收前行的滑面)。
-    @State private var revealedId: String?
     /// R6k 直控收口槽:当前揭示行的收缩动作(揭示行注册/收口时清;点任何
-    /// 行 → 本面直调——零信号传播链,确定性行为)。
-    @State private var collapseReveal: (() -> Void)?
+    /// 行 → 本面直调——零信号传播链,确定性行为)。槽带属主 id:LazyVStack
+    /// 回收只在属主行自身离场时清槽(R1#3 硬化——他行滚出视口不得误清在揭
+    /// 示行的登记面,悬空闭包同防;revealedId 互斥槽全写无读,已整除)。
+    @State private var collapseReveal: (owner: String, collapse: () -> Void)?
     /// 折叠组集(@AppStorage 跨会话保持;换行分隔——组标签无换行字)。
     @AppStorage("clip.history.collapsedGroups") private var collapsedRaw = ""
 
@@ -183,11 +183,19 @@ struct HistoryView: View {
                                                     anchor: .top)
                                             }
                                         },
-                                        onRevealChange: { showing in
-                                            revealedId = showing ? entry.id : nil
+                                        onRegisterCollapse: {
+                                            collapseReveal = $0.map {
+                                                (owner: entry.id, collapse: $0)
+                                            }
                                         },
-                                        onRegisterCollapse: { collapseReveal = $0 },
                                         onLoadMore: { Task { await vm.histLoadMore() } })
+                                        // LazyVStack 回收:揭示行离场即清其登记面
+                                        // (悬空闭包防;属主面内守卫,他行离场不动槽)
+                                        .onDisappear {
+                                            if collapseReveal?.owner == entry.id {
+                                                collapseReveal = nil
+                                            }
+                                        }
                                 }
                             }
                         } header: {
@@ -197,9 +205,8 @@ struct HistoryView: View {
                                 collapsed: collapsedGroups.contains(group.label),
                                 onToggle: {
                                     // 组头点击同时收当前左滑揭示行(onToggle 纪律同)
-                                    collapseReveal?()
+                                    collapseReveal?.collapse()
                                     collapseReveal = nil
-                                    revealedId = nil
                                     toggleGroup(group.label)
                                 })
                                 .id("h:\(group.label)")
@@ -240,9 +247,8 @@ struct HistoryView: View {
     /// 行点按:先直调揭示行收缩(确定性,零信号链),再翻展开(android
     /// R6k 同构:点他行 = 收前行滑面 + 翻本行展开)。
     private func handleRowTap(_ id: String) {
-        collapseReveal?()
+        collapseReveal?.collapse()
         collapseReveal = nil
-        revealedId = nil
         expandedId = expandedId == id ? nil : id
     }
 
@@ -395,8 +401,6 @@ private struct HistRow: View {
     /// 「保存到相册」(位图行)。
     let onGallery: () -> Void
     let onNewest: () -> Void
-    /// 本行揭示/收起上报(互斥槽登记面)。
-    let onRevealChange: (Bool) -> Void
     /// R6k 直控收口注册面(揭示时注册收缩动作/收口时清)。
     let onRegisterCollapse: ((() -> Void)?) -> Void
     /// 续载触发(倒数 2 行可见时调用)。
@@ -409,7 +413,6 @@ private struct HistRow: View {
             } else {
                 ClipSwipeReveal(
                     onDelete: handleDeleteTap,
-                    onRevealChange: onRevealChange,
                     onRegisterCollapse: onRegisterCollapse
                 ) {
                     rowFace
@@ -590,12 +593,11 @@ private struct ClipHistIconButton: View {
  *   5s 自动回收)——注册面由父面直调,零信号传播链(R6k)。
  *
  * **偏差记录**(android detectHorizontalDragGestures 横向专检):SwiftUI
- * DragGesture 全向 + 「横向位移主导」门(纵向让 ScrollView 滚动)。
+ * DragGesture 全向 + 「横向位移主导」门,行手势 simultaneous 挂载(纵向
+ * 触点恒达 ScrollView 滚动;R1#3 根修面见前景行挂载点注释)。
  */
 private struct ClipSwipeReveal<Content: View>: View {
     let onDelete: () -> Void
-    /// 本行揭示/收起上报(互斥槽的登记面)。
-    let onRevealChange: (Bool) -> Void
     /// 直控收口注册面(揭示时注册收缩动作/收口时清)。
     let onRegisterCollapse: ((() -> Void)?) -> Void
     @ViewBuilder let content: () -> Content
@@ -617,11 +619,15 @@ private struct ClipSwipeReveal<Content: View>: View {
             .buttonStyle(.plain)
             .background(Color(uiColor: .systemRed))
             .accessibilityLabel(Text("删除"))
-            // 前景行(offset 位移揭示;不透明满铺遮住红删底)
+            // 前景行(offset 位移揭示;不透明满铺遮住红删底)。行手势改
+            // simultaneous 挂载(R1#3:`.gesture` 声明即认领——全向 ≥12pt 任
+            // 一方向成立即吞滚动触点,横向主导门在 onChanged 才判救不回;
+            // simultaneous 与滚动并存,纵向触点恒达 ScrollView,横向主导才
+            // 接管揭示;BrowseView R6 评审 I-2 同案)。
             content()
                 .background(Color(uiColor: .systemBackground))
                 .offset(x: offsetX)
-                .gesture(dragGesture)
+                .simultaneousGesture(dragGesture)
         }
         .task(id: offsetX) {
             // R6i 自动回收:揭示后 5s 无点按 = 用户不想删(拖拽/动画逐帧重
@@ -651,7 +657,6 @@ private struct ClipSwipeReveal<Content: View>: View {
                 // 无全滑:松手落最近锚点(揭示/回弹),不触发动作(android 同)
                 let target: CGFloat = offsetX < -histRevealWidth / 2 ? -histRevealWidth : 0
                 withAnimation(.easeOut(duration: histSnapDuration)) { offsetX = target }
-                onRevealChange(target != 0)
                 if target != 0 {
                     onRegisterCollapse { collapse() }
                 } else {
@@ -664,7 +669,6 @@ private struct ClipSwipeReveal<Content: View>: View {
     private func collapse() {
         guard offsetX != 0 else { return }
         withAnimation(.easeOut(duration: histSnapDuration)) { offsetX = 0 }
-        onRevealChange(false)
         onRegisterCollapse(nil)
     }
 
