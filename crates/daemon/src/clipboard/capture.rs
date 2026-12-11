@@ -198,6 +198,11 @@ pub(crate) fn build_files_entry_with_thumbs(
 /// R5 位图条目捕获帽:DIB 原始字节上限(4K 全屏 RGBA ≈ 32 MiB 超帽
 /// 跳过;常规窗口截图/画图拷图 1-8 MiB 远在帽内)。同步批量熔断 32 MiB
 /// 同量级,单条目不破面。
+// 位图捕获岛(R5):生产消费面=clipwin CF_DIB 臂(Windows 消息窗),
+// 非 Windows lib 面零消费者——测试虽跨平台用,但 clippy 按 lib 单元
+// 验死码,故岛成员挂 not(windows) allow(dead_code) 门(build_text_entry
+// v4p2m 得跨平台生产消费后摘门的镜像处置)。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const IMAGE_DIB_CAP: usize = 24 * 1024 * 1024;
 
 /// R5 位图条目装配(CF_DIB 捕获;纯函数 + store 落缩略/DIB blob(终审
@@ -206,6 +211,7 @@ pub(crate) const IMAGE_DIB_CAP: usize = 24 * 1024 * 1024;
 /// bpp 未压缩/RLE 均解),缩略走既有 encode_budgeted 管线(≤64 KiB 恒
 /// 收口);id=sha256(DIB) 同图幂等。解不开/超帽 = None(不入库,按
 /// 「无可捕获」落空)。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_image_entry(
     store: &std::sync::Arc<crate::clipboard::ClipboardStore>,
     origin_device: &str,
@@ -335,7 +341,9 @@ fn budget_thumb(bytes: Vec<u8>) -> Option<Vec<u8>> {
 /// 的倍率面;位图卡居中渲染 ~500px+,256px 源被拉伸 = 「模糊」根因)。
 /// 1280 宽 + 384KiB 在卡面观感与同步体量间取衡(走同一 thumbs 通道,
 /// proto 帽注释随改)。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const IMAGE_RENDER_WIDTH: u32 = 1280;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const IMAGE_RENDER_MAX_BYTES: usize = 384 * 1024;
 
 /// 像素面预算编码(见模块注):质量步降 + 0.75× 降采样重试。恒 ≤ 帽

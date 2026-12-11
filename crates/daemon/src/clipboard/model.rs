@@ -165,6 +165,9 @@ pub(crate) fn text_entry_id(text: &str) -> String {
 }
 
 /// 位图条目 id(R5):sha256(DIB 字节) hex——同图重拷幂等折叠。
+/// 消费面=clipwin 捕获臂(Windows),非 Windows lib 面零消费者
+/// (capture.rs 位图岛同款 not(windows) 门)。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn image_entry_id(dib: &[u8]) -> String {
     sha256_hex(dib)
 }
