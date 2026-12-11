@@ -18,17 +18,8 @@ enum PhotoServe {
     /// **@MainActor**:PHPhotoLibraryService 整体主线程隔离(R5c 实证
     /// PhotoKit fetch 非主线程实挂),应答循环挂主 actor 即全链主线程
     /// ——重活(writeData 导出)在服务实现内部自有队列,await 不占主线程。
-    ///
-    /// MTDSS_DEBUG_PHOTO_PERM=1:模拟器冒烟钩子(MTDSS_DEBUG_* 家族同款,
-    /// 无触点驱动面)——simctl privacy grant 在 iOS 26 sim 落不进
-    /// PHPhotoLibrary 的授权查询(v2p5 task-13b 同象:TCC 行在册而 status
-    /// 恒 notDetermined),设置页授权行无触点不可达;TCC 行在册时
-    /// requestAccess 无弹窗即返 authorized,恰补该缺口。
     @MainActor
     static func run(layout: EngineLayout, events: AsyncStream<IpcEvent>) async {
-        if ProcessInfo.processInfo.environment["MTDSS_DEBUG_PHOTO_PERM"] == "1" {
-            _ = await PHPhotoLibraryService.shared.requestAccess()
-        }
         let responder = PhotoResponder(
             service: PHPhotoLibraryService.shared,
             fdpass: FdPassChannel(socketPath: layout.fdpassSocketPath),
