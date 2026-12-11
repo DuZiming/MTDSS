@@ -783,9 +783,10 @@ async fn quota_kill_terminal() {
         let id = r["job_id"].as_str().expect("job_id 字符串").to_string();
 
         // 等传输已在途(上传卡 bytes_done > 0:兜底已建立、文件数据在流上,
-        // 注杀必落在传输段而非互拨段)
+        // 注杀必落在传输段而非互拨段)。60s 预算:慢跑机上互拨重试(10s/轮)
+        // 会叠吃窗口,30s 曾在 CI 载荷下假红(2026-12-11)。
         {
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let lst = call(&p.ca, "transfer.list", json!({})).await;
                 let done = lst["jobs"]
@@ -1210,6 +1211,23 @@ fn registry_count(state: &Arc<AppState>, email: &str) -> usize {
         .count_for_account(&acc)
 }
 
+/// 注册表中本账号**传输面**(purpose="transport")会话数:ctrl 面
+/// (兜底 ctrl 连接,含剪切板对账 presence 翻面自拨,R5b 起可常驻)
+/// 不计——传输面生命周期断言(轮换释放/重试落暖)须排除对账连接,
+/// 否则慢机上对账拨号落兜底的常驻会话使计数 +1 假红(2026-12-11
+/// CI 四败同位实锚)。
+fn registry_count_transport(state: &Arc<AppState>, email: &str) -> usize {
+    let acc = account_id(state, email);
+    state
+        .relay
+        .get()
+        .expect("relay plane assembled")
+        .registry
+        .lock()
+        .unwrap()
+        .count_for_account_purpose(&acc, "transport")
+}
+
 /// 穷尽即切(spec §4.2 主收益面):发起方黑洞直连(预算 8s)+ 预备计时
 /// 默认 3s——计时先到并行分配并推送,响应方(黑洞 1s 快败后进 5s 等推窗)
 /// 即刻收推、先行配对毕;发起方 8s 穷尽 → 预备结果即切(零等待零再分配)。
@@ -1537,7 +1555,9 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         assert_eq!(fin["state"].as_str(), Some("done"), "终态: {fin}");
         let landed = target.path().join("回切 全链.bin");
         assert_eq!(std::fs::read(&landed).unwrap(), data, "落盘字节须一致");
-        let live = registry_count(&p._state, "rlyrot@x.y");
+        // 传输面口径:对账(R5b presence 自拨)的 ctrl 面常驻会话不计——
+        // 断言的是传输会话生命周期(轮换支回切释放/载荷支孤儿回收兜底)。
+        let live = registry_count_transport(&p._state, "rlyrot@x.y");
         if rotation_closed {
             assert_eq!(live, 0, "轮换支:轮 1 会话随回切释放,重试轮无新中继会话");
         } else {
