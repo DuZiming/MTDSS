@@ -1406,7 +1406,9 @@ async fn wait_flag(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
     let _g = case_gate().await;
-    let run = tokio::time::timeout(Duration::from_secs(150), async {
+    // 外层总窗 240s:登记/预热三窗已放宽 60s(慢跑机拨号链 10s/轮
+    // 叠吃,30s 窗两度 CI 假红 2026-12-11),极端串联需总窗让位。
+    let run = tokio::time::timeout(Duration::from_secs(240), async {
         let p = Pair::new("rlyrot@x.y").await;
         let pk_a = identity_of(p._home_a.path()).public_key();
         let pk_b = identity_of(p._home_b.path()).public_key();
@@ -1432,7 +1434,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         // 等登录预热落地(warmer 事件去抖 750ms + 回环打洞,晚于 Pair
         // 装配返回;只小 pk 侧预热,恰发送端)
         wait_until(
-            30,
+            60,
             || snd_daemon.ctrl_warm_conn(&rcv_dev).is_some(),
             "登录预热直连条目在场",
         )
@@ -1472,7 +1474,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         // 发送轮登记在场(轮落地即注册;上界覆盖信令+分配+发起方中继互拨
         // 的 ~10s punch 预算全程)
         wait_until(
-            30,
+            60,
             || snd_daemon.punch_relay_round_active(&rcv_dev),
             "发送轮中继登记在场",
         )
@@ -1488,7 +1490,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
             // 登记亦在场 → 杀暖连驱动 warmer 重打(1s 退避 → ensure_warm
             // 回环直连成 → 回切;轮在途配速窗 ~30s,裕量充分)
             wait_until(
-                30,
+                60,
                 || rcv_daemon.punch_relay_round_active(&snd_dev),
                 "接收轮中继登记在场",
             )
