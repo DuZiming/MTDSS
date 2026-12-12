@@ -357,15 +357,11 @@ fn relay_allocate(
     if remaining == 0 {
         return Err((5, "relay quota exhausted".into()));
     }
-    // 2) 并发预检(先于对端检查,钉死多门同破时 6 优先于 2 的裁定顺序)。
-    //    上限 8(V3-5 Stage B 实机场热修,2026-11-11):旧值 2 下,一对设备的
-    //    ctrl+传输两用途兜底即占满账号全部槽,同账号其余设备对全数拒 6
-    //    「已达上限」(iPhone↔PC 等蜂窝×企业网组合直连不可达、中继即正路,
-    //    被饿死);资源护栏仍由每会话限速(rate_kbps)+ 账号配额承担,并发
-    //    上限只防会话表无界,8 对邀请制小规模账号绰绰有余。
-    if relay.registry.lock().unwrap().count_for_account(from_account) >= 8 {
-        return Err((6, "relay session limit reached".into()));
-    }
+    // 2) 并发计数门已撤(用户裁定 2026-12-12):按账号数中继会话不该限
+    //    ——多手机互联/同时连 PC 是正路;所限者=设备数(dev_limit)、
+    //    流量配额(above)、每会话限速(below)。会话表无界之防由空闲
+    //    清扫承担(transport 120s/ctrl 360s 递减回收)。
+    //    (旧史:V3-5 Stage B 曾 2→8;8 仍饿死同账号多设备对,故撤门。)
     // 3) 对端同账号在线(口径与文案复用转发)
     let peer = state
         .presence
@@ -374,7 +370,7 @@ fn relay_allocate(
     if peer.account_id != from_account {
         return Err((2, "cross-account relay denied".into()));
     }
-    // 4) 铸票 + 入册:并发复核与插册同一临界区,防两连接并发申请双双过闸
+    // 4) 铸票 + 入册(并发计数门已撤,见上「2)」注;插册仍同一临界区)
     let expires_at = crate::db::now() + 86_400;
     let (ticket, tag_req, tag_peer) =
         mint_ticket(&relay.secret, expires_at, &mut rand::thread_rng());
@@ -393,9 +389,6 @@ fn relay_allocate(
     };
     {
         let mut reg = relay.registry.lock().unwrap();
-        if reg.count_for_account(from_account) >= 8 {
-            return Err((6, "relay session limit reached".into()));
-        }
         reg.insert(session, tag_req, tag_peer);
     }
     // 5) 对端通告尽力而为(与 presence 广播同款 try_send):旧客户端不解新帧、

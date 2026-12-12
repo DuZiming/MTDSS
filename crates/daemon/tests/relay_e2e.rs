@@ -860,64 +860,8 @@ async fn refusal_disabled_terminal() {
     run.await.expect("refusal disabled e2e exceeded 120s");
 }
 
-/// 修复轮裁定:分配拒 6(超并发)= 容量瞬态可重试,非终局——与 4/5(裁定
-/// G 只钉「配额耗尽」终局,未开通/停用同理)本质不同:并发槽位由服务端
-/// 120s 空闲回收自愈,下一轮重试即可通过,终局失真。钉:占满账号 8 会话
-/// 并发上限(V3-5 Stage B 实机场热修 1f0fc5d:2→8——旧值下一对设备的
-/// ctrl+传输两用途即占满,同账号其余设备对全数互饿)后下一笔分配兜底 →
-/// FallbackErr::RelayFailed(「中继并发会话已达上限」,send_round 归
-/// Network 可重试),不得误归 RelayDenied 终局。
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refusal_cap_limit_retryable() {
-    let _g = case_gate().await;
-    let run = tokio::time::timeout(Duration::from_secs(120), async {
-        let p = Pair::new("rlycap@x.y").await;
-        // 占满并发上限:直驱分配各持一会话(服务端无释放帧,测试窗口内
-        // 必然在场;同账号上限 8)
-        for i in 1..=8 {
-            match p
-                .daemon_a
-                .relay_allocate(&p.dev_b, RelayPurpose::Transport.as_str(), "")
-                .await
-            {
-                Ok(AllocOutcome::Allocated { .. }) => {}
-                other => panic!("第 {i} 次分配应成功占位: {other:?}"),
-            }
-        }
-        // 第 9 次经兜底编排分配(Initiator + force_relay):拒 6 须映射
-        // RelayFailed(可重试);4/5 终局路径由 refusal_disabled_terminal /
-        // quota_kill_terminal 另钉,此处不重复
-        let me_a = identity_of(p._home_a.path());
-        let pk_b = identity_of(p._home_b.path()).public_key();
-        let ep_a = direct_endpoint(&me_a, &p.dev_b, &pk_b);
-        let mut rx_a = p.daemon_a.relay_events().expect("A 在线必须有中继事件通道");
-        let hole = [black_hole()];
-        match p
-            .daemon_a
-            .connect_with_fallback(
-                &mut rx_a,
-                &me_a,
-                &p.dev_b,
-                &pk_b,
-                &ep_a,
-                &hole,
-                test_punch(Duration::from_secs(3)),
-                FallbackRole::Initiator,
-                RelayPurpose::Transport,
-                "", // 无响应方对侧,nonce 不参与断言
-                true,
-            )
-            .await
-        {
-            Err(FallbackErr::RelayFailed(m)) => {
-                assert_eq!(m, "中继并发会话已达上限", "拒 6 文案钉死: {m}");
-            }
-            other => panic!("拒 6 须映射可重试 RelayFailed,不得终局: {other:?}"),
-        }
-        p.shutdown().await;
-    });
-    run.await.expect("cap-limit refusal e2e exceeded 120s");
-}
+/// 拒 6(并发计数门)已随用户裁定撤除(2026-12-12):按账号会话数不再
+/// 限制,原 refusal_cap_limit_retryable 用例退役(所钉行为不复存在)。
 
 // ---------- v2-P1c 第二刀:ctrl 两点位兜底 ----------
 
@@ -1286,7 +1230,7 @@ async fn hedged_exhaust_switches_instantly_within_push_window() {
 /// 场后才起 B 的拨入,接受令牌舞步照旧):胜出必然晚于 3s 预备计时,时序
 /// 由观测驱动非真睡。胜出 → 直连返场(预备会话弃单,从未承载数据);预
 /// 备互拨无人配对,预算内快败 → 预备任务收口显式释放 → 注册表清零;释放
-/// 后 8 槽全量可再分配(未释放则第 8 次必拒 6)。
+/// 后全量可再分配(并发门已撤,注释存史)。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hedged_punch_win_releases_for_reuse() {
     let _g = case_gate().await;
@@ -1353,7 +1297,7 @@ async fn hedged_punch_win_releases_for_reuse() {
             "弃单显式释放(注册表清零)",
         )
         .await;
-        // 配额回收复用:释放后 8 槽全量可再分配(未释放则第 8 次必拒 6)
+        // 配额回收复用:释放后全量可再分配(并发门已撤,注释存史)
         for i in 1..=8 {
             match p
                 .daemon_a
