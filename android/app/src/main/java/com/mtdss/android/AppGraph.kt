@@ -236,6 +236,14 @@ class Graph(context: Context) {
      * ForegroundCapture 第三闸;默认 true——设置面打开时权威值回填)。 */
     val clipCaptureEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
 
+    /**
+     * 前台回归补发中继盒(R3#2):clipCapture 先建、syncWriteBack 后建
+     * (前台旗缝的构造序),回调闭包持盒延迟取——syncWriteBack 落位时
+     * 正式接上([ForegroundCapture.onForegroundReturn] → [SyncWriteBack
+     * .onForegroundReturn]);app 级单例,缝隙只接一次。
+     */
+    private val foregroundReturnSink = java.util.concurrent.atomic.AtomicReference<() -> Unit>({})
+
     val clipCapture: ForegroundCapture = ForegroundCapture(
         context = context.applicationContext,
         ipc = { ipc },
@@ -243,14 +251,16 @@ class Graph(context: Context) {
         engineUp = { MtdssEngine.status.value.phase == MtdssEngine.Phase.RUNNING },
         scope = appScope,
         captureEnabled = { clipCaptureEnabled.get() },
+        onForegroundReturn = { foregroundReturnSink.get().invoke() },
     )
 
     /**
      * 同步写回环(V4-2m Task 8;spec §4 裁定 #6):event.clipboard_changed
-     * (hub 分接)→ 登录/开关双闸 → 拉 current 首条 → SyncToSystem 纯决策
-     * → 前台写板(成功 noteEcho 防自捕回环)/toast。构造即订阅 +
-     * clipSyncGet 启动读一次(FavoritesWatcher 同纪律);开关翻转经设置面
-     * 回填(onSyncSetApplied),零轮询。
+     * (hub 分接,按事件 ids 决策 R3#2)→ 登录/开关双闸 → 拉条目 →
+     * SyncToSystem 纯决策 → 前台写板(成功 noteEcho 防自捕回环)/toast。
+     * 构造即订阅 + clipSyncGet 启动读一次(FavoritesWatcher 同纪律);开关
+     * 翻转经设置面回填(onSyncSetApplied),零轮询;前台回归沿经
+     * [foregroundReturnSink] 接 clipCapture(R3#2 补发,构造尾落位)。
      */
     val syncWriteBack: SyncWriteBack = SyncWriteBack(
         context = context.applicationContext,
@@ -259,7 +269,7 @@ class Graph(context: Context) {
         foreground = clipCapture::isForeground,
         scope = appScope,
         events = hub.clipboardChanged,
-    )
+    ).also { foregroundReturnSink.set(it::onForegroundReturn) }
 
     /**
      * 设置页 VM(V3-4 spec §3-8):账号信息 = 会话状态投影;收件箱 = SAF 授权

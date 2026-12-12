@@ -128,6 +128,13 @@ class ForegroundCapture(
     /** R6h:捕获开关缝(设置页「自动发送剪切板内容」;app 级缓存,设置
      * 面翻转时回填——readOnce 第三闸,未开时前台读板零 RPC)。 */
     private val captureEnabled: () -> Boolean = { true },
+    /**
+     * 前台回归沿(R3#2):后台→前台翻沿单发(冷启首入前台不算回归——
+     * iOS scenePhase onChange 只报变化同象,双端口径一致);AppGraph 接线
+     * 到 [SyncWriteBack.onForegroundReturn](锁屏/后台期错过的剪切板事件
+     * 回归补发)。onHostResumed(挂载补读)不触发——宿主未离前台,非回归。
+     */
+    private val onForegroundReturn: () -> Unit = {},
 ) : DefaultLifecycleObserver {
 
     /** 最近一次成功捕获的文字条目 id(本地幂等闸;同 id 重读跳过,评审
@@ -143,6 +150,10 @@ class ForegroundCapture(
     /** 前台旗读取(SyncWriteBack 决策入参缝;Activity ≥RESUMED 语义)。 */
     fun isForeground(): Boolean = foreground
 
+    /** 曾离前台(ON_PAUSE 过至少一次;冷启首 onResume 不算「回归」)。 */
+    @Volatile
+    private var backgrounded = false
+
     /**
      * 会话级清(终审修复波 Finding 3;AppNav 登录态分支 onDispose 落点,
      * 与 CaptureGate.clearEchoes 同位):lastId 复位——旧会话的本地幂等闸
@@ -154,12 +165,17 @@ class ForegroundCapture(
     }
 
     override fun onResume(owner: LifecycleOwner) {
+        // R3#2 前台回归沿:曾离前台后再入 = 回归(冷启首入不算);先置旗
+        // 再回调——补发拉取的决策读 isForeground 须见 true
+        val returning = backgrounded && !foreground
         foreground = true
+        if (returning) onForegroundReturn()
         readOnce()
     }
 
     override fun onPause(owner: LifecycleOwner) {
         foreground = false
+        backgrounded = true
     }
 
     /**

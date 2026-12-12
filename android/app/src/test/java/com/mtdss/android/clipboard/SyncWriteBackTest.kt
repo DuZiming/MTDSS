@@ -208,6 +208,168 @@ class SyncWriteBackTest {
             scope.cancel()
         }
     }
+
+    // ── R3#2:按事件 ids 决策 + 前台回归补发防重(toast 效果缝注入记录面)──
+
+    /** 文件条目 get 臂全量 JSON(id 注入;kind=files,text 整键缺省)。 */
+    private fun filesEntryJson(id: String): String =
+        """{"chars":0,"files":[{"is_dir":false,"name":"报告.pdf",""" +
+            """"path":"C:\\报告.pdf","size":4096}],"id":"$id","kind":"files",""" +
+            """"last_copied_ms":5,"last_device":"pc","origin_device":"pc",""" +
+            """"thumbs_n":1,"total_size":4096}"""
+
+    /** 文字条目 list 臂 JSON(id 注入;更晚 last_copied_ms = 顶位新条目)。 */
+    private fun textListJson(id: String): String =
+        """{"entries":[{"chars":3,"files":[],"id":"$id","kind":"text",""" +
+            """"last_copied_ms":9,"last_device":"pc2","origin_device":"pc2",""" +
+            """"text":"新条目","thumbs_n":0,"total_size":0}],"total":1}"""
+
+    @Test
+    fun `ids 决策——事件 ids 首个直取条目,顶位新条目不吞文件 toast`() = TestKit.runTest {
+        val fileId = "f".repeat(64)
+        CaptureGate.clearEchoes()
+        val fake = FakeDaemon()
+        fake.onLine = { conn, line ->
+            when (methodOf(line)) {
+                // get 臂直取目标 = 文件条目(事件 ids 指名的 PC 复制件)
+                "clipboard.get" -> answer(conn, line, filesEntryJson(fileId))
+                // current 首条 = 更晚的文字条目(拉取窗口内顶位——旧行为的
+                // 决策源,会吞掉文件 toast 的元凶)
+                "clipboard.list" -> answer(conn, line, textListJson("c".repeat(64)))
+                else -> answer(conn, line, """{"enabled":true}""") // clipboard.sync_get
+            }
+        }
+        val client = IpcClient(fake, CoroutineScope(SupervisorJob()), backoff = { 25L })
+        try {
+            val written = CopyOnWriteArrayList<String>()
+            val toasts = CopyOnWriteArrayList<String>()
+            val back = SyncWriteBack(
+                context = stubContext(),
+                ipc = { client },
+                loggedIn = { true },
+                foreground = { true },
+                scope = scope,
+                events = events,
+                writeText = { text -> written.add(text); true },
+                writeImage = { true },
+                showToast = { toasts.add(it) },
+            )
+            back.onSyncSetApplied(enabled = true)
+
+            back.onClipboardChanged(fileId) // 事件路径:ids 首个直取
+            TestKit.awaitUntil { toasts.isNotEmpty() }
+
+            assertEquals(listOf(SyncToSystem.TOAST_FILES), toasts.toList())
+            assertTrue("顶位文字条目不被误写(旧 current[0] 决策面的反钉)", written.isEmpty())
+            assertTrue(
+                "ids 在场不经 current 首条(直取 clipboard.get)",
+                fake.connections.first().received.none { methodOf(it) == "clipboard.list" },
+            )
+            assertTrue(leaked.isEmpty())
+        } finally {
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `回归补发防重——同条不重弹,事件路径不受限`() = TestKit.runTest {
+        val fileId = "f".repeat(64)
+        CaptureGate.clearEchoes()
+        val fake = FakeDaemon()
+        fake.onLine = { conn, line ->
+            when (methodOf(line)) {
+                "clipboard.get" -> answer(conn, line, filesEntryJson(fileId))
+                // current 首条 = 同一文件条目(回归补发走 current 兜底)
+                "clipboard.list" -> answer(
+                    conn, line,
+                    """{"entries":[${filesEntryJson(fileId)}],"total":1}""",
+                )
+                else -> answer(conn, line, """{"enabled":true}""") // clipboard.sync_get
+            }
+        }
+        val client = IpcClient(fake, CoroutineScope(SupervisorJob()), backoff = { 25L })
+        try {
+            val toasts = CopyOnWriteArrayList<String>()
+            val back = SyncWriteBack(
+                context = stubContext(),
+                ipc = { client },
+                loggedIn = { true },
+                foreground = { true },
+                scope = scope,
+                events = events,
+                writeText = { true },
+                writeImage = { true },
+                showToast = { toasts.add(it) },
+            )
+            back.onSyncSetApplied(enabled = true)
+
+            // 事件路径:首次提示(记档 lastToastId)
+            back.onClipboardChanged(fileId)
+            TestKit.awaitUntil { toasts.isNotEmpty() }
+            assertEquals(listOf(SyncToSystem.TOAST_FILES), toasts.toList())
+            toasts.clear()
+
+            // 回归补发:同条防重不弹(否则每次切回 App 都弹,烦人)
+            back.onForegroundReturn()
+            TestKit.awaitUntil {
+                fake.connections.first().received.count { methodOf(it) == "clipboard.list" } >= 1
+            }
+            delay(200) // 拉取-决策-副作用链收尾窗
+            assertTrue("回归补发同条已提示,不重弹", toasts.isEmpty())
+
+            // 事件路径不受防重限制(前台新事件恒提示)
+            back.onClipboardChanged(fileId)
+            TestKit.awaitUntil { toasts.isNotEmpty() }
+            assertEquals(listOf(SyncToSystem.TOAST_FILES), toasts.toList())
+            assertTrue(leaked.isEmpty())
+        } finally {
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `ids 取败退回 current 首条兜底`() = TestKit.runTest {
+        val textId = "c".repeat(64)
+        CaptureGate.clearEchoes()
+        val fake = FakeDaemon()
+        fake.onLine = { conn, line ->
+            when (methodOf(line)) {
+                // get 臂业务错(条目已折叠/清除)→ 直取失败
+                "clipboard.get" -> {
+                    val id = JVal.parse(String(line, Charsets.UTF_8)).opt("id")!!.asLong()
+                    conn.sendLine("""{"id":$id,"error":{"code":-32001,"message":"条目不存在"}}""")
+                }
+                "clipboard.list" -> answer(conn, line, textListJson(textId))
+                else -> answer(conn, line, """{"enabled":true}""") // clipboard.sync_get
+            }
+        }
+        val client = IpcClient(fake, CoroutineScope(SupervisorJob()), backoff = { 25L })
+        try {
+            val written = CopyOnWriteArrayList<String>()
+            val back = SyncWriteBack(
+                context = stubContext(),
+                ipc = { client },
+                loggedIn = { true },
+                foreground = { true },
+                scope = scope,
+                events = events,
+                writeText = { text -> written.add(text); true },
+                writeImage = { true },
+                showToast = { },
+            )
+            back.onSyncSetApplied(enabled = true)
+
+            back.onClipboardChanged("9".repeat(64)) // 目标条目已不在册
+            TestKit.awaitUntil { written.isNotEmpty() }
+            assertEquals("取败退回 current 首条(旧行为兼容)", listOf("新条目"), written.toList())
+            assertTrue(leaked.isEmpty())
+        } finally {
+            client.close()
+            scope.cancel()
+        }
+    }
 }
 
 /**

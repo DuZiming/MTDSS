@@ -117,6 +117,17 @@ struct MTDSSApp: App {
                             }
                         }
                 }
+                // 同步写回反馈单槽(V4-2m T7;R3#2 单槽化:**应用根一处挂载**
+                // ——原 AppTab 壳级 + ClipboardView 覆盖面双 ToastModifier 各
+                // 持一份消隐计时器,陈旧计时器可互掐;收敛为根级单份。已知
+                // 取舍:剪切板 fullScreenCover 在场时本层被盖(封面内容本身
+                // 即新条目直答面,toast 语义为「不在页内时指路」,裁定可受;
+                // android 系统 Toast 全屏不受此限)。ToastModifier 自动消隐
+                // 回写 nil。
+                .toast(Binding(
+                    get: { model.syncWriteBack.toast },
+                    set: { model.syncWriteBack.toast = $0 },
+                ))
                 #if DEBUG
                 .task {
                     // MTDSS_DEBUG_CLIP=1:冒烟/截图钩子——启动即开剪切板页
@@ -141,6 +152,11 @@ struct MTDSSApp: App {
                         // (+800ms R6j 焦点重试;双闸在门内现查,未登录/未
                         // 开闸零 RPC)+ 置前台旗(Task 7 同步写回消费)
                         model.foregroundCapture.onEnterForeground()
+                        // 前台回归补发(R3#2):重跑一次同步写回决策拉取——
+                        // 锁屏/后台期错过的 clipboard_changed 事件在此补上
+                        // (须在置前台旗之后:补发拉取的决策读 isForeground
+                        // 须见 true;ToastOnly 同条防重见 SyncWriteBack)
+                        model.syncWriteBack.onForegroundReturn()
                     } else {
                         // inactive/background:清前台旗(读侧零动作)
                         model.foregroundCapture.onExitForeground()
@@ -206,11 +222,13 @@ final class AppModel {
     /// 写回/登出链消费。
     let foregroundCapture: ForegroundCapture
     /// 同步写回(V4-2m T7,spec §4):event.clipboard_changed 分接流 →
-    /// 双闸(loggedIn + syncEnabled 缓存)→ current 首条 → SyncAction 决策
+    /// 双闸(loggedIn + syncEnabled 缓存)→ 拉条目(R3#2 按事件 ids 决策:
+    /// ids 首个 clipboard.get 直取,取败/空缺退 current 首条)→ SyncAction 决策
     /// → 前台写 UIPasteboard(文字臂成功 noteEcho 防自捕回环;图像臂仅记
     /// 空转闸,F4:echo 域文字专属)/toast;空转闸/
     /// onSyncSetApplied/reset 供设置面与登出链消费(android SyncWriteBack
-    /// 同象)。toast 态经壳层绑定呈现(AppTabView + ClipboardScreen)。
+    /// 同象)。R3#2:onForegroundReturn = 前台回归补发(scenePhase → .active,
+    /// 同条 toast 防重);toast 态经应用根(MTDSSApp)单槽呈现。
     let syncWriteBack: SyncWriteBack
 
     /// 前台捕获开关缓存(设置页「自动发送剪切板内容」;R6h app 级单源,

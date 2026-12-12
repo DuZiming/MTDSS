@@ -1,5 +1,6 @@
 package com.mtdss.android.ipc
 
+import com.mtdss.android.clipboard.ClipEntry
 import com.mtdss.android.clipboard.ClipPage
 import com.mtdss.android.clipboard.ClipboardModels
 import kotlinx.coroutines.CancellationException
@@ -358,6 +359,16 @@ class IpcClient(
      * 对文字/位图条目启用本臂)。 */
     suspend fun clipGet(id: String): Result<String> =
         call(Op(Ops.CLIP_GET), ClipboardModels.clipIdParams(id)) { it.req("text").asString() }
+
+    /**
+     * 条目整取(R3#2;get 臂同帧形 = list 投影超集:text 即全文、
+     * textTruncated 恒 false,文件条目同 list 形):同步写回「按事件 ids
+     * 决策」的取条面——事件载荷 ids 首个直取,免经 current 首条(拉取窗
+     * 内新条目顶位会吞掉目标条目的动作)。未知 id = 业务错 → Result.failure
+     * (调用方退回 current 首条兜底)。
+     */
+    suspend fun clipGetEntry(id: String): Result<ClipEntry> =
+        call(Op(Ops.CLIP_GET), ClipboardModels.clipIdParams(id)) { ClipboardModels.parseClipEntry(it) }
 
     /**
      * 条目缩略图(index 落在 thumbs_n 内):成功 = JPEG 原样字节;result 无

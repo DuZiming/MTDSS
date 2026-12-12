@@ -149,8 +149,10 @@ public final class WriteBackGate {
  * 同步写回环(V4-2m iOS Task 7;spec §4 链路的 App 端执行端,app 级常驻,
  * 前台捕获/收件发布器同纪律):``run(events:)`` 消费 event.clipboard_changed
  * 分接流(bootEngine 挂;引擎重启随旧 client EOF 自然收口后重挂)→ 双闸
- * (登录 + 开关缓存)→ 拉 current 首条 → ``SyncAction`` 决策 → 执行
- * (文件头注全表)。
+ * (登录 + 开关缓存)→ 拉条目(R3#2 按事件 ids 决策:ids 首个经
+ * clipboard.get 直取目标条目,取败/空缺退回 current 首条)→ ``SyncAction``
+ * 决策 → 执行(文件头注全表);``onForegroundReturn()`` = 前台回归补发
+ * (R3#2,MTDSSApp scenePhase → .active 挂点)。
  *
  * @MainActor 隔离:UIPasteboard 写板主线程亲和(控制器裁定),toast 态为
  * 观察面——事件回调/在飞拉取/写板/toast 全在主 actor 串行,门/缓存无数据
@@ -175,8 +177,9 @@ public final class SyncWriteBack {
     /// 决策面纯函数可测性)。
     static let canCopyImage = true
 
-    /// 反馈单槽(壳层两呈现点同槽绑定;ToastModifier 自动消隐回写 nil——
-    /// 词面由决策面携带,本件只落值)。
+    /// 反馈单槽(R3#2 单槽化:应用根 MTDSSApp 唯一一处 ToastModifier 绑定
+    /// 本槽——原壳级 + 覆盖面双修饰器各持消隐计时器可互掐,已收敛;
+    /// ToastModifier 自动消隐回写 nil,词面由决策面携带,本件只落值)。
     public var toast: String?
 
     /// 开关缓存(nil = 未读到权威值;事件路径现读补齐——冷启动 IPC 未就绪
@@ -186,6 +189,12 @@ public final class SyncWriteBack {
 
     /// 写回空转闸(同 id 成功写入过的重复事件静默跳过)。
     private let gate = WriteBackGate()
+
+    /// 最近已提示(toast)条目 id(R3#2 回归补发防重):回前台补拉决策出
+    /// 的条目与上次已提示相同则不重弹(否则每次切回 App 都弹,烦人);
+    /// **事件路径不受限**(前台新事件恒提示),但同样记档。登出/开关翻关
+    /// 随场清(与 ``WriteBackGate/reset()`` 同位——记忆不跨会话/开关窗存活)。
+    private var lastToastId: String?
 
     /// 在飞拉取(latest-wins 闸;新事件取消旧 Task)。
     private var job: Task<Void, Never>?
@@ -244,8 +253,10 @@ public final class SyncWriteBack {
     public func run(events: AsyncStream<IpcEvent>) async {
         await refreshSyncEnabled()
         for await event in events {
-            if case .clipboardChanged = event {
-                onClipboardChanged()
+            if case .clipboardChanged(let ids) = event {
+                // R3#2:按事件 ids 决策——载荷 ids 首个 = 目标条目(空 = 退回
+                // current 首条兼容)
+                onClipboardChanged(targetId: ids.first)
             }
         }
     }
@@ -264,12 +275,14 @@ public final class SyncWriteBack {
     /**
      * 设置面翻转成功后的缓存回填(权威值已落 daemon settings,缓存直写;
      * 权威读回填同走本口,android onSyncSetApplied 同名);翻关 = 写回记忆
-     * 一并清(android 终审修复波同裁:关窗内不残留已写 id,重开不误跳)。
+     * 一并清(android 终审修复波同裁:关窗内不残留已写 id,重开不误跳;
+     * R3#2 提示记忆同清)。
      */
     public func onSyncSetApplied(enabled: Bool) {
         syncEnabledCache = enabled
         if !enabled {
             gate.reset()
+            lastToastId = nil
         }
     }
 
@@ -277,23 +290,47 @@ public final class SyncWriteBack {
      * 会话级清(登出链;AppModel event.login(false) 分支落点,与
      * ``ForegroundCapture/reset()`` + ``CaptureGate/clearEchoes()`` 同位):
      * 写回记忆清——旧会话已写 id 不带入新会话,重登录后同 id 条目(同内容)
-     * 应能重新写板。
+     * 应能重新写板;R3#2 提示记忆同清。
      */
     public func reset() {
         gate.reset()
+        lastToastId = nil
     }
 
-    /// 事件入闸(latest-wins:取消旧在飞,新 Task 拉取执行)。
-    func onClipboardChanged() {
+    /// 事件入闸(latest-wins:取消旧在飞,新 Task 拉取执行;``targetId`` =
+    /// 事件载荷 ids 首个,nil = 无 ids 兼容走 current 首条)。
+    func onClipboardChanged(targetId: String? = nil) {
         job?.cancel()
         job = Task { [weak self] in
-            await self?.pullAndWrite()
+            await self?.pullAndWrite(targetId: targetId, fromRegression: false)
         }
     }
 
     /**
-     * 双闸 → 拉最新 → 决策 → 执行(全静默降级,零异常外泄;internal =
-     * 宿主单测直驱缝,事件路径经 ``onClipboardChanged()`` 间接)。
+     * 前台回归补发(R3#2):回前台重跑一次决策拉取——锁屏/后台期 PC 复制
+     * 的事件单次消费已错过,前台闸内决策恒 none 零动作;回归现拉 current
+     * 首条补上(写:新条目入板,同条空转闸吸收;toast:与上次已提示同条
+     * 防重不弹,见 ``lastToastId``)。挂点 = MTDSSApp scenePhase → .active
+     * (onEnterForeground 置前台旗之后调,决策读旗见 true;android
+     * ForegroundCapture 前台沿同象)。
+     */
+    public func onForegroundReturn() {
+        job?.cancel()
+        job = Task { [weak self] in
+            await self?.pullAndWrite(targetId: nil, fromRegression: true)
+        }
+    }
+
+    /**
+     * 双闸 → 拉条目 → 决策 → 执行(全静默降级,零异常外泄;internal =
+     * 宿主单测直驱缝,事件路径经 ``onClipboardChanged(targetId:)`` 间接)。
+     *
+     * **按事件 ids 决策(R3#2)**:``targetId`` 在场 = clipboard.get 直取目标
+     * 条目(全量形:text 即全文/textTruncated 恒 false)——免经 current 首条,
+     * 拉取窗口内新条目顶位不再吞掉目标条目的动作(toast 时有时无根因之一);
+     * 取败(条目已折叠/清除/瞬断)或空缺 → current 首条兜底(兼容旧行为)。
+     * ``fromRegression`` = 前台回归补发路径(ToastOnly 防重,见
+     * ``lastToastId``);事件路径恒提示。
      *
      * **取消收口(latest-wins 败者尸身,T7 评审 Important #1)**:取消使
      * 各 await 的 try? 立得 nil 但**执行继续**——每个 await 之后、任何副
@@ -305,7 +342,7 @@ public final class SyncWriteBack {
      * - 图像臂:clipThumb 取消 → 若续走则 jpeg nil 落降级口径,**伪「图片
      *   已同步」toast**。
      */
-    func pullAndWrite() async {
+    func pullAndWrite(targetId: String? = nil, fromRegression: Bool = false) async {
         guard loggedIn(), let client = ipc() else { return }
         if syncEnabledCache == nil {
             syncEnabledCache = try? await RpcGuard.withTimeout(seconds: Self.callTimeout) { [client] in
@@ -314,11 +351,23 @@ public final class SyncWriteBack {
         }
         guard !Task.isCancelled else { return } // 取消收口:缓存读后(败者不续走)
         guard syncEnabledCache == true else { return }
-        let page = try? await RpcGuard.withTimeout(seconds: Self.callTimeout) { [client] in
-            try await client.clipList(tab: "current", filter: "all", q: "", offset: 0, limit: 1)
+        // ids 决策:事件 ids 首个直取(clipboard.get 全量形);取败/空缺 →
+        // current 首条兜底(daemon 条目 last_copied_ms 降序,首条 = 全局最新)
+        var entry: ClipEntry?
+        if let targetId {
+            entry = try? await RpcGuard.withTimeout(seconds: Self.callTimeout) { [client] in
+                try await client.clipGetEntry(id: targetId)
+            }
+            guard !Task.isCancelled else { return } // 取消收口:目标条目拉取后
         }
-        guard !Task.isCancelled else { return } // 取消收口:current 首条拉取后
-        guard let entry = page?.entries.first else { return }
+        if entry == nil {
+            let page = try? await RpcGuard.withTimeout(seconds: Self.callTimeout) { [client] in
+                try await client.clipList(tab: "current", filter: "all", q: "", offset: 0, limit: 1)
+            }
+            guard !Task.isCancelled else { return } // 取消收口:current 首条拉取后
+            entry = page?.entries.first
+        }
+        guard let entry else { return }
         let action = SyncAction.apply(entry: entry, foreground: foreground(), canCopyImage: Self.canCopyImage)
         switch action {
         case .writeText(let preview):
@@ -362,7 +411,10 @@ public final class SyncWriteBack {
             gate.noteWritten(id: entry.id)
         case .toastOnly(let message):
             // 文件指路(spec §4:手机无文件剪贴板,不写只提示;无写板记忆
-            // 语义,同 id 照常提示)
+            // 语义,同 id 照常提示)。回归补发防重(R3#2):与上次已提示同条
+            // 不重弹(事件路径不受限,恒提示;两路都记档供回归路比对)。
+            if fromRegression && entry.id == lastToastId { return }
+            lastToastId = entry.id
             toast = message
         case .none:
             break

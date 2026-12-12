@@ -346,4 +346,179 @@ final class SyncToSystemTests: XCTestCase {
         XCTAssertFalse(CaptureGate.echoIds().contains(entryId), "图像臂不挂 echo")
         await client.close()
     }
+
+    // ── R3#2:按事件 ids 决策 + 前台回归补发防重 ────────────────────────────
+
+    /// 伪 daemon 应答脚手架(id 回填/规范写出;ids 决策用例族共用)。
+    private func makeFake(
+        entryId: String,
+        listAnswersTextHead: Bool = false,
+        getFails: Bool = false,
+    ) -> FakeDaemon {
+        let fake = FakeDaemon()
+        fake.onLine = { conn, line in
+            guard let req = try? JSONParser.parse(String(decoding: line, as: UTF8.self)),
+                  case .object(let obj) = req,
+                  case .number(let raw)? = obj["id"], let id = UInt64(raw),
+                  case .string(let method)? = obj["method"] else { return }
+            func reply(_ payload: JSONValue) {
+                let frame = JSONValue.object(["id": .uint(id), "result": payload])
+                conn.sendLine(Data((frame.canonical + "\n").utf8))
+            }
+            func replyError() {
+                let frame = JSONValue.object([
+                    "id": .uint(id),
+                    "error": .object(["code": .int(-32001), "message": .string("条目不存在")]),
+                ])
+                conn.sendLine(Data((frame.canonical + "\n").utf8))
+            }
+            switch method {
+            case "clipboard.get":
+                if getFails { return replyError() }
+                reply(.object([
+                    "chars": .int(0),
+                    "files": .array([.object([
+                        "is_dir": .bool(false),
+                        "name": .string("报告.pdf"),
+                        "path": .string("C:\\报告.pdf"),
+                        "size": .int(4096),
+                    ])]),
+                    "id": .string(entryId),
+                    "kind": .string("files"),
+                    "last_copied_ms": .int(5),
+                    "last_device": .string("pc"),
+                    "origin_device": .string("pc"),
+                    "thumbs_n": .int(1),
+                    "total_size": .int(4096),
+                ]))
+            case "clipboard.list":
+                // listAnswersTextHead = current 首条答「更晚的文字条目」
+                // (顶位形态);缺省 = 同一文件条目(回归兜底「current 首条 =
+                // 目标同条」形态)
+                if listAnswersTextHead {
+                    return reply(.object([
+                        "entries": .array([.object([
+                            "chars": .int(3),
+                            "files": .array([]),
+                            "id": .string(String(repeating: "c", count: 64)),
+                            "kind": .string("text"),
+                            "last_copied_ms": .int(9),
+                            "last_device": .string("pc2"),
+                            "origin_device": .string("pc2"),
+                            "text": .string("新条目"),
+                            "thumbs_n": .int(0),
+                            "total_size": .int(0),
+                        ])]),
+                        "total": .int(1),
+                    ]))
+                }
+                reply(.object([
+                    "entries": .array([.object([
+                        "chars": .int(0),
+                        "files": .array([.object([
+                            "is_dir": .bool(false),
+                            "name": .string("报告.pdf"),
+                            "path": .string("C:\\报告.pdf"),
+                            "size": .int(4096),
+                        ])]),
+                        "id": .string(entryId),
+                        "kind": .string("files"),
+                        "last_copied_ms": .int(5),
+                        "last_device": .string("pc"),
+                        "origin_device": .string("pc"),
+                        "thumbs_n": .int(1),
+                        "total_size": .int(4096),
+                    ])]),
+                    "total": .int(1),
+                ]))
+            default:
+                reply(.object(["enabled": .bool(true)])) // clipboard.sync_get
+            }
+        }
+        return fake
+    }
+
+    /// ids 决策:事件 ids 首个经 clipboard.get 直取目标条目——拉取窗口内
+    /// 新条目顶位(current 首条 = 更晚的文字条目)不再吞掉文件 toast(旧
+    /// current[0] 决策面「toast 时有时无」根因);顶位条目不被误写、current
+    /// 拉取零触达(ids 在场免经 current)。
+    @MainActor
+    func testIdsDecisionFetchesTargetEntryNotCurrentHead() async throws {
+        let fileId = String(repeating: "f", count: 64)
+        // current 首条答「更晚的文字条目」:若决策面仍读 current[0],会把
+        // 文件 toast 吞成文字写板——本用例的对照面
+        let fake = makeFake(entryId: fileId, listAnswersTextHead: true)
+        let client = IpcClient(endpoint: fake)
+        try await client.connect()
+        var written: [String] = []
+        let back = SyncWriteBack(
+            ipc: { client },
+            loggedIn: { true },
+            foreground: { true },
+            writeText: { written.append($0) },
+        )
+        back.onSyncSetApplied(enabled: true)
+
+        await back.pullAndWrite(targetId: fileId, fromRegression: false)
+        XCTAssertEqual(back.toast, SyncAction.toastFiles, "ids 首个直取 → 文件条目 toast")
+        XCTAssertTrue(written.isEmpty, "顶位文字条目不被误写(旧 current[0] 决策面反钉)")
+        let sawList = (fake.connections.first?.received ?? []).contains { line in
+            String(decoding: line, as: UTF8.self).contains("\"clipboard.list\"")
+        }
+        XCTAssertFalse(sawList, "ids 在场不经 current 首条(直取 clipboard.get)")
+        await client.close()
+    }
+
+    /// 回归补发防重:回前台重拉(current 兜底)与上次已提示同条 → 不重弹
+    /// (否则每次切回 App 都弹);事件路径不受防重限制(恒提示)。
+    @MainActor
+    func testForegroundRegressionToastDedupEventPathExempt() async throws {
+        let fileId = String(repeating: "f", count: 64)
+        let fake = makeFake(entryId: fileId) // get/list 同条
+        let client = IpcClient(endpoint: fake)
+        try await client.connect()
+        let back = SyncWriteBack(
+            ipc: { client },
+            loggedIn: { true },
+            foreground: { true },
+            writeText: { _ in },
+        )
+        back.onSyncSetApplied(enabled: true)
+
+        // 事件路径:首次提示(记档 lastToastId)
+        await back.pullAndWrite(targetId: fileId, fromRegression: false)
+        XCTAssertEqual(back.toast, SyncAction.toastFiles)
+        back.toast = nil
+
+        // 回归补发:同条防重不弹
+        await back.pullAndWrite(targetId: nil, fromRegression: true)
+        XCTAssertNil(back.toast, "回归补发同条已提示,不重弹")
+
+        // 事件路径不受防重限制
+        await back.pullAndWrite(targetId: fileId, fromRegression: false)
+        XCTAssertEqual(back.toast, SyncAction.toastFiles, "事件路径恒提示")
+        await client.close()
+    }
+
+    /// ids 取败(条目已折叠/清除 → 业务错)退回 current 首条兜底(旧行为
+    /// 兼容;瞬断同走此兜底)。
+    @MainActor
+    func testIdsFetchFailureFallsBackToCurrentHead() async throws {
+        let fileId = String(repeating: "f", count: 64)
+        let fake = makeFake(entryId: fileId, listAnswersTextHead: true, getFails: true)
+        let client = IpcClient(endpoint: fake)
+        try await client.connect()
+        var written: [String] = []
+        let back = SyncWriteBack(
+            ipc: { client },
+            loggedIn: { true },
+            foreground: { true },
+            writeText: { written.append($0) },
+        )
+        back.onSyncSetApplied(enabled: true)
+
+        await back.pullAndWrite(targetId: fileId, fromRegression: false)
+        XCTAssertEqual(written, ["新条目"], "取败退回 current 首条(旧行为兼容)")
+        await client.close()
+    }
 }

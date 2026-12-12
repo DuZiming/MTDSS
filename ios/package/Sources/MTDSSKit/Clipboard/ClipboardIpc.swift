@@ -30,6 +30,15 @@ extension IpcClient {
             .req("text").asString()
     }
 
+    /// 条目整取(R3#2;get 臂同帧形 = list 投影超集:text 即全文、
+    /// textTruncated 恒 false,文件条目同 list 形):同步写回「按事件 ids
+    /// 决策」的取条面——事件载荷 ids 首个直取,免经 current 首条(拉取窗
+    /// 内新条目顶位会吞掉目标条目的动作)。未知 id = 业务错 → RpcError
+    /// (调用方退回 current 首条兜底);android clipGetEntry 同构。
+    public func clipGetEntry(id: String) async throws -> ClipEntry {
+        try ClipEntry(await send(Ops.clipGet, params: ClipboardModels.clipIdParams(id: id)))
+    }
+
     /// 条目缩略图(index 落在 thumbs_n 内):成功 = JPEG 原样字节;result 无
     /// jpeg_b64 键或空串 → nil(调用方回退类型图标)。blob 缺席(退役/
     /// 悬空引用)、下标越界、未知 id = daemon 业务错 → RpcError。
