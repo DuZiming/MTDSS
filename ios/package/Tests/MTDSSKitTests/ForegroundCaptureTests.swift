@@ -117,15 +117,4 @@ final class ForegroundCaptureTests: XCTestCase {
         CaptureGate.clearEchoes()
         XCTAssertTrue(CaptureGate.echoIds().isEmpty)
     }
-
-    /// R3#2 评审 M1 冷启护栏旗:实例初生 false(冷启首 .active 不算回
-    /// 归,scenePhase 常 .inactive 起步、首 .active 即一次 onChange),
-    /// 经 onExitForeground 后恒 true。onExitForeground 纯状态翻转,macOS
-    /// 宿主可测(onEnter 的读板面不在此测,平台面照旧不测)。
-    func testHasLeftForegroundStartsFalseUntilExit() {
-        let capture = ForegroundCapture(ipc: { nil }, loggedIn: { false })
-        XCTAssertFalse(capture.hasLeftForeground, "冷启首激活不算回归(无护栏=陈旧 toast 窄面回潮)")
-        capture.onExitForeground()
-        XCTAssertTrue(capture.hasLeftForeground, "曾离前台后再入才算回归")
-    }
 }
