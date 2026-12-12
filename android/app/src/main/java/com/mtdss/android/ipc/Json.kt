@@ -297,6 +297,17 @@ fun JVal?.asDoubleOrNull(): Double? = when (this) {
 fun JVal.asBoolean(): Boolean = (this as? JVal.Bool)?.v
     ?: throw ContractViolationException("非布尔值: ${toCanonicalJson()}")
 
+/**
+ * 可空布尔投影(R3#1 transferring = 契约面首个可选布尔字段):接收者
+ * null(键缺失)或 JSON null → null;其余类型错即违规。消费面以
+ * `?: true` 兜旧 daemon 帧(缺字段 = 维持现行为,向后兼容)。
+ */
+fun JVal?.asBooleanOrNull(): Boolean? = when (this) {
+    is JVal.Bool -> v
+    is JVal.Null, null -> null
+    else -> throw ContractViolationException("非布尔/null 值: ${toCanonicalJson()}")
+}
+
 fun JVal.asArray(): List<JVal> = (this as? JVal.Arr)?.items
     ?: throw ContractViolationException("非数组值: ${toCanonicalJson()}")
 

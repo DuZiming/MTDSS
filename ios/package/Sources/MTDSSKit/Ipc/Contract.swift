@@ -534,6 +534,11 @@ public struct TransferJob: Equatable, Sendable {
     public let speedBps: Int64
     public let skipped: Int64
     public let relay: Bool
+    /// 传输相位(R3#1;daemon jobs.rs emit_locked / api.rs job_json 携带):
+    /// false = 源端准备窗(排队/打洞/扫描/哈希,首字节未达)——running 态
+    /// 副题显「准备中」;true = 字节在途。缺字段 = true(旧 daemon 帧向后
+    /// 兼容,维持现行为;android TransferJob.transferring 同构)。
+    public let transferring: Bool
     public let src: String?
     public let dst: String?
     public let error: String?
@@ -542,6 +547,7 @@ public struct TransferJob: Equatable, Sendable {
         id: String, kind: String, name: String, state: String,
         filesDone: Int64, filesTotal: Int64, bytesDone: Int64, bytesTotal: Int64,
         speedBps: Int64, skipped: Int64, relay: Bool,
+        transferring: Bool = true,
         src: String?, dst: String?, error: String?,
     ) {
         self.id = id
@@ -555,6 +561,7 @@ public struct TransferJob: Equatable, Sendable {
         self.speedBps = speedBps
         self.skipped = skipped
         self.relay = relay
+        self.transferring = transferring
         self.src = src
         self.dst = dst
         self.error = error
@@ -572,6 +579,8 @@ public struct TransferJob: Equatable, Sendable {
         self.speedBps = try json.req("speed_bps").asInt64()
         self.skipped = try json.req("skipped").asInt64()
         self.relay = try json.req("relay").asBool()
+        // R3#1:旧 daemon 帧无此键(缺 = true 维持现行为;持久历史行 false 兜底)
+        self.transferring = try json.optBool("transferring") ?? true
         self.src = try json.optString("src")
         self.dst = try json.optString("dst")
         self.error = try json.optString("error")
@@ -627,12 +636,16 @@ public struct TransferProgress: Equatable, Sendable {
     public let speedBps: Int64
     public let skipped: Int64
     public let relay: Bool
+    /// 传输相位(R3#1;见 TransferJob.transferring,缺字段 = true 兼容)。
+    public let transferring: Bool
     public let error: String?
 
     public init(
         id: String, kind: String, state: String,
         filesDone: Int64, filesTotal: Int64, bytesDone: Int64, bytesTotal: Int64,
-        speedBps: Int64, skipped: Int64, relay: Bool, error: String?,
+        speedBps: Int64, skipped: Int64, relay: Bool,
+        transferring: Bool = true,
+        error: String?,
     ) {
         self.id = id
         self.kind = kind
@@ -644,6 +657,7 @@ public struct TransferProgress: Equatable, Sendable {
         self.speedBps = speedBps
         self.skipped = skipped
         self.relay = relay
+        self.transferring = transferring
         self.error = error
     }
 
@@ -658,6 +672,8 @@ public struct TransferProgress: Equatable, Sendable {
         self.speedBps = try json.req("speed_bps").asInt64()
         self.skipped = try json.req("skipped").asInt64()
         self.relay = try json.req("relay").asBool()
+        // R3#1:同 TransferJob JSON init(缺 = true 兼容)
+        self.transferring = try json.optBool("transferring") ?? true
         self.error = try json.optString("error")
     }
 }

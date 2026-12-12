@@ -128,6 +128,8 @@ final class ContractGoldenTests: XCTestCase {
             XCTAssertEqual(p.skipped, 0)
             XCTAssertEqual(p.speedBps, 0)
             XCTAssertFalse(p.relay)
+            // R3#1:传输相位(golden 帧携带——queued 态 false = 准备窗)
+            XCTAssertFalse(p.transferring)
             XCTAssertNil(p.error)
         },
         "event.notify.json": { e in
@@ -367,6 +369,10 @@ final class ContractGoldenTests: XCTestCase {
             XCTAssertEqual(j3.state, "cancelled")
             XCTAssertEqual(j3.speedBps, 0)
             XCTAssertFalse(j3.relay)
+            // R3#1:传输相位(golden 帧携带;三行皆终态,false 兜底)
+            XCTAssertFalse(j1.transferring)
+            XCTAssertFalse(j2.transferring)
+            XCTAssertFalse(j3.transferring)
         },
         "transfer.pause": { r in
             try await r.transferPause(id: "3")
@@ -531,6 +537,34 @@ final class ContractGoldenTests: XCTestCase {
         let bare = DirEntry(name: "x", path: "/x", size: 0, mtimeMs: 0, isDir: true)
         XCTAssertNil(bare.children)
         XCTAssertEqual(BrowseFormat.subtitle(bare), "", "mtime 0 且数未知 → 纯空副文")
+    }
+
+    /// R3#1 transferring 相位可选键:缺字段 → true(旧 daemon 帧向后兼容,
+    /// 维持现行为);在场布尔逐值;非布尔 → 契约违规(optBool 严格口径不猜)。
+    func testTransferTransferringPhaseOptionalKeyDefaultsTrue() throws {
+        func base(with name: Bool) -> JSONValue {
+            var obj: [String: JSONValue] = [
+                "id": .string("1"), "kind": .string("upload"), "state": .string("running"),
+                "files_done": .int(0), "files_total": .int(1),
+                "bytes_done": .int(0), "bytes_total": .int(9),
+                "speed_bps": .int(0), "skipped": .int(0), "relay": .bool(false),
+                "error": .null,
+            ]
+            if name { obj["name"] = .string("样本.bin") }
+            return .object(obj)
+        }
+        func amended(_ base: JSONValue, _ extra: String, _ v: JSONValue) -> JSONValue {
+            guard case .object(var obj) = base else { return base }
+            obj[extra] = v
+            return .object(obj)
+        }
+        XCTAssertTrue(try TransferProgress(base(with: false)).transferring, "缺键 = true(旧帧兼容)")
+        XCTAssertTrue(try TransferJob(base(with: true)).transferring, "缺键 = true(旧帧兼容)")
+        XCTAssertFalse(try TransferProgress(amended(base(with: false), "transferring", .bool(false))).transferring)
+        XCTAssertFalse(try TransferJob(amended(base(with: true), "transferring", .bool(false))).transferring)
+        XCTAssertThrowsError(try TransferProgress(amended(base(with: false), "transferring", .string("yes")))) {
+            XCTAssertTrue($0 is ContractViolationError, "非布尔 = 违规,错误类型 \($0)")
+        }
     }
 
     /// 规范写出与 serde_json 字节口径一致(键序与转义)。

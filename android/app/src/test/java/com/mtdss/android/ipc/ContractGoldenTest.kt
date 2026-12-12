@@ -11,6 +11,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
@@ -150,6 +151,8 @@ class ContractGoldenTest {
             assertEquals(0L, p.skipped)
             assertEquals(0L, p.speedBps)
             assertEquals(false, p.relay)
+            // R3#1:传输相位(golden 帧携带——queued 态 false = 准备窗)
+            assertEquals(false, p.transferring)
             assertNull(p.error)
         },
         "event.notify.json" to { f ->
@@ -404,6 +407,10 @@ class ContractGoldenTest {
             assertEquals("cancelled", j3.state)
             assertEquals(0L, j3.speedBps)
             assertEquals(false, j3.relay)
+            // R3#1:传输相位(golden 帧携带;三行皆终态,false 兜底)
+            assertEquals(false, j1.transferring)
+            assertEquals(false, j2.transferring)
+            assertEquals(false, j3.transferring)
         },
         "transfer.pause" to {
             assertEquals(Unit, transferPause("3").getOrThrow())
@@ -479,6 +486,33 @@ class ContractGoldenTest {
             } finally {
                 client.close()
             }
+        }
+    }
+
+    @Test
+    fun `transferring 相位——缺字段 true 兼容 在场逐值 非布尔违规`() {
+        // R3#1:旧 daemon 帧无 transferring 键 → true(维持现行为,向后兼容);
+        // 在场布尔逐值吃下;非布尔 = 契约违规(asBooleanOrNull 严格口径)。
+        val progressBase =
+            "\"id\":\"1\",\"kind\":\"upload\",\"state\":\"running\"," +
+                "\"files_done\":0,\"files_total\":1,\"bytes_done\":0,\"bytes_total\":9," +
+                "\"speed_bps\":0,\"skipped\":0,\"relay\":false"
+        val jobBase = progressBase + ",\"name\":\"样本.bin\""
+        assertEquals(true, Contract.parseTransferProgress(JVal.parse("{$progressBase}")).transferring)
+        assertEquals(true, Contract.parseTransferJob(JVal.parse("{$jobBase}")).transferring)
+        assertEquals(
+            false,
+            Contract.parseTransferProgress(JVal.parse("{$progressBase,\"transferring\":false}")).transferring,
+        )
+        assertEquals(
+            false,
+            Contract.parseTransferJob(JVal.parse("{$jobBase,\"transferring\":false}")).transferring,
+        )
+        try {
+            Contract.parseTransferProgress(JVal.parse("{$progressBase,\"transferring\":\"yes\"}"))
+            fail("transferring 非布尔应契约违规")
+        } catch (_: ContractViolationException) {
+            // 预期:严格口径不猜
         }
     }
 

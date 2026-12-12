@@ -314,6 +314,13 @@ data class TransferJob(
     val speedBps: Long,
     val skipped: Long,
     val relay: Boolean,
+    /**
+     * 传输相位(R3#1;daemon jobs.rs emit_locked/api.rs job_json 携带):
+     * false = 源端准备窗(排队/打洞/扫描/哈希,首字节未达)——running 态
+     * 副题显「准备中」;true = 字节在途。缺字段 = true(旧 daemon 帧向后
+     * 兼容,维持现行为)。
+     */
+    val transferring: Boolean = true,
     val src: String?,
     val dst: String?,
     val error: String?,
@@ -342,6 +349,8 @@ data class TransferProgress(
     val speedBps: Long,
     val skipped: Long,
     val relay: Boolean,
+    /** 传输相位(R3#1;见 [TransferJob.transferring],缺字段 = true 兼容)。 */
+    val transferring: Boolean = true,
     val error: String?,
 )
 
@@ -817,6 +826,8 @@ object Contract {
         speedBps = v.req("speed_bps").asLong(),
         skipped = v.req("skipped").asLong(),
         relay = v.req("relay").asBoolean(),
+        // R3#1:旧 daemon 帧无此键(缺 = true 维持现行为;持久历史行 false 兜底)
+        transferring = v.opt("transferring").asBooleanOrNull() ?: true,
         src = v.opt("src").asStringOrNull(),
         dst = v.opt("dst").asStringOrNull(),
         error = v.opt("error").asStringOrNull(),
@@ -833,6 +844,8 @@ object Contract {
         speedBps = v.req("speed_bps").asLong(),
         skipped = v.req("skipped").asLong(),
         relay = v.req("relay").asBoolean(),
+        // R3#1:同 parseTransferJob(缺 = true 兼容)
+        transferring = v.opt("transferring").asBooleanOrNull() ?: true,
         error = v.opt("error").asStringOrNull(),
     )
 }

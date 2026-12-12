@@ -388,13 +388,15 @@ private fun TransferRowItem(
 
 /**
  * 副文段(iOS TransferRowView.subtitleText 逐项镜像):方向打头;running 追
- * 速度,paused/publishing/cancelled 追状态词,interrupted/failed = 红因整段
- * 承载,done 追完成时间(现场观测)+ 跳过段;中继兜底角标恒在尾。
+ * 相位进度词(准备窗「准备中」/在途速度,R3#1),paused/publishing/cancelled
+ * 追状态词,interrupted/failed = 红因整段承载,done 追完成时间(现场观测)
+ * + 跳过段;中继兜底角标恒在尾。
  */
 private fun transferSubtitle(job: TransferJob, direction: String, doneTime: Long?): List<String> {
     val relay = if (job.relay) listOf("中继") else emptyList()
     return when (job.state) {
-        "running" -> listOf(direction, TasksReducer.speedText(job.speedBps)) + relay
+        // running 进度词 = 相位感知(R3#1):准备窗「准备中」/在途速率
+        "running" -> listOf(direction, TasksReducer.runningProgressText(job)) + relay
         "paused", "publishing", "cancelled" ->
             listOf(direction, TasksReducer.stateText(job.state, job.error)) + relay
         "interrupted", "failed" ->

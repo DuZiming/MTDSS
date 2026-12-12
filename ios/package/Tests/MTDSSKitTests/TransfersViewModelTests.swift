@@ -33,6 +33,7 @@ final class TransfersViewModelTests: XCTestCase {
             "speed_bps": .int(j.speedBps),
             "skipped": .int(j.skipped),
             "relay": .bool(j.relay),
+            "transferring": .bool(j.transferring), // R3#1 相位往返
             "src": j.src.map { .string($0) } ?? .null,
             "dst": j.dst.map { .string($0) } ?? .null,
             "error": j.error.map { .string($0) } ?? .null,
@@ -44,6 +45,7 @@ final class TransfersViewModelTests: XCTestCase {
         filesDone: Int64 = 0, filesTotal: Int64 = 1,
         bytesDone: Int64 = 0, bytesTotal: Int64 = 1024,
         speedBps: Int64 = 0, skipped: Int64 = 0, relay: Bool = false,
+        transferring: Bool = true,
         src: String? = nil, dst: String? = nil, error: String? = nil,
     ) -> TransferJob {
         TransferJob(
@@ -51,6 +53,7 @@ final class TransfersViewModelTests: XCTestCase {
             filesDone: filesDone, filesTotal: filesTotal,
             bytesDone: bytesDone, bytesTotal: bytesTotal,
             speedBps: speedBps, skipped: skipped, relay: relay,
+            transferring: transferring,
             src: src, dst: dst, error: error,
         )
     }
@@ -247,6 +250,47 @@ final class TransfersViewModelTests: XCTestCase {
             speedBps: 0, skipped: 2, relay: false, error: nil,
         ))
         XCTAssertEqual(vm.rows.first(where: { $0.id == "2" })?.skipped, 2)
+    }
+
+    // MARK: R3#1 传输相位(准备中)
+
+    /// running 进度词分叉:准备窗(首字节未达)→「准备中」(直治
+    /// determinate 0% 定格「像死条」观感);在途 → 速率词(现行为);
+    /// 缺字段默认 true 同在途面(android runningProgressText 同构)。
+    func testRunningProgressTextPreparingPhaseVersusSpeed() {
+        XCTAssertEqual(TransfersFormat.runningProgressText(Self.job(id: "1", kind: "upload", name: "n", state: "running", transferring: false)), "准备中")
+        XCTAssertEqual(TransfersFormat.runningProgressText(Self.job(id: "1", kind: "upload", name: "n", state: "running")), "0 B/s")
+        XCTAssertEqual(
+            TransfersFormat.runningProgressText(Self.job(id: "1", kind: "upload", name: "n", state: "running", speedBps: 1_572_864)),
+            "1.5 MB/s",
+        )
+    }
+
+    /// 事件增量传递相位:准备窗(false)→ 首字节到达(true),行相位随帧
+    /// 翻转(建行/既有行两路径)。
+    func testApplyEventCarriesTransferringPhase() async throws {
+        let fake = FakeDaemon()
+        let box = ScriptBox(jobs: [[
+            Self.job(id: "1", kind: "upload", name: "报告.pdf", state: "running", transferring: false),
+        ]])
+        fake.onLine = Self.responder(box)
+        let vm = makeVM(fake)
+        await vm.load()
+        XCTAssertEqual(vm.rows[0].transferring, false, "种子行相位 = transfer.list 投影")
+
+        vm.apply(TransferProgress(
+            id: "1", kind: "upload", state: "running",
+            filesDone: 0, filesTotal: 1, bytesDone: 100, bytesTotal: 1000,
+            speedBps: 0, skipped: 0, relay: false, transferring: true, error: nil,
+        ))
+        XCTAssertEqual(vm.rows[0].transferring, true, "首字节到达 → 相位翻转")
+
+        _ = vm.apply(TransferProgress(
+            id: "2", kind: "upload", state: "running",
+            filesDone: 0, filesTotal: 1, bytesDone: 0, bytesTotal: 1000,
+            speedBps: 0, skipped: 0, relay: false, transferring: false, error: nil,
+        ))
+        XCTAssertEqual(vm.rows.first(where: { $0.id == "2" })?.transferring, false, "新行建行相位随帧")
     }
 
     // MARK: 左滑动作集按状态(+同签名在途抑制)

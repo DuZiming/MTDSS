@@ -337,7 +337,8 @@ private struct TransferRowView: View {
             .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
 
-    /// 副文:方向设备 + 状态段(速度/时间/红因/终态词,按状态分档)。
+    /// 副文:方向设备 + 状态段(相位进度词[准备中/速度,R3#1]/时间/红因/
+    /// 终态词,按状态分档)。
     private var subtitle: some View {
         Text(subtitleText)
             .font(.system(size: 12.5))
@@ -349,7 +350,8 @@ private struct TransferRowView: View {
         var parts = [direction]
         switch job.state {
         case "running":
-            parts.append(TransfersFormat.speedText(job.speedBps))
+            // 进度词 = 相位感知(R3#1):准备窗「准备中」/在途速率
+            parts.append(TransfersFormat.runningProgressText(job))
         case "paused":
             parts.append(TransfersFormat.stateText(job.state, error: job.error))
         case "publishing":
