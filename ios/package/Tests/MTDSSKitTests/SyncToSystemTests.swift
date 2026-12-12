@@ -400,7 +400,7 @@ final class SyncToSystemTests: XCTestCase {
                         "entries": .array([.object([
                             "chars": .int(3),
                             "files": .array([]),
-                            "id": .string(String(repeating: "c", count: 64)),
+                            "id": .string(String(repeating: "e", count: 64)),
                             "kind": .string("text"),
                             "last_copied_ms": .int(9),
                             "last_device": .string("pc2"),
