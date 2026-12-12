@@ -11,7 +11,7 @@ use mtdss_core::identity::DeviceIdentity;
 use mtdss_core::signaling::client::AllocOutcome;
 use mtdss_core::transport::endpoint as ep;
 use mtdss_core::transport::punch::PunchConfig;
-use mtdss_daemon::fallback::{FallbackErr, FallbackRole, RelayPurpose};
+use mtdss_daemon::fallback::{FallbackRole, RelayPurpose};
 use mtdss_daemon::hub::RelayEvt;
 use mtdss_daemon::{Daemon, DaemonOpts};
 use mtdss_ipc::IpcClient;
@@ -860,8 +860,8 @@ async fn refusal_disabled_terminal() {
     run.await.expect("refusal disabled e2e exceeded 120s");
 }
 
-/// 拒 6(并发计数门)已随用户裁定撤除(2026-12-12):按账号会话数不再
-/// 限制,原 refusal_cap_limit_retryable 用例退役(所钉行为不复存在)。
+// 拒 6(并发计数门)已随用户裁定撤除(2026-12-12):按账号会话数不再
+// 限制,原 refusal_cap_limit_retryable 用例退役(所钉行为不复存在)。
 
 // ---------- v2-P1c 第二刀:ctrl 两点位兜底 ----------
 
