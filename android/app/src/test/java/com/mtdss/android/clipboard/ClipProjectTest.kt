@@ -11,7 +11,7 @@ import org.junit.Test
  * - 投影:单设备取最新/多设备每设备一张按时间降序/双 tie-break(id 升序)/
  *   **R4s 置顶语义**(make-newest 只翻 last_copied_ms,last_device 不变 →
  *   叠堆成员不变仅换序);
- * - relTime 五档词面;humanSize 1024 边界与 GB 封顶;clipSubtitle 三 kind。
+ * - relTime 七档词面(R3#5 双端统一 spec);humanSize 1024 边界与 GB 封顶;clipSubtitle 三 kind。
  */
 class ClipProjectTest {
 
@@ -105,7 +105,7 @@ class ClipProjectTest {
         assertEquals(emptyList<String>(), currentCards(emptyList()).map { it.id })
     }
 
-    // ── relTime 五档词面 ────────────────────────────────────────────────────
+    // ── relTime 七档词面(R3#5 双端统一 spec)──────────────────────────────
 
     /** 本地时区定点钟(2026-12-09 12:00;避开各时区夏令时切换窗)。 */
     private fun localMs(year: Int, month: Int, day: Int, hour: Int, minute: Int): Long =
@@ -115,22 +115,32 @@ class ClipProjectTest {
         }.timeInMillis
 
     @Test
-    fun `relTime 五档词面`() {
+    fun `relTime 七档词面`() {
         val now = localMs(2026, 12, 9, 12, 0)
         // <60s → 刚刚(负差=对端时钟轻漂,同档不炸)
         assertEquals("刚刚", relTime(now - 500, now))
+        assertEquals("刚刚", relTime(now - 30_000, now))
         assertEquals("刚刚", relTime(now + 10_000, now))
         // [60s,60m) → N 分钟前
         assertEquals("1 分钟前", relTime(now - 60_000, now))
+        assertEquals("1 分钟前", relTime(now - 90_000, now))
         assertEquals("59 分钟前", relTime(now - 59 * 60_000, now))
         // [60m,24h) → N 小时前(跨午夜不跳档)
         assertEquals("2 小时前", relTime(now - 2 * 3_600_000, now))
-        // 本地日历昨天 → 昨天 HH:mm
+        // 本地日历昨天 → 昨天 HH:mm(排在 N 天前之前,昨日恒此档)
         assertEquals("昨天 12:00", relTime(localMs(2026, 12, 8, 12, 0), now))
         assertEquals("昨天 09:05", relTime(localMs(2026, 12, 8, 9, 5), now))
-        // 更早 → YYYY-MM-DD
-        assertEquals("2026-12-01", relTime(localMs(2026, 12, 1, 12, 0), now))
-        assertEquals("2025-01-31", relTime(localMs(2025, 1, 31, 8, 30), now))
+        // [24h,7d) 且非昨天 → N 天前(12-08 全天归昨天档;12-07 晚间样本
+        // 差 24-48h 而日历非昨天 → 天前档兜住)
+        assertEquals("1 天前", relTime(localMs(2026, 12, 7, 23, 0), now))
+        assertEquals("2 天前", relTime(localMs(2026, 12, 7, 12, 0), now))
+        assertEquals("3 天前", relTime(localMs(2026, 12, 6, 9, 0), now))
+        // 恰 7 天 → 出天前档,落 M月d日(本年)
+        assertEquals("12月2日", relTime(localMs(2026, 12, 2, 12, 0), now))
+        // ≥7d 本年 → M月d日
+        assertEquals("12月1日", relTime(localMs(2026, 12, 1, 12, 0), now))
+        // 跨年 → yyyy年M月d日
+        assertEquals("2025年1月31日", relTime(localMs(2025, 1, 31, 8, 30), now))
     }
 
     // ── humanSize / clipSubtitle ───────────────────────────────────────────

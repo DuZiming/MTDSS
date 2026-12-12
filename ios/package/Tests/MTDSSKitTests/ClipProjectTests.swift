@@ -3,7 +3,8 @@ import MTDSSKit
 
 /// 当前页 + 历史页投影纯函数单测(V4-2m iOS T3/T4;镜像 android
 /// ClipProjectTest):currentCards(R6g 分组键/双 tie-break/R4s 置顶成员
-/// 不变)、relTime 五档、humanSize 四档、clipSubtitle 三 kind + 截断披露、
+/// 不变)、relTime 七档(R3#5 双端统一 spec)、humanSize 四档、clipSubtitle
+/// 三 kind + 截断披露、
 /// ClipHistFilter 四臂、filterByKind、groupByDay(今天/昨天/yyyy-MM-dd 三
 /// band/组序/组内序/tie-break)。zh 词面逐字钉死。
 ///
@@ -109,7 +110,7 @@ final class ClipProjectTests: XCTestCase {
         XCTAssertEqual(Set(after.map(\.id)), Set(before.map(\.id)), "成员集不变")
     }
 
-    // MARK: relTime(五档)
+    // MARK: relTime(七档;R3#5 双端统一 spec)
 
     func testRelTimeJustNow() {
         let now = noon()
@@ -121,6 +122,7 @@ final class ClipProjectTests: XCTestCase {
     func testRelTimeMinutes() {
         let now = noon()
         XCTAssertEqual(relTime(ms: now - 60_000, now: now), "1 分钟前", "60s 整入分钟档")
+        XCTAssertEqual(relTime(ms: now - 90_000, now: now), "1 分钟前", "90s 向下取整入分钟档")
         XCTAssertEqual(relTime(ms: now - 5 * 60_000, now: now), "5 分钟前")
         XCTAssertEqual(relTime(ms: now - 5 * 60_000 + 59_000, now: now), "4 分钟前", "向下取整")
     }
@@ -141,15 +143,40 @@ final class ClipProjectTests: XCTestCase {
         XCTAssertEqual(relTime(ms: noon(-1, hour: 8, minute: 5), now: now), "昨天 08:05")
     }
 
-    func testRelTimeDateBand() {
+    func testRelTimeDaysBand() {
+        // [24h,7d) 且非昨天 → N 天前(R3#5 统一档):昨天档先拦(昨日恒
+        // 「昨天 HH:mm」,见 testRelTimeYesterdayBand),非昨天的 24-48h 尾
+        // 样本 = 前日 23:00(差 37h,向下取整 1 天)。
         let now = noon()
-        let threeDaysAgo = noon(-3, hour: 9, minute: 7)
-        let comps = Calendar.current.dateComponents(
-            [.year, .month, .day], from: Date(timeIntervalSince1970: Double(threeDaysAgo) / 1000))
-        let expected = String(
-            format: "%04ld-%02ld-%02ld",
-            comps.year!, comps.month!, comps.day!)
-        XCTAssertEqual(relTime(ms: threeDaysAgo, now: now), expected, "更早 = yyyy-MM-dd")
+        XCTAssertEqual(relTime(ms: noon(-2, hour: 23), now: now), "1 天前", "37h 非昨天 → 1 天前")
+        XCTAssertEqual(relTime(ms: noon(-2, hour: 6), now: now), "2 天前", "前日 54h 非昨天 → 2 天前")
+        XCTAssertEqual(relTime(ms: noon(-3, hour: 9, minute: 7), now: now), "3 天前")
+    }
+
+    func testRelTimeDateBands() {
+        let now = noon()
+        let cal = Calendar.current
+        // 9 天前样本(恰 7 天边界判定由 android ClipProjectTest 钉,此处取
+        // 非边界防夏令时漂档)。样本年 == 现年 → M月d日;年初九天窗口样本
+        // 会落跨年 → yyyy年M月d日——期望串按日历现算,词面/无补零/无连字符
+        // 形仍钉死。
+        let sample = noon(-9)
+        let s = cal.dateComponents(
+            [.year, .month, .day], from: Date(timeIntervalSince1970: Double(sample) / 1000))
+        let n = cal.dateComponents(
+            [.year], from: Date(timeIntervalSince1970: Double(now) / 1000))
+        let expected = s.year == n.year
+            ? "\(s.month!)月\(s.day!)日"
+            : "\(s.year!)年\(s.month!)月\(s.day!)日"
+        XCTAssertEqual(relTime(ms: sample, now: now), expected, "≥7d 本年/跨年 = M月d日/yyyy年M月d日")
+        // 跨年(370 天前必跨年界)→ yyyy年M月d日
+        let old = noon(-370, hour: 8, minute: 30)
+        let ocomps = cal.dateComponents(
+            [.year, .month, .day], from: Date(timeIntervalSince1970: Double(old) / 1000))
+        XCTAssertEqual(
+            relTime(ms: old, now: now),
+            "\(ocomps.year!)年\(ocomps.month!)月\(ocomps.day!)日",
+            "跨年 = yyyy年M月d日")
     }
 
     // MARK: humanSize(四档)

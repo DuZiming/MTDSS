@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -236,8 +235,10 @@ private fun HistToolbar(vm: ClipboardViewModel, state: ClipboardViewModel.ClipUi
                 )
             }
         }
-        Spacer(Modifier.weight(1f))
-        // 搜索框(PC searchStyle 同形:细边圆角;输入即时上面,去抖在 VM)
+        // 搜索框(PC searchStyle 同形:细边圆角;输入即时上面,去抖在 VM)。
+        // R3#4:吞余宽——此前前置 Spacer(weight)与框的 weight 平分剩余空
+        // 间,框只剩半宽(iOS searchField maxWidth:.infinity 铺满,同病根
+        // R6 tab 文本),撤 Spacer 后框独吞余宽。
         Box(
             Modifier
                 .weight(1f)

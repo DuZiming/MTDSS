@@ -39,21 +39,25 @@ public func currentCards(_ entries: [ClipEntry]) -> [ClipEntry] {
     }
 }
 
-// MARK: - 相对时间(五档;PC relTime 同口径)
+// MARK: - 相对时间(七档;R3#5 双端统一 spec,android ClipProject.kt relTime
+// 逐条镜像——zh 词面逐字一致)
 
 private let clipMinuteMs: Int64 = 60_000
 private let clipHourMs: Int64 = 3_600_000
 private let clipDayMs: Int64 = 86_400_000
 
-/// 两位补零(HH:mm / yyyy-MM-dd 拼装共用)。
+/// 两位补零(HH:mm 拼装共用)。
 private func clipPad2(_ n: Int) -> String { n < 10 ? "0\(n)" : "\(n)" }
 
-/// 相对时间五档(PC relTime 同口径):
+/// 相对时间统一七档(R3#5 双端单源,android 同档同字面;前三档 + 昨天
+/// 沿用 android 现场实测字面,后三档 = R3#5 钉的统一 spec 表):
 /// - <60s → 「刚刚」(负差=对端时钟轻漂,同档不炸);
 /// - [60s,60m) → 「N 分钟前」(向下取整);
 /// - [60m,24h) → 「N 小时前」(跨午夜不跳档——小时差优先于日历);
-/// - 本地日历昨天 → 「昨天 HH:mm」;
-/// - 更早 → 「yyyy-MM-dd」(本地时区,补零)。
+/// - 本地日历昨天 → 「昨天 HH:mm」(时长档之后才查日历,≥24h 才可达);
+/// - [24h,7d) 且非昨天 → 「N 天前」(向下取整);
+/// - ≥7d 且本日历年 → 「M月d日」;
+/// - 更早(跨年) → 「yyyy年M月d日」(本地时区)。
 public func relTime(ms: Int64, now: Int64) -> String {
     let diff = now - ms
     if diff < clipMinuteMs { return "刚刚" }
@@ -71,9 +75,13 @@ public func relTime(ms: Int64, now: Int64) -> String {
     if sameCalendarDayAsYesterday {
         return "昨天 \(clipPad2(comps.hour ?? 0)):\(clipPad2(comps.minute ?? 0))"
     }
-    return String(
-        format: "%04ld-%02ld-%02ld",
-        comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+    if diff < 7 * clipDayMs { return "\(diff / clipDayMs) 天前" }
+    let nowYear = cal.component(
+        .year, from: Date(timeIntervalSince1970: Double(now) / 1000))
+    let m = comps.month ?? 0
+    let d = comps.day ?? 0
+    if comps.year == nowYear { return "\(m)月\(d)日" }
+    return "\(comps.year ?? 0)年\(m)月\(d)日"
 }
 
 // MARK: - 人读大小(PC humanSize 同口径)
@@ -184,8 +192,10 @@ public struct ClipDayGroup: Equatable, Sendable {
 /**
  * 历史页按天分组(纯函数,单测钉死;PC groupByDay 同语义,android
  * ClipProject.kt groupByDay 逐条镜像):本地时区日历日桶。组标签——本地日历
- * 今天 → 「今天」、日历昨天 → 「昨天」、更早 → 「yyyy-MM-dd」(补零,与
- * ``relTime(ms:now:)`` 末档同拼装)。**昨天判定与 relTime 昨天 band 同一
+ * 今天 → 「今天」、日历昨天 → 「昨天」、更早 → 「yyyy-MM-dd」(补零;R3#5
+ * 起 ``relTime(ms:now:)`` 末三档改 天前/M月d日/yyyy年M月d日,分组标签仍
+ * yyyy-MM-dd 不随——分组是历史页日历桶面,android 同)。**昨天判定与
+ * relTime 昨天 band 同一
  * 算形**:`now − 24h` 的日历分量比较(非严格本地午夜减法,PC 同)——两处
  * 共用同一语义。组序 = 日历日倒序(最新日在前);空桶不出现。
  *

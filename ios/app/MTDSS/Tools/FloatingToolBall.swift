@@ -289,15 +289,18 @@ struct FloatingToolBall: View {
 }
 
 /// 球体本体:48pt 圆(thinMaterial 半透明 = SynshuBars 毛玻璃同语言)+
-/// 中央剪切板字形(菜单开时球本体隐身,关闭叉由中心核心承担,android
-/// BallFace 同位)。
+/// 中央百宝箱字形(R3#3 双端统一「百宝工具箱」:shippingbox.fill = SF 目录
+/// 在册(iOS 14+;mac CoreGlyphs plist + NSImage(systemSymbolName:) 双探针
+/// OK,候选序 shippingbox.fill > archivebox.fill > gift.fill 取首;
+/// android AppIcons.toolBall = Inventory2 同位)。菜单开时球本体隐身,关闭
+/// 叉由中心核心承担,android BallFace 同位。
 private struct BallFace: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         ZStack {
             Circle().fill(.thinMaterial)
-            Image(systemName: "doc.on.doc")
+            Image(systemName: "shippingbox.fill")
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(Color.accentColor)
         }

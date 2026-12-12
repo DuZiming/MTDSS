@@ -44,7 +44,7 @@ fun currentCards(entries: List<ClipEntry>): List<ClipEntry> {
     )
 }
 
-// ── 相对时间(五档;PC relTime 同口径)──────────────────────────────────────
+// ── 相对时间(七档;R3#5 双端统一 spec)────────────────────────────────────
 
 private const val MIN_MS = 60_000L
 private const val HOUR_MS = 3_600_000L
@@ -54,12 +54,16 @@ private const val DAY_MS = 86_400_000L
 private fun pad2(n: Int): String = if (n < 10) "0$n" else n.toString()
 
 /**
- * 相对时间五档(PC relTime 同口径):
+ * 相对时间统一七档(R3#5 双端单源:android/iOS 逐字一致;前三档 + 昨天
+ * 沿用 android 现场实测字面,后三档 = R3#5 钉的统一 spec 表;iOS relTime
+ * 逐条镜像本档):
  * - <60s → 「刚刚」(负差=对端时钟轻漂,同档不炸);
  * - [60s,60m) → 「N 分钟前」(向下取整);
  * - [60m,24h) → 「N 小时前」(跨午夜不跳档——小时差优先于日历);
- * - 本地日历昨天 → 「昨天 HH:mm」;
- * - 更早 → 「yyyy-MM-dd」(本地时区,补零)。
+ * - 本地日历昨天 → 「昨天 HH:mm」(时长档之后才查日历,≥24h 才可达);
+ * - [24h,7d) 且非昨天 → 「N 天前」(向下取整);
+ * - ≥7d 且本日历年 → 「M月d日」;
+ * - 更早(跨年) → 「yyyy年M月d日」(本地时区)。
  */
 fun relTime(ms: Long, now: Long): String {
     val diff = now - ms
@@ -72,17 +76,15 @@ fun relTime(ms: Long, now: Long): String {
         cal.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
             cal.get(Calendar.MONTH) == yesterday.get(Calendar.MONTH) &&
             cal.get(Calendar.DAY_OF_MONTH) == yesterday.get(Calendar.DAY_OF_MONTH)
-    return if (sameCalendarDayAsYesterday) {
-        "昨天 ${pad2(cal.get(Calendar.HOUR_OF_DAY))}:${pad2(cal.get(Calendar.MINUTE))}"
-    } else {
-        String.format(
-            java.util.Locale.ROOT,
-            "%04d-%02d-%02d",
-            cal.get(Calendar.YEAR),
-            cal.get(Calendar.MONTH) + 1,
-            cal.get(Calendar.DAY_OF_MONTH),
-        )
+    if (sameCalendarDayAsYesterday) {
+        return "昨天 ${pad2(cal.get(Calendar.HOUR_OF_DAY))}:${pad2(cal.get(Calendar.MINUTE))}"
     }
+    if (diff < 7 * DAY_MS) return "${diff / DAY_MS} 天前"
+    val m = cal.get(Calendar.MONTH) + 1
+    val d = cal.get(Calendar.DAY_OF_MONTH)
+    val nowYear = Calendar.getInstance().apply { timeInMillis = now }.get(Calendar.YEAR)
+    return if (cal.get(Calendar.YEAR) == nowYear) "${m}月${d}日"
+    else "${cal.get(Calendar.YEAR)}年${m}月${d}日"
 }
 
 // ── 人读大小(PC humanSize 同口径)──────────────────────────────────────────
@@ -166,8 +168,9 @@ data class DayGroup(val label: String, val entries: List<ClipEntry>)
 /**
  * 历史页按天分组(纯函数,单测钉死;PC groupByDay 同语义):本地时区日历
  * 日桶。组标签——本地日历今天 → 「今天」、日历昨天 → 「昨天」、更早 →
- * 「yyyy-MM-dd」(补零,与 [relTime] 末档同拼装)。**昨天判定与 relTime
- * 昨天 band 同一算形**:`now − 24h` 的日历分量比较(非严格本地午夜减法,
+ * 「yyyy-MM-dd」(补零;R3#5 起 [relTime] 末三档改 天前/M月d日/yyyy年M月d日,
+ * 分组标签仍 yyyy-MM-dd 不随——分组是历史页日历桶面,PC 同)。**昨天判定与
+ * relTime 昨天 band 同一算形**:`now − 24h` 的日历分量比较(非严格本地午夜减法,
  * PC 同)——两处共用同一语义。组序 = 日历日倒序(最新日在前);空桶不出现。
  *
  * 组内排序:按 `lastCopiedMs` 降序(并列 id 升序,确定性)。PC 版组内保持

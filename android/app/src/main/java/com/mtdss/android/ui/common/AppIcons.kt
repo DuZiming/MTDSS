@@ -101,8 +101,12 @@ object AppIcons {
     val placeholderStar: ImageVector get() = Icons.Rounded.Star
     val placeholderGift: ImageVector get() = Icons.Rounded.Redeem
 
-    /** 工具球/剪切板菜单项(剪贴板;V4-2m T3 悬浮球入口)。 */
+    /** 工具球菜单项「剪切板」节点字形(V4-2m T3 悬浮球入口;球面字形已
+     *  换百宝箱,本槽仍指旧剪贴板形——环节点 = 剪切板工具入口,语义面)。 */
     val toolClipboard: ImageVector get() = Icons.Rounded.ContentPaste
+    /** 悬浮球面字形(R3#3 双端统一「百宝工具箱」;iOS shippingbox.fill 同位,
+     *  库存箱形 = Material Rounded 族内最贴近的闭合箱形)。 */
+    val toolBall: ImageVector get() = Icons.Rounded.Inventory2
     // R6#4b 卡片动作钮(PC 同语言 icon-only):复制/相册/下载
     val actionCopy: ImageVector get() = Icons.Rounded.FileCopy
     val actionGallery: ImageVector get() = Icons.Rounded.Collections

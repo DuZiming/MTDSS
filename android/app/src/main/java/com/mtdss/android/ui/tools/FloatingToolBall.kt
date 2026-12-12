@@ -364,8 +364,9 @@ private fun ToolRing(menu: List<ToolSpec>, onTool: (ToolSpec) -> Unit, onCoreTap
 }
 
 /**
- * 球体本体:48dp 圆(SynshuBars 毛玻璃同语言)+ 中央字形(菜单开 = 关闭
- * 叉,关 = 剪切板)。手势双检:拖动(逐帧 consume → tap 检测器在拖后自然
+ * 球体本体:48dp 圆(SynshuBars 毛玻璃同语言)+ 中央字形(R3#3 双端统一
+ * 「百宝工具箱」AppIcons.toolBall;iOS shippingbox.fill 同位。菜单开 = 关闭
+ * 叉,关 = 百宝箱)。手势双检:拖动(逐帧 consume → tap 检测器在拖后自然
  * 失效)+ 点按(未过 slop 时 drag 检测器不触发);回调经
  * [rememberUpdatedState] 读现值,防长闭包过期捕获。
  */
@@ -412,7 +413,7 @@ private fun BallFace(
             Box(Modifier.matchParentSize().blur(20.dp).background(glass, CircleShape))
         }
         VectorGlyph(
-            if (menuOpen) AppIcons.actionClose else AppIcons.toolClipboard,
+            if (menuOpen) AppIcons.actionClose else AppIcons.toolBall,
             22.dp,
             MaterialTheme.colorScheme.primary,
         )
