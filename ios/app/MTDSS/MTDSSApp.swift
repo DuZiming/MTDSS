@@ -53,7 +53,9 @@ struct MTDSSApp: App {
     /// 剪切板页开合(V4-2m T3;球工具回调置位,返回 = dismiss)。
     @State private var clipboardOpen = false
     /// 悬浮球菜单单源(R2#4):壳级球与封面内球共用,防两处字面漂移。
-    private static let ballMenu = [ToolSpec(key: "clipboard", icon: "doc.on.doc", label: "剪切板")]
+    /// R3#6 图标统一:doc.on.clipboard(板夹+纸,与卡面复制钮 doc.on.doc
+    /// 拉开字形;android ContentPaste 同位)。
+    private static let ballMenu = [ToolSpec(key: "clipboard", icon: "doc.on.clipboard", label: "剪切板")]
 
     var body: some Scene {
         WindowGroup {

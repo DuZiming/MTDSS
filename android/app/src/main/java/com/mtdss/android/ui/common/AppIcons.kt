@@ -3,9 +3,6 @@ package com.mtdss.android.ui.common
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Collections
-import androidx.compose.material.icons.rounded.FileCopy
-import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.ChevronLeft
@@ -18,6 +15,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.Person
@@ -33,6 +31,7 @@ import androidx.compose.material.icons.rounded.Mail
 import androidx.compose.material.icons.rounded.Redeem
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.vector.ImageVector
 
@@ -89,6 +88,9 @@ object AppIcons {
     val placeholderBox: ImageVector get() = Icons.Rounded.Inventory2
     /** 扫码 sheet:相机。 */
     val camera: ImageVector get() = Icons.Rounded.PhotoCamera
+    /** 媒体占位:图片(图片卡/历史位图兜底;R3#6 换下 Inventory2——占位
+     *  与球面百宝箱字形撞车,iOS `photo` 同位)。 */
+    val mediaImage: ImageVector get() = Icons.Rounded.Image
 
     /** 预览:全屏。 */
     val previewFullscreen: ImageVector get() = Icons.Rounded.Fullscreen
@@ -108,8 +110,11 @@ object AppIcons {
      *  库存箱形 = Material Rounded 族内最贴近的闭合箱形)。 */
     val toolBall: ImageVector get() = Icons.Rounded.Inventory2
     // R6#4b 卡片动作钮(PC 同语言 icon-only):复制/相册/下载
-    val actionCopy: ImageVector get() = Icons.Rounded.FileCopy
-    val actionGallery: ImageVector get() = Icons.Rounded.Collections
-    val actionSave: ImageVector get() = Icons.Rounded.Save
+    // R3#6 双端一致性:Copy/Gallery/Save 三形换装对齐 iOS——ContentCopy
+    // (双文档 = doc.on.doc 同形)/PhotoLibrary(photo.on.rectangle 同形)
+    // /Download(arrow.down.circle 同形,撤软盘)。
+    val actionCopy: ImageVector get() = Icons.Rounded.ContentCopy
+    val actionGallery: ImageVector get() = Icons.Rounded.PhotoLibrary
+    val actionSave: ImageVector get() = Icons.Rounded.Download
     val actionToTop: ImageVector get() = Icons.Rounded.ArrowUpward
 }

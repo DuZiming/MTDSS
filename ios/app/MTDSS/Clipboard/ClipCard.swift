@@ -176,7 +176,8 @@ struct ClipCardFace: View {
             ForEach(Array(entry.files.prefix(4).enumerated()), id: \.offset) { index, file in
                 VStack(spacing: 4) {
                     ClipThumbImage(ipc: ipc, id: entry.id, index: index, fill: true) {
-                        Image(systemName: file.isDir ? "folder.fill" : "doc")
+                        // R3#6:兜底 doc→doc.text 对齐 android Description
+                        Image(systemName: file.isDir ? "folder.fill" : "doc.text")
                             .font(.system(size: 18))
                             .foregroundStyle(file.isDir ? Color.accentColor : Color.secondary)
                     }

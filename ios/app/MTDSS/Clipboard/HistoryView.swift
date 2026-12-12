@@ -800,7 +800,8 @@ private struct ClipFilesBody: View {
                 HStack(spacing: 8) {
                     ForEach(0..<tiles, id: \.self) { i in
                         ClipThumbImage(ipc: ipc, id: entry.id, index: i, fill: true) {
-                            Image(systemName: entry.files[i].isDir ? "folder.fill" : "doc")
+                            // R3#6:兜底 doc→doc.text 对齐 android Description
+                            Image(systemName: entry.files[i].isDir ? "folder.fill" : "doc.text")
                                 .font(.system(size: 18))
                                 .foregroundStyle(
                                     entry.files[i].isDir ? Color.accentColor : Color.secondary)

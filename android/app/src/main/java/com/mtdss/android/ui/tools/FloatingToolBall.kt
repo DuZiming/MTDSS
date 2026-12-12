@@ -263,7 +263,9 @@ fun FloatingToolBall(
                     AnimatedVisibility(
                         visible = menuOpen,
                         enter = scaleIn(initialScale = 0.6f, animationSpec = tween(180)) + fadeIn(tween(150)),
-                        exit = scaleOut(targetScale = 0.75f, animationSpec = tween(120)) + fadeOut(tween(100)),
+                        // R3#6:出场参数对齐 iOS 单段 easeOut 0.18s——
+                        // scale 0.6/180 + fade 180(原 0.75/120+100 过快过浅)
+                        exit = scaleOut(targetScale = 0.6f, animationSpec = tween(180)) + fadeOut(tween(180)),
                     ) {
                         ToolRing(
                             menu = menu,
@@ -313,7 +315,12 @@ private fun ToolRing(menu: List<ToolSpec>, onTool: (ToolSpec) -> Unit, onCoreTap
             Box(
                 Modifier
                     .fillMaxSize()
-                    .shadow(4.dp, CircleShape, clip = false)
+                    // R3#6:环件投影同源(球本体 :391 已同——#121628@14%,
+                    // 撤默认黑双影)
+                    .shadow(
+                        4.dp, CircleShape, clip = false,
+                        ambientColor = glassShadow(), spotColor = glassShadow(),
+                    )
                     .background(
                         if (dark) SynshuColorsDark.CapsuleGlass else SynshuColors.CapsuleGlass,
                         CircleShape,
@@ -339,7 +346,12 @@ private fun ToolRing(menu: List<ToolSpec>, onTool: (ToolSpec) -> Unit, onCoreTap
                         Box(
                             Modifier
                                 .size(RingNodeSize)
-                                .shadow(4.dp, CircleShape, clip = false)
+                                // R3#6:环件投影同源(核心/球本体同款
+                                // glassShadow = #121628@14%)
+                                .shadow(
+                                    4.dp, CircleShape, clip = false,
+                                    ambientColor = glassShadow(), spotColor = glassShadow(),
+                                )
                                 .background(
                                     if (dark) SynshuColorsDark.CapsuleGlass else SynshuColors.CapsuleGlass,
                                     CircleShape,

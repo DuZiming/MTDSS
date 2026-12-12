@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -247,6 +248,9 @@ private fun ClipIconButton(
     Box(
         Modifier
             .size(30.dp)
+            // R3#6:busy 禁用降透明 0.5(iOS opacity 0.5 同源;字形色仍按
+            // enabled 分支,叠透明后观感向对端靠)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.5f }
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainer, shape)
             .clickable(onClickLabel = label, enabled = enabled, onClick = onClick),
@@ -428,8 +432,10 @@ private fun ImageFace(
         )
     } else {
         Box(modifier, contentAlignment = Alignment.Center) {
+            // R3#6:占位换 mediaImage(原 placeholderBox=Inventory2 与球面
+            // 百宝箱字形撞车;iOS `photo` 同位)
             VectorGlyph(
-                AppIcons.placeholderBox,
+                AppIcons.mediaImage,
                 28.dp,
                 MaterialTheme.colorScheme.onSurfaceVariant,
             )

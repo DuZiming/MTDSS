@@ -6,7 +6,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -388,12 +387,15 @@ private fun ClipStack(
                     onClickLabel = "翻到这张",
                 ) { vm.flipTo(j) }
             }
-            // R6c#3:翻面动画——几何值经 animate*AsState 过渡(240ms
-            // spring;翻面/循环滚时卡从微旋错位平滑归位/离位,PC 同款)。
-            val aRot by animateFloatAsState(g.rot, animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f), label = "rot")
-            val aDx by animateDpAsState(g.dx, animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f), label = "dx")
-            val aDy by animateDpAsState(g.dy, animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f), label = "dy")
-            val aAlpha by animateFloatAsState(if (depth > MAX_PEEK) 0f else 1f, tween(200), label = "alpha")
+            // R6c#3:翻面动画——几何值经 animate*AsState 过渡(翻面/循环滚
+            // 时卡从微旋错位平滑归位/离位,PC 同款)。R3#6 参数钉源:spring
+            // damping 0.8 + stiffness 439f = SwiftUI spring(response 0.3,
+            // dampingFraction 0.8) 的等价换算((2π/0.3)²≈438.6),alpha 与
+            // 几何同一弹簧(iOS 现状同——深于 maxPeek 的淡出同曲线)。
+            val aRot by animateFloatAsState(g.rot, animationSpec = spring(dampingRatio = 0.8f, stiffness = 439f), label = "rot")
+            val aDx by animateDpAsState(g.dx, animationSpec = spring(dampingRatio = 0.8f, stiffness = 439f), label = "dx")
+            val aDy by animateDpAsState(g.dy, animationSpec = spring(dampingRatio = 0.8f, stiffness = 439f), label = "dy")
+            val aAlpha by animateFloatAsState(if (depth > MAX_PEEK) 0f else 1f, spring(dampingRatio = 0.8f, stiffness = 439f), label = "alpha")
             Box(
                 // R6e#3 用户钦定:垂直居中(原 TopStart 顶对齐)
                 Modifier
@@ -407,7 +409,16 @@ private fun ClipStack(
                     }
                     .size(side)
                     .then(tapModifier)
-                    .shadow(if (isTop) 10.dp else 2.dp, CardShape, clip = false)
+                    // R3#6 卡影同源:iOS 显式 black 12% 均匀光晕的正典——
+                    // spot/ambient 同 12% 即近似均匀(两影同色免方向浓淡差),
+                    // blur 半径仍由 elevation 承载(顶 10 / ghost 2)。
+                    .shadow(
+                        if (isTop) 10.dp else 2.dp,
+                        CardShape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.12f),
+                        spotColor = Color.Black.copy(alpha = 0.12f),
+                    )
                     .background(MaterialTheme.colorScheme.surface, CardShape)
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CardShape),
             ) {

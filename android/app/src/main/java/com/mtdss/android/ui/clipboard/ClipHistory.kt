@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -477,7 +478,8 @@ private fun HistRow(
             SwipeActionSpec(
                 label = "删除",
                 tint = SynshuSemantic.Fail,
-                glyph = { VectorGlyph(AppIcons.actionDelete, 22.dp, Color.White) },
+                // R3#6:白图标 18dp 回齐 SwipeRevealRow 规格与 iOS 18pt
+                glyph = { VectorGlyph(AppIcons.actionDelete, 18.dp, Color.White) },
             ),
         ),
         onAction = { /* 点按钮 */ if (it == 0 && !deleting) delete() },
@@ -609,6 +611,9 @@ private fun ClipHistIconButton(
     Box(
         Modifier
             .size(30.dp)
+            // R3#6:busy 禁用降透明 0.5(卡面 ClipIconButton 同源,iOS
+            // opacity 0.5 同位)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.5f }
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainer, shape)
             .clickable(onClickLabel = label, enabled = enabled, onClick = onClick),
@@ -658,7 +663,8 @@ private fun TextFullBody(entry: ClipEntry, ipc: IpcClient) {
                 .verticalScroll(rememberScrollState()),
             color = MaterialTheme.colorScheme.onSurface,
             fontSize = 12.5.sp,
-            lineHeight = 20.sp,
+            // R3#6:iOS 12.5pt + lineSpacing 7 ≈ 22(全文行距对齐)
+            lineHeight = 22.sp,
         )
         if (entry.textTruncated && full == null) {
             Text(
@@ -768,7 +774,9 @@ private fun ImageBody(entry: ClipEntry, ipc: IpcClient) {
                 contentScale = ContentScale.Fit,
             )
         } else {
-            VectorGlyph(AppIcons.placeholderBox, 34.dp, MaterialTheme.colorScheme.onSurfaceVariant)
+            // R3#6:占位换 mediaImage(原 placeholderBox=Inventory2 与球面
+            // 百宝箱字形撞车;iOS `photo` 同位)
+            VectorGlyph(AppIcons.mediaImage, 34.dp, MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

@@ -17,8 +17,8 @@
 /// 分态:首拉错误(带重试)/装载中/空组/叠卡(PC CurrentPage 同序)。
 /// **偏差记录**(android 检测器差):detectVerticalDragGestures 纵向专检
 /// → SwiftUI DragGesture 全向 + 「纵向位移主导」门(横向拖动不计翻面,
-/// 阈值面同语义);spring 240ms(damping 0.8)≈ SwiftUI spring(response
-/// 0.3, dampingFraction 0.8)。
+/// 阈值面同语义);spring(damping 0.8, stiffness 439f)= SwiftUI spring
+/// (response 0.3, dampingFraction 0.8)同值换算(R3#6 双端钉同源)。
 /// T5 已接线:copy/gallery/download/newest 四动作全走 ``ClipActions``
 /// 收口(单槽在途 busy,在途全钮禁用——android hub.busy 同构)。
 
@@ -54,6 +54,14 @@ struct CurrentStackView: View {
     /// 相对时间基准(渲染期现值;body 随装载/翻面重估即重算,不逐帧抖动)。
     private var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
+    /// 翻面动画键(R3#6 复合键 = flip + 卡 id 序列):新复制插顶时卡组身份
+    /// 变化也进动画面(android animateAsState 对一切目标变化生效同象——
+    /// 「插顶 iOS 瞬跳 vs 安卓弹簧」的根修);整拉重载同 id 集 = 键不变
+    /// 零动画(安全);翻卡 flip 变化即键变化,弹簧原样不丢。
+    private var flipAnimKey: String {
+        "\(vm.flip)|\(vm.cards.map(\.id).joined(separator: ","))"
+    }
+
     var body: some View {
         ZStack {
             if vm.loadFailed {
@@ -87,8 +95,11 @@ struct CurrentStackView: View {
             // 卡组自然垂直居中,R6e#3 用户钦定)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // 翻面动画:几何值(rot/dx/dy/alpha)随游标变化平滑过渡
-            // (android animate*AsState spring 240ms 同象)
-            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vm.flip)
+            // (android animate*AsState spring(0.8, stiffness 439f) 同象,
+            // R3#6 双端钉同源)。动画键 = 复合键 flipAnimKey——卡组身份
+            // 变化(插顶/删除重排)也动画,android 同象;重载同 id 集
+            // = 键不变零动画。
+            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: flipAnimKey)
             .contentShape(Rectangle())
             .gesture(dragGesture)
         }
@@ -137,11 +148,16 @@ struct CurrentStackView: View {
                     isNewest: card.index == 0,
                     onAction: { handleAction($0, entry: card.entry) })
             } else {
-                // ghost = 纯表面轮廓,无内容零取数(PC R4n 同)
-                Rectangle().fill(Color(uiColor: .systemBackground))
+                // ghost = 纯表面轮廓,无内容零取数(PC R4n 同;R3#6 起实底
+                // 统一由卡槽 background 同源供给,ghost 不再单挂填充)
+                Color.clear
             }
         }
         .frame(width: side, height: side)
+        // R3#6 顶卡补实体底色(原顶卡全透明——卡面只剩描边+墨迹,深浅两
+        // 模式都与页底同色,叠放/阴影观感与 android surface 实底不同;
+        // 补底后阴影成全轮廓投影,§D 正典 12%/blur10 得以成立)。
+        .background(Color(uiColor: .systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: clipCardRadius))
         .overlay(
             RoundedRectangle(cornerRadius: clipCardRadius)
