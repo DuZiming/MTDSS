@@ -166,11 +166,13 @@ class ForegroundCapture(
 
     override fun onResume(owner: LifecycleOwner) {
         // R3#2 前台回归沿:曾离前台后再入 = 回归(冷启首入不算);先置旗
-        // 再回调——补发拉取的决策读 isForeground 须见 true
+        // 再回调——补发拉取的决策读 isForeground 须见 true。读板先于补发
+        // (与 iOS 同序,评审 M2):后台期的本地复制必先被同步读到,再轮
+        // 到补发拉取的 RPC 往返——构造序而非时序巧合。
         val returning = backgrounded && !foreground
         foreground = true
-        if (returning) onForegroundReturn()
         readOnce()
+        if (returning) onForegroundReturn()
     }
 
     override fun onPause(owner: LifecycleOwner) {

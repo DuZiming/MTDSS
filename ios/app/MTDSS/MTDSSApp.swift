@@ -157,8 +157,14 @@ struct MTDSSApp: App {
                         // 前台回归补发(R3#2):重跑一次同步写回决策拉取——
                         // 锁屏/后台期错过的 clipboard_changed 事件在此补上
                         // (须在置前台旗之后:补发拉取的决策读 isForeground
-                        // 须见 true;ToastOnly 同条防重见 SyncWriteBack)
-                        model.syncWriteBack.onForegroundReturn()
+                        // 须见 true;ToastOnly 同条防重见 SyncWriteBack)。
+                        // 冷启护栏(评审 M1,android backgrounded 同构):
+                        // 曾离前台才算回归——冷启首 .active(scenePhase 常
+                        // 以 .inactive 起步,首 .active 即一次 onChange)不
+                        // 补发,免对陈旧 current[0] 弹「总是提示」窄面。
+                        if model.foregroundCapture.hasLeftForeground {
+                            model.syncWriteBack.onForegroundReturn()
+                        }
                     } else {
                         // inactive/background:清前台旗(读侧零动作)
                         model.foregroundCapture.onExitForeground()

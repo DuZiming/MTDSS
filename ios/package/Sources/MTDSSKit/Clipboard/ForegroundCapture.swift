@@ -127,6 +127,13 @@ public final class ForegroundCapture {
     /// 清位。
     public private(set) var isForeground = false
 
+    /// 曾离前台(.inactive/.background 过至少一次;冷启首 .active 不算
+    /// 「回归」)。R3#2 评审 M1:scenePhase 冷启常以 .inactive 起步、首
+    /// .active 即为一次 onChange——无此护栏则每次冷启对陈旧 current[0]
+    /// 落一次补发(toast 防重随进程亡而失效)=「总是提示」窄面回潮。
+    /// android ForegroundCapture.backgrounded 同构。
+    public private(set) var hasLeftForeground = false
+
     public init(
         ipc: @escaping () -> IpcClient?,
         loggedIn: @escaping () -> Bool,
@@ -156,9 +163,11 @@ public final class ForegroundCapture {
         readOnce()
     }
 
-    /// scenePhase .inactive/.background:清前台旗(读侧零动作)。
+    /// scenePhase .inactive/.background:清前台旗 + 记「曾离前台」(回归
+    /// 补发的冷启护栏面;读侧零动作)。
     public func onExitForeground() {
         isForeground = false
+        hasLeftForeground = true
     }
 
     /// 读一次:双闸 → 读板 → 门 → fire-and-forget;随后 800ms 延迟重试一
