@@ -58,6 +58,12 @@ V4 收官前平台补全:Linux/macOS 今天只有无头 CLI tar,图形端(登录
   1. 无 bundle 的 Rust 进程(mtdssd 形态)在 macOS GUI 会话:建 NSStatusItem 托盘(菜单可点)、NSPasteboard changeCount 轮询读文字、**写文件承诺后 Finder 粘贴落地真文件**(NSFilePromiseProvider/NSFilePromiseItem 路线,含进度与失败分支)、**投递一条系统通知**(mac-notification-sys 从无 bundle 进程的可达性;若不可,验证 mtdssd 置于 .app 内时以 Synshu bundle 身份投递)
   2. testvm(Ubuntu 24.04 X11):fuser 挂 `~/.mtdss` 下目录、Nautilus 经 file:// URIs 粘贴流式读、`fusermount3 -u` 卸载与崩溃残留自愈
   - 判据全过 → 按 §6 实施;承诺面不过 → macOS 文件「复制」退化为「下载落收件箱后真文件入板」(结构不变,语义降级,用户过目后定);托盘不过 → 托盘退 UI 进程(tauri v2 原生 tray API),其余不动;通知不过 → 通知职责移 UI 进程(UI 不在=静默,用户过目后定)
+- **T0 尖刺结果(2026-12-14,实机 Mac mini;报告与证据 artifacts/spike-v4p3/)**:
+  - 托盘 **✓**(NSStatusItem 渲染+合成点击开菜单+菜单项 action 触发,全链)→ T3 主线;
+  - changeCount 轮询 **✓**(500ms 档外部写入即时捕获)→ T10 主线;
+  - 文件承诺 **✗**(板类型正确但跨进程解析超时,Finder 不消费)→ **采用退路:下载落收件箱后真文件 URL 入板**;重要实现坑:writeObjects 前必须 clearContents,否则静默失败;
+  - 通知 **✓ 两级**:裸进程借 Finder 身份可呈现;置 .app 骨架内以自身 bundle id 呈现(「Synshu Spike」)→ T10 走 .app 形态(装机内 mtdssd 天然满足);坑:getBundleIdentifier/送达回调均在主线程 dispatch_sync,runloop 回调内直调=死锁,须后台线程+asynchronous(true);首启授权弹窗需用户在场;
+  - FUSE(testvm 未就绪,WSL2 预验证):挂载/3s 流式读/x11 剪贴板 URI list/干净卸载/kill -9 自愈(-u -z 后轮询挂载表 ~1s 清空再挂)全 ✓;Nautilus 真粘贴 PENDING-USER(linux-for-user/ 交付物,`run-spike.sh` 一键)。
 - daemon 线程模型:macOS 专属线程跑 AppKit runloop(NSApp),与既有 tokio 主运行时经通道互通(Windows tray 线程同款样板);Linux X11 连接在专属线程(XFixes 事件 + XGrabKey)
 - **proto/引擎契约零改**;golden 仅随版本 bump 例行 REGEN
 
