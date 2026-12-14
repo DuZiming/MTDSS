@@ -27,6 +27,10 @@ base64 = "0.22"
 # 工作区内 crate:path 直连(同 cli 对 mtdss-core 的写法)
 mtdss-core = { path = "../core" }   # 身份(identity.seed):login.verify 生成/加载本机身份
 mtdss-proto = { path = "../../proto" }
+# 剪切板 serve fetch 批的 encode_to_vec/encoded_len(V4-2 T5:proto 帧体
+# 编码首次进 daemon 生产面;prost 系 mtdss-core 的既有传递依赖,零新增
+# 编译单元)
+prost.workspace = true
 mtdss-ipc = { path = "../ipc" }
 tokio.workspace = true
 clap.workspace = true
@@ -72,7 +76,19 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_UI_Shell",
+    # 粘贴目标目录探测(V4-2 R3):GetForegroundWindow/GetClassNameW/
+    # GetWindowTextW(WindowsAndMessaging)+ ShellWindows COM 枚举的
+    # VARIANT 面(Ole/Variant;IShellWindows::Item 的 cfg 门)+ 既有
+    # IShellItemImageFactory 的 Com/Shells。
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
 ] }
+# V4-2 T8 capture 缩略图预算面:JPEG 解码+重编码(Shell q90 产物与远端
+# 字节超 64 KiB 帽时的步降收口;仅 jpeg 特性,免默认全家桶)。V4-1
+# 「Windows 依赖图零增」注的范畴是缩略图**生成**(Shell COM 不动);capture
+# 的字节面预算需要进程内 JPEG 重编,纯 Rust 零 C 依赖。
+image = { version = "0.25", default-features = false, features = ["jpeg", "bmp"] }
 # 托盘图标资产解码(V3-2):双弧 S 单色 PNG(brand/exported 四态)
 png.workspace = true
 # 文档目录解析(V3-2):收件箱默认落点 文档\MTDSS
@@ -84,6 +100,23 @@ windows-sys = { version = "0.59", features = [
     # HEIC 转码面(V4-1 T6):libheif.dll 运行时动态加载
     # (LoadLibraryW/GetProcAddress;仅 heic feature 代码消费,常开零负担)
     "Win32_System_LibraryLoader",
+    # 剪切板消息窗(V4-2 T9):DataExchange = OpenClipboard/Get·Set·
+    # EmptyClipboard/IsClipboardFormatAvailable/Add·RemoveClipboardFormat
+    # Listener/GetClipboardSequenceNumber(WM_CLIPBOARDUPDATE/WM_RENDERFORMAT
+    # 常量在 WindowsAndMessaging);Memory = GlobalAlloc/Lock/Unlock/Size;
+    # Ole = CF_HDROP/CF_UNICODETEXT;Shell = DROPFILES/HDROP(CF_HDROP 路径
+    # 表解析);Gdi = WNDCLASSW.hbrBackground 字段类型路径(注册消息窗类)。
+    "Win32_System_DataExchange",
+    # 通知卡归属面(R4i):AUMID 注册(HKCU\...\AppUserModelId 写
+    # DisplayName/IconUri——Win32 未打包应用拥有 toast 归属的标准路径)
+    "Win32_System_Registry",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    # 热键面(V4-2 T9):RegisterHotKey/UnregisterHotKey 与
+    # MOD_ALT/MOD_SHIFT/MOD_NOREPEAT(WM_HOTKEY 常量在 WindowsAndMessaging)
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 # 托盘/自启测试直读 HKCU Run 键(集成测试是独立 crate,须自带 dev-dep)

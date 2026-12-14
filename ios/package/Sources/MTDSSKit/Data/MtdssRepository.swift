@@ -194,11 +194,13 @@ public struct MtdssRepository: Sendable {
     public func transferStartDownload(
         device: String, paths: [String], dir: String,
         skip: [String] = [], overwrite: [String] = [], cut: Bool = false,
+        bytesTotalHint: Int64? = nil,
     ) async throws -> TransferStartResult {
         try TransferStartResult(await client.send(
             Ops.transferStart,
             params: Contract.transferStartDownloadParams(
-                device: device, paths: paths, dir: dir, skip: skip, overwrite: overwrite, cut: cut,
+                device: device, paths: paths, dir: dir, skip: skip, overwrite: overwrite,
+                cut: cut, bytesTotalHint: bytesTotalHint,
             ),
         ))
     }

@@ -1,0 +1,1469 @@
+# Review package: 6460730..943dbd6
+
+## Commits
+943dbd6 feat(v4p2): 历史页(过滤/搜索/按天分组/行展开/删除/续载)
+
+## Files changed
+ ui/src/clipboard/ClipboardWindow.tsx |  39 +-
+ ui/src/clipboard/EntryCard.tsx       |   8 +-
+ ui/src/clipboard/HistoryPage.tsx     | 947 +++++++++++++++++++++++++++++++++++
+ ui/src/i18n/zh.json                  |  21 +-
+ ui/src/lib/clipboardui.test.ts       | 106 ++++
+ ui/src/lib/clipboardui.ts            |  87 +++-
+ 6 files changed, 1170 insertions(+), 38 deletions(-)
+
+## Diff
+diff --git a/ui/src/clipboard/ClipboardWindow.tsx b/ui/src/clipboard/ClipboardWindow.tsx
+index f4204c3..e39d195 100644
+--- a/ui/src/clipboard/ClipboardWindow.tsx
++++ b/ui/src/clipboard/ClipboardWindow.tsx
+@@ -1,32 +1,33 @@
+ /// 超级剪切板独立窗(V4-2):标题栏(「超级剪切板」+ ⚙ 占位 + 关闭)+
+ /// 当前/历史两页签。Task 11 落窗壳;Task 12 点亮当前页(CurrentPage 叠
+ /// 卡)+ 热键唤起自听(主窗已关时 `daemon://open-clipboard` 只达本窗,自
+ /// 听补位开/置前——ACL 面 capabilities default.json windows 已补
+-/// "clipboard");历史页仍占位(Task 13)。窗体由 ipc_bridge
+-/// `open_clipboard_window` 运行时创建(label="clipboard" 单例置前),
+-/// Esc/✕ 经 `close_clipboard_window` 收口(Rust destroy,自定义命令面免
+-/// capabilities)。
++/// "clipboard");Task 13 点亮历史页(HistoryPage:过滤/搜索/按天分组/
++/// 行展开/删除/续载)。窗体由 ipc_bridge `open_clipboard_window` 运行时
++/// 创建(label="clipboard" 单例置前),Esc/✕ 经 `close_clipboard_window`
++/// 收口(Rust destroy,自定义命令面免 capabilities)。
+ ///
+ /// 样式纪律:全部走 React 内联样式 + themes.css 令牌(零字面色)——
+ /// field r14 #2 教训:运行时 <style> 注入会被服务面 CSP 拒,内联样式
+ /// 属性走 CSSOM 不受限;themes.css 由入口 main.tsx 构建期引入(<link>
+ /// 同源放行)。主题:入口 main.tsx 挂载前落 data-theme(无闪烁);挂载
+ /// 后监听 storage 事件尽力跟随主窗切换(同源 localStorage 共享,跨窗
+ /// 事件为尽力面,窗重开必然正确)。
+ import { useEffect, useState, type CSSProperties } from "react";
+ import { useTranslation } from "react-i18next";
+ 
+ import { closeClipboardWindow, clipboardPageRequested, openClipboardWindow, type ClipTab } from "../lib/clipboardwire";
+ import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
+ import { IcGear, IcX } from "../components/icons";
+ import CurrentPage from "./CurrentPage";
++import HistoryPage from "./HistoryPage";
+ 
+ /// 标题栏:chrome 面 + 发丝底缘,左题右钮(单行 40px,420px 窗宽不折行)。
+ const titleBarStyle: CSSProperties = {
+   display: "flex",
+   alignItems: "center",
+   gap: 6,
+   height: 40,
+   flexShrink: 0,
+   padding: "0 8px 0 12px",
+   background: "var(--chrome)",
+@@ -80,47 +81,31 @@ const tabBtnStyle: CSSProperties = {
+   cursor: "pointer",
+ };
+ 
+ const tabActiveStyle: CSSProperties = {
+   ...tabBtnStyle,
+   background: "var(--sel)",
+   color: "var(--accent)",
+   fontWeight: 600,
+ };
+ 
+-/// 内容面(flex 1 撑满):当前页 = CurrentPage 叠卡(Task 12 点亮,自管
+-/// 装载/翻面/确认);历史页 = 居中占位(Task 13 点亮)。
++/// 内容面(flex 1 撑满):当前页 = CurrentPage 叠卡(Task 12,自管装载/
++/// 翻面/确认);历史页 = HistoryPage(Task 13,自管过滤/搜索/续载)。
+ const contentStyle: CSSProperties = {
+   flex: "1 1 auto",
+   minHeight: 0,
+   display: "flex",
+   flexDirection: "column",
+   overflow: "hidden",
+   background: "var(--surface)",
+ };
+ 
+-const placeholderWrapStyle: CSSProperties = {
+-  flex: "1 1 auto",
+-  minHeight: 0,
+-  display: "flex",
+-  alignItems: "center",
+-  justifyContent: "center",
+-  padding: 12,
+-};
+-
+-const placeholderStyle: CSSProperties = {
+-  color: "var(--muted)",
+-  fontSize: 12.5,
+-  textAlign: "center",
+-  lineHeight: 1.7,
+-};
+-
+ export default function ClipboardWindow() {
+   const { t } = useTranslation();
+   const [tab, setTab] = useState<ClipTab>("current");
+ 
+   /// Esc = 关窗(收口面经 close_clipboard_window → Rust destroy;失败
+   /// 静默——窗亡即达,无重试面)。
+   useEffect(() => {
+     const onKey = (e: KeyboardEvent): void => {
+       if (e.key === "Escape") {
+         void closeClipboardWindow().catch(() => {});
+@@ -194,23 +179,17 @@ export default function ClipboardWindow() {
+         <button
+           type="button"
+           role="tab"
+           aria-selected={tab === "history"}
+           style={tab === "history" ? tabActiveStyle : tabBtnStyle}
+           onClick={() => setTab("history")}
+         >
+           {t("clipboardwin.tabHistory")}
+         </button>
+       </div>
+-      {/* 当前页=叠卡(Task 12);历史页仍占位(Task 13 点亮) */}
++      {/* 当前页=叠卡(Task 12);历史页=过滤/搜索/分组列表(Task 13) */}
+       <div style={contentStyle} role="tabpanel">
+-        {tab === "current" ? (
+-          <CurrentPage />
+-        ) : (
+-          <div style={placeholderWrapStyle}>
+-            <div style={placeholderStyle}>{t("clipboardwin.placeholder")}</div>
+-          </div>
+-        )}
++        {tab === "current" ? <CurrentPage /> : <HistoryPage />}
+       </div>
+     </div>
+   );
+ }
+diff --git a/ui/src/clipboard/EntryCard.tsx b/ui/src/clipboard/EntryCard.tsx
+index a43b85f..c5c9dcf 100644
+--- a/ui/src/clipboard/EntryCard.tsx
++++ b/ui/src/clipboard/EntryCard.tsx
+@@ -4,20 +4,22 @@
+ /// 省略号);文件卡 = ≤4 缩略图(懒取 getThumb,会话级缓存)+「+N」块 +
+ /// 文件名行 + 总大小行;底部叠缝条 = 设备 · 相对时间 · kind 一行小字——
+ /// 卡在后面时只有这 12px 底边露出(叠卡深度/位移由 CurrentPage 摆,本件
+ /// 只画满幅卡面)。
+ ///
+ /// 样式纪律沿 ClipboardWindow 壳:React 内联样式 + themes.css 令牌,零新造
+ /// 字面色;缩略图 `<img src=data:image/jpeg;base64,…>`(CSP img-src data:
+ /// 已放行),取失败/缺位 → 类型淡染占位方块(fileTypeTintKey →
+ /// --icon-tint-* color-mix 淡底 + IcFileTyped 页形,App.css color-mix 同炉;
+ /// generic 无专属 token,回退页缘色,icons.tsx TINT_FILL 同款裁定)。
++/// 缩略格机件(ThumbTile/TintedTile,含会话级缩略图缓存)Task 13 起
++/// 导出供历史页展开行复用——本体零行为改动。
+ import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+ 
+ import { IcFileTyped, type IconTintKey } from "../components/icons";
+ import { entrySubtitle, humanSize, kindText, relTime } from "../lib/clipboardui";
+ import { getThumb, type WireEntry } from "../lib/clipboardwire";
+ import { fileTypeTintKey, type FileTypeTintKey } from "../lib/filetype";
+ 
+ /// 文件卡缩略图上限(spec §5「≤4 缩略图」)。
+ const THUMB_MAX = 4;
+ 
+@@ -218,37 +220,39 @@ const peekStyle: CSSProperties = {
+   background: "var(--chrome)",
+   borderTop: "1px solid var(--rowhair)",
+   overflow: "hidden",
+   textOverflow: "ellipsis",
+   whiteSpace: "nowrap",
+ };
+ 
+ // ---------- 子件 ----------
+ 
+ /// 占位方块(缩略图缺位/缺图):对应文件类型淡染底 + 角标页形。
+-function TintedTile({ name }: { name: string }) {
++/// export 仅面扩(HistoryPage 展开行懒缩略格复用,零行为改动)。
++export function TintedTile({ name }: { name: string }) {
+   const tint = fileTypeTintKey(name, false);
+   return (
+     <span
+       style={{
+         ...tileBaseStyle,
+         background: `color-mix(in srgb, ${tintVar(tint)} 10%, var(--rowhair))`,
+       }}
+       title={name}
+     >
+       <IcFileTyped tintKey={tint as IconTintKey} size={22} />
+     </span>
+   );
+ }
+ 
+ /// 单格缩略图:得图出图,缺图落类型淡染占位方块。
+-function ThumbTile({ id, index, name }: { id: string; index: number; name: string }) {
++/// export 仅面扩(HistoryPage 展开行文件清单复用,零行为改动)。
++export function ThumbTile({ id, index, name }: { id: string; index: number; name: string }) {
+   const url = useThumb(id, index);
+   if (url != null) {
+     return (
+       <span style={{ ...tileBaseStyle, background: "var(--rowhair)" }}>
+         <img
+           src={url}
+           alt=""
+           draggable={false}
+           style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+         />
+diff --git a/ui/src/clipboard/HistoryPage.tsx b/ui/src/clipboard/HistoryPage.tsx
+new file mode 100644
+index 0000000..b073c55
+--- /dev/null
++++ b/ui/src/clipboard/HistoryPage.tsx
+@@ -0,0 +1,947 @@
++/// 历史页(V4-2 Task 13,spec §5):过滤片(全部/文字/文件,单选)+ 搜索
++/// 输入(300ms 尾沿去抖)+ 按天分组列表(今天/昨天/YYYY-MM-DD 粘性组头)+
++/// 行展开(文字全文/文件清单+懒缩略格)+ 展开/悬停两路删除 + 确 定 +
++/// 滚动续载(页长 60,loaded≥total 截停)。
++///
++/// **过滤/搜索分工(钉面)**:kind 片=客户端,对已装载切片即时切换
++/// (filterEntries 纯函数,**q 恒传 ""**——本函数的 q 臂对 list 页 4 KiB
++/// 预览匹配,而 daemon 对全文匹配;对截断条目客户端复滤会错杀命中落在预
++/// 览帽之外的条目);q=daemon 侧,非空才随 listClipboard 下发并从 offset 0
++/// 整单重拉(全量 1000 条史内搜,客户端搜不到未装载面)。代价:kind 片只
++/// 作用已装载切片,切片深处可能有未装载命中——补**自动续载**:过滤后无
++/// 可见行且 loaded<total 时自动拉下一页,直到见命中或耗尽(total≤1000 有
++/// 界,零增量置 exhausted 闸防死循环);「无匹配条目」只在真耗尽后落。
++///
++/// 删除=一键直达(行悬停 ✕ / 展开内 删除钮同 deleteEntry,无确认框——
++/// 墓碑跨端生效是产品语义)→ 本地摘行 + total-1,不整单重拉(免滚动跳
++/// 位)。确 定=confirmEntry(同当前页置顶语义:成功 toast「已置顶」+整单
++/// 重拉+收起展开+回顶——条目 last_copied_ms 已翻新,置顶后可见)。
++///
++/// 悬停面:本窗不引 App.css(壳纪律=内联样式+themes.css 令牌),行悬停
++/// ✕ 显隐走 JS hover 态(onMouseEnter/Leave,visibility 槽位常驻免跳动)。
++/// 滚动位置:续载=尾部追加浏览器不跳;整单重拉仅在 q 变化/确 定后回顶,
++/// refreshKey 触发的后台刷新不回顶(不扰阅读)。全文 getEntry 仅对
++/// text_truncated 条目发(非截断 list 页 text 即全文),模块级 FIFO 缓存
++/// 帽 50(EntryCard thumbCache 同炉:成功才长驻,展开往返不重取)。
++import {
++  useCallback,
++  useEffect,
++  useMemo,
++  useRef,
++  useState,
++  type CSSProperties,
++  type KeyboardEvent as ReactKeyboardEvent,
++  type ReactNode,
++} from "react";
++import { useTranslation } from "react-i18next";
++
++import { ThumbTile, TintedTile } from "./EntryCard";
++import {
++  CLIP_LIST_DEFAULT_LIMIT,
++  confirmEntry,
++  deleteEntry,
++  getEntry,
++  listClipboard,
++  type ClipFilter,
++  type WireEntry,
++} from "../lib/clipboardwire";
++import { entrySubtitle, filterEntries, groupByDay, humanSize, relTime } from "../lib/clipboardui";
++import { daemonDevices } from "../lib/daemon";
++import type { DeviceInfo } from "../lib/derived";
++import { deviceColorMap } from "../lib/favorites";
++import { IcFileTyped, IcX, type IconTintKey } from "../components/icons";
++import { fileTypeTintKey } from "../lib/filetype";
++
++/// 搜索去抖(尾沿):输入停 300ms 才落 effective q → 重拉。
++const SEARCH_DEBOUNCE_MS = 300;
++/// 滚动续载触发余量(距底 ≤48px 即拉)。
++const LOAD_MORE_MARGIN = 48;
++/// 全文缓存帽(FIFO):50 条 ≈ 常用往返全覆盖,窗口常开不累积超此。
++const FULL_TEXT_CACHE_CAP = 50;
++/// 展开正文/文件名单滚动块高帽(spec:全文块 ~200px 内滚)。
++const FULL_BLOCK_MAX_PX = 200;
++/// 收起行文件摘要点名数(超出走省略;EntryCard NAME_PREVIEW 同档)。
++const NAME_PREVIEW = 3;
++/// 页内 toast / 内联错误自清时长(当前页同档)。
++const TOAST_TTL_MS = 2000;
++const ERR_TTL_MS = 4000;
++
++/// 全文缓存(模块级,key=entry id):getEntry 结果按 id 不可变,成功才入
++/// 缓;Map 迭代序=插入序,超帽删最旧。
++const fullTextCache = new Map<string, string>();
++
++// ---------- 样式(内联 + token,壳纪律) ----------
++
++const rootStyle: CSSProperties = {
++  position: "relative",
++  display: "flex",
++  flexDirection: "column",
++  height: "100%",
++  minHeight: 0,
++  background: "var(--surface)",
++};
++
++const toolStyle: CSSProperties = {
++  flexShrink: 0,
++  display: "flex",
++  alignItems: "center",
++  gap: 6,
++  padding: "8px 12px",
++  borderBottom: "1px solid var(--hair)",
++  background: "var(--surface)",
++};
++
++const chipBaseStyle: CSSProperties = {
++  flexShrink: 0,
++  border: "none",
++  borderRadius: 999,
++  padding: "3px 12px",
++  fontSize: 12,
++  background: "transparent",
++  color: "var(--muted)",
++  cursor: "pointer",
++};
++
++const chipActiveStyle: CSSProperties = {
++  ...chipBaseStyle,
++  background: "var(--sel)",
++  color: "var(--accent)",
++  fontWeight: 600,
++};
++
++const searchStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minWidth: 0,
++  height: 26,
++  border: "1px solid var(--hair)",
++  borderRadius: "var(--rctl)",
++  padding: "0 8px",
++  fontSize: 12.5,
++  background: "var(--surface)",
++  color: "var(--text)",
++};
++
++const scrollStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minHeight: 0,
++  overflowY: "auto",
++};
++
++const dayHeadStyle: CSSProperties = {
++  position: "sticky",
++  top: 0,
++  zIndex: 2,
++  padding: "7px 14px 4px",
++  fontSize: 11,
++  fontWeight: 600,
++  color: "var(--muted)",
++  background: "var(--chrome)",
++  borderBottom: "1px solid var(--hair)",
++};
++
++const rowsWrapStyle: CSSProperties = {
++  padding: "4px 8px 8px",
++};
++
++const rowHeadStyle: CSSProperties = {
++  display: "flex",
++  alignItems: "center",
++  gap: 8,
++  padding: "7px 8px",
++  borderRadius: 8,
++  cursor: "pointer",
++  minWidth: 0,
++};
++
++const rowHeadHoverStyle: CSSProperties = {
++  ...rowHeadStyle,
++  background: "var(--hover)",
++};
++
++const rowHeadOpenStyle: CSSProperties = {
++  ...rowHeadStyle,
++  background: "var(--sel)",
++  cursor: "default",
++};
++
++const rowBodyStyle: CSSProperties = {
++  margin: "0 8px 6px",
++  padding: "8px 10px",
++  borderRadius: 8,
++  background: "var(--sel-deep)",
++  display: "flex",
++  flexDirection: "column",
++  gap: 8,
++  minWidth: 0,
++};
++
++const iconSlotStyle: CSSProperties = {
++  flexShrink: 0,
++  display: "inline-flex",
++  color: "var(--muted)",
++};
++
++const snippetStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minWidth: 0,
++  fontSize: 12.5,
++  color: "var(--text)",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++};
++
++const rowDotStyle: CSSProperties = {
++  width: 7,
++  height: 7,
++  borderRadius: "50%",
++  flexShrink: 0,
++};
++
++const rowDeviceStyle: CSSProperties = {
++  flexShrink: 0,
++  maxWidth: 96,
++  fontSize: 11.5,
++  color: "var(--muted)",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++};
++
++const rowTimeStyle: CSSProperties = {
++  flexShrink: 0,
++  fontSize: 11,
++  color: "var(--muted)",
++};
++
++/// ✕ 槽位常驻(22px),非悬停 opacity 0 + 指针穿透——免悬停显隐致行内
++/// 布局跳动;展开行藏 ✕(展开内已有 删除 钮,双入口冗余)。
++const rowXBaseStyle: CSSProperties = {
++  flexShrink: 0,
++  display: "inline-flex",
++  alignItems: "center",
++  justifyContent: "center",
++  width: 22,
++  height: 22,
++  border: "none",
++  borderRadius: 6,
++  padding: 0,
++  background: "transparent",
++  color: "var(--muted)",
++  cursor: "pointer",
++};
++
++const metaLineStyle: CSSProperties = {
++  fontSize: 11,
++  color: "var(--muted)",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++};
++
++const textBlockStyle: CSSProperties = {
++  margin: 0,
++  maxHeight: FULL_BLOCK_MAX_PX,
++  overflowY: "auto",
++  padding: "8px 10px",
++  borderRadius: 6,
++  background: "var(--surface)",
++  fontSize: 12.5,
++  lineHeight: 1.6,
++  color: "var(--text)",
++  whiteSpace: "pre-wrap",
++  wordBreak: "break-word",
++};
++
++const thumbStripStyle: CSSProperties = {
++  display: "flex",
++  flexWrap: "wrap",
++  gap: 8,
++};
++
++const nameListStyle: CSSProperties = {
++  maxHeight: FULL_BLOCK_MAX_PX,
++  overflowY: "auto",
++  padding: "2px 2px 2px 0",
++  display: "flex",
++  flexDirection: "column",
++};
++
++const nameRowStyle: CSSProperties = {
++  display: "flex",
++  alignItems: "center",
++  gap: 8,
++  padding: "3px 0",
++  minWidth: 0,
++};
++
++const nameSpanStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minWidth: 0,
++  fontSize: 12,
++  color: "var(--text)",
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++};
++
++const nameSizeStyle: CSSProperties = {
++  flexShrink: 0,
++  fontSize: 11,
++  color: "var(--muted)",
++};
++
++const actionRowStyle: CSSProperties = {
++  display: "flex",
++  justifyContent: "flex-end",
++  gap: 8,
++};
++
++const deleteBtnStyle: CSSProperties = {
++  flexShrink: 0,
++  border: "1px solid var(--hair)",
++  borderRadius: "var(--rctl)",
++  padding: "4px 14px",
++  fontSize: 12,
++  background: "transparent",
++  color: "var(--text)",
++  cursor: "pointer",
++};
++
++const confirmBtnStyle: CSSProperties = {
++  flexShrink: 0,
++  border: "none",
++  borderRadius: "var(--rctl)",
++  padding: "4px 18px",
++  fontSize: 12,
++  fontWeight: 600,
++  background: "var(--accent)",
++  color: "var(--on-accent)",
++  cursor: "pointer",
++};
++
++const btnBusyStyle = (base: CSSProperties): CSSProperties => ({
++  ...base,
++  opacity: 0.55,
++  cursor: "default",
++});
++
++const footStyle: CSSProperties = {
++  padding: "8px 12px 14px",
++  fontSize: 11,
++  color: "var(--muted)",
++  textAlign: "center",
++};
++
++const footErrStyle: CSSProperties = {
++  ...footStyle,
++  color: "var(--err)",
++};
++
++const bodyHintStyle: CSSProperties = {
++  fontSize: 11,
++  color: "var(--muted)",
++};
++
++const bodyErrStyle: CSSProperties = {
++  ...bodyHintStyle,
++  color: "var(--err)",
++};
++
++const centerStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minHeight: 0,
++  display: "flex",
++  flexDirection: "column",
++  alignItems: "center",
++  justifyContent: "center",
++  gap: 10,
++  padding: 24,
++};
++
++const emptyStyle: CSSProperties = {
++  fontSize: 12.5,
++  color: "var(--muted)",
++  textAlign: "center",
++};
++
++const mutedTextStyle: CSSProperties = {
++  fontSize: 12.5,
++  color: "var(--muted)",
++};
++
++const retryBtnStyle: CSSProperties = {
++  border: "1px solid var(--hair)",
++  borderRadius: "var(--rctl)",
++  padding: "4px 14px",
++  fontSize: 12,
++  background: "var(--surface)",
++  color: "var(--text)",
++  cursor: "pointer",
++};
++
++const toastStyle: CSSProperties = {
++  position: "absolute",
++  bottom: 18,
++  left: "50%",
++  transform: "translateX(-50%)",
++  zIndex: 200,
++  background: "var(--toast-bg)",
++  color: "var(--toast-fg)",
++  borderRadius: 999,
++  padding: "6px 16px",
++  fontSize: 12,
++  whiteSpace: "nowrap",
++  boxShadow: "var(--shadow-toast)",
++};
++
++// ---------- 子件 ----------
++
++/// 行首 kind 角标:文字条目钉 txt 染色页形;文件条目取首文件类型 tint
++/// (EntryCard 同款 cast:文件条目不涉 folder)。
++function RowKindIcon({ entry }: { entry: WireEntry }) {
++  const tint: IconTintKey =
++    entry.kind === "text"
++      ? "txt"
++      : (fileTypeTintKey(entry.files[0]?.name ?? "", false) as IconTintKey);
++  return (
++    <span style={iconSlotStyle}>
++      <IcFileTyped tintKey={tint} size={16} />
++    </span>
++  );
++}
++
++/// 懒缩略格:视口(rootMargin 120px)未及前只落类型淡染占位(零 IPC),
++/// 交会后换 ThumbTile(模块缓存去重取图)。展开行长清单(thumbs_n 至 64)
++/// 不再整屏并发取图——叠卡 ≤4 格无需门(EntryCard 注),此处需要。
++function LazyThumbTile({ id, index, name }: { id: string; index: number; name: string }) {
++  const ref = useRef<HTMLSpanElement | null>(null);
++  const [shown, setShown] = useState(false);
++  useEffect(() => {
++    const el = ref.current;
++    if (el == null) return;
++    if (typeof IntersectionObserver === "undefined") {
++      setShown(true); // 观测面缺席:退化为即载(正确性不靠它)
++      return;
++    }
++    const io = new IntersectionObserver(
++      (entries) => {
++        if (entries.some((x) => x.isIntersecting)) {
++          setShown(true);
++          io.disconnect();
++        }
++      },
++      { rootMargin: "120px" },
++    );
++    io.observe(el);
++    return () => io.disconnect();
++  }, []);
++  return (
++    <span ref={ref}>
++      {shown ? <ThumbTile id={id} index={index} name={name} /> : <TintedTile name={name} />}
++    </span>
++  );
++}
++
++/// 文字展开身:getEntry 仅 text_truncated 时发(缓存命中零发),全文
++/// ~200px 内滚块;取数中/失败以小字缀在块下(预览文本始终在场兜底)。
++function TextExpandedBody({ entry }: { entry: WireEntry }) {
++  const { t } = useTranslation();
++  const [full, setFull] = useState<string | null>(() => fullTextCache.get(entry.id) ?? null);
++  const [failed, setFailed] = useState(false);
++  useEffect(() => {
++    if (!entry.text_truncated) return;
++    const cached = fullTextCache.get(entry.id);
++    if (cached != null) {
++      setFull(cached);
++      return;
++    }
++    let live = true;
++    void getEntry(entry.id)
++      .then((r) => {
++        const text = r.text ?? "";
++        fullTextCache.set(entry.id, text);
++        while (fullTextCache.size > FULL_TEXT_CACHE_CAP) {
++          const oldest = fullTextCache.keys().next().value;
++          if (oldest == null || oldest === entry.id) break; // 自卫:不删本条
++          fullTextCache.delete(oldest);
++        }
++        if (live) setFull(text);
++      })
++      .catch(() => {
++        if (live) setFailed(true);
++      });
++    return () => {
++      live = false;
++    };
++  }, [entry.id, entry.text_truncated]);
++  const shown = entry.text_truncated ? full : (entry.text ?? "");
++  const hint =
++    entry.text_truncated && full == null
++      ? failed
++        ? t("cliphist.fullLoadFailed")
++        : t("cliphist.fullLoading")
++      : null;
++  return (
++    <>
++      <pre style={textBlockStyle}>{shown}</pre>
++      {hint != null && <div style={failed ? bodyErrStyle : bodyHintStyle}>{hint}</div>}
++    </>
++  );
++}
++
++/// 文件展开身:元行(entrySubtitle zh 单源:N 个文件 · 大小[ · 已收录比])+
++/// 懒缩略格带(≤thumbs_n)+ 全名单(≤64,daemon 收录帽;~200px 内滚)+
++/// 每名带人读大小。
++function FileExpandedBody({ entry }: { entry: WireEntry }) {
++  const shown = Math.min(entry.thumbs_n, entry.files.length);
++  const tiles: ReactNode[] = [];
++  for (let i = 0; i < shown; i += 1) {
++    tiles.push(
++      <LazyThumbTile key={i} id={entry.id} index={i} name={entry.files[i]?.name ?? ""} />,
++    );
++  }
++  return (
++    <>
++      <div style={metaLineStyle}>{entrySubtitle(entry)}</div>
++      {tiles.length > 0 && <div style={thumbStripStyle}>{tiles}</div>}
++      <div style={nameListStyle}>
++        {entry.files.map((f, i) => (
++          <div key={`${i}:${f.name}`} style={nameRowStyle}>
++            <span style={nameSpanStyle}>{f.name}</span>
++            <span style={nameSizeStyle}>{humanSize(f.size)}</span>
++          </div>
++        ))}
++      </div>
++    </>
++  );
++}
++
++/// 历史行:收起面(kind 角标+一行摘要+设备点名+相对时间+悬停 ✕)/展开面
++/// (sel-deep 身:全文或文件清单+动作行)。展开单行互斥由父级 expandedId
++/// 保证;头行点击翻展开,身区无点击面(按钮直发,不翻)。
++function HistoryRow({
++  entry,
++  now,
++  deviceName,
++  dotColor,
++  expanded,
++  hovered,
++  busy,
++  onToggle,
++  onHover,
++  onDelete,
++  onConfirm,
++}: {
++  entry: WireEntry;
++  /// 相对时间基准(页面装载/刷新时刻;CurrentPage 同款,不逐帧抖)。
++  now: number;
++  deviceName: string;
++  dotColor: string;
++  expanded: boolean;
++  hovered: boolean;
++  /// 任一动作(删除/确定)在途:本行按钮全禁(单槽,展开唯一故够用)。
++  busy: boolean;
++  onToggle: (id: string) => void;
++  onHover: (id: string | null) => void;
++  onDelete: (id: string) => void;
++  onConfirm: (id: string) => void;
++}) {
++  const { t } = useTranslation();
++  const snippet =
++    entry.kind === "text"
++      ? (entry.text ?? "")
++      : (() => {
++          const names = entry.files
++            .slice(0, NAME_PREVIEW)
++            .map((f) => f.name)
++            .join("、");
++          const more = entry.files.length > NAME_PREVIEW || entry.truncated_total != null;
++          return `${entry.files.length} 个文件 · ${names}${more ? "…" : ""}`;
++        })();
++  const onKey = (e: ReactKeyboardEvent<HTMLDivElement>): void => {
++    if (e.key === "Enter" || e.key === " ") {
++      e.preventDefault();
++      onToggle(entry.id);
++    }
++  };
++  return (
++    <div>
++      <div
++        style={expanded ? rowHeadOpenStyle : hovered ? rowHeadHoverStyle : rowHeadStyle}
++        role="button"
++        tabIndex={0}
++        aria-expanded={expanded}
++        onClick={() => onToggle(entry.id)}
++        onKeyDown={onKey}
++        onMouseEnter={() => onHover(entry.id)}
++        onMouseLeave={() => onHover(null)}
++      >
++        <RowKindIcon entry={entry} />
++        <span style={snippetStyle}>{snippet}</span>
++        <span style={{ ...rowDotStyle, background: dotColor }} aria-hidden="true" />
++        <span style={rowDeviceStyle}>{deviceName}</span>
++        <span style={rowTimeStyle}>{relTime(entry.last_copied_ms, now)}</span>
++        <button
++          type="button"
++          style={{
++            ...rowXBaseStyle,
++            opacity: hovered && !expanded ? 1 : 0,
++            pointerEvents: hovered && !expanded ? "auto" : "none",
++          }}
++          disabled={busy}
++          aria-label={t("cliphist.delete")}
++          title={t("cliphist.delete")}
++          onClick={(e) => {
++            e.stopPropagation(); // ✕ 直删,不翻展开
++            onDelete(entry.id);
++          }}
++        >
++          <IcX size={13} />
++        </button>
++      </div>
++      {expanded && (
++        <div style={rowBodyStyle}>
++          <div style={metaLineStyle}>{entrySubtitle(entry)}</div>
++          {entry.kind === "text" ? <TextExpandedBody entry={entry} /> : <FileExpandedBody entry={entry} />}
++          <div style={actionRowStyle}>
++            <button
++              type="button"
++              style={busy ? btnBusyStyle(deleteBtnStyle) : deleteBtnStyle}
++              disabled={busy}
++              onClick={() => onDelete(entry.id)}
++            >
++              {t("cliphist.delete")}
++            </button>
++            <button
++              type="button"
++              style={busy ? btnBusyStyle(confirmBtnStyle) : confirmBtnStyle}
++              disabled={busy}
++              onClick={() => onConfirm(entry.id)}
++            >
++              {t("cliphist.confirm")}
++            </button>
++          </div>
++        </div>
++      )}
++    </div>
++  );
++}
++
++// ---------- 主件 ----------
++
++export default function HistoryPage({ refreshKey = 0 }: { refreshKey?: number }) {
++  const { t } = useTranslation();
++  /// 原始 entries(daemon history 投影,降序;null=首拉中)→ kind 片客户端
++  /// 过滤 → 按天分组。total=daemon 过滤后计数(q 面,kind 片不作用)。
++  const [entries, setEntries] = useState<WireEntry[] | null>(null);
++  const [total, setTotal] = useState(0);
++  const [loadFailed, setLoadFailed] = useState(false);
++  const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
++  const [now, setNow] = useState(() => Date.now());
++  const [chip, setChip] = useState<ClipFilter>("all");
++  const [qInput, setQInput] = useState("");
++  const [q, setQ] = useState("");
++  const [expandedId, setExpandedId] = useState<string | null>(null);
++  /// 行悬停态(✕ 显隐;本窗无 App.css,:hover 走 JS 态,见模块注)。
++  const [hoverId, setHoverId] = useState<string | null>(null);
++  const [busyId, setBusyId] = useState<string | null>(null);
++  const [fetching, setFetching] = useState(false);
++  const [exhausted, setExhausted] = useState(false);
++  const [toast, setToast] = useState<string | null>(null);
++  const [errLine, setErrLine] = useState<string | null>(null);
++
++  /// 续载/重拉互斥闸(同步布尔,滚动连发事件不重复发请求)。
++  const busyRef = useRef(false);
++  /// 过期回应闸(单调序号:q 变化重拉在场时,旧 q 续载/重拉的回应丢弃)。
++  const seqRef = useRef(0);
++  /// 首拉判位:失败时无旧数据才落错误面,复拉失败保旧(CurrentPage 同款)。
++  const loadedRef = useRef(false);
++  /// 回顶判据:上次装载的 q(refreshKey/确 定重拉同 q 不回顶)。
++  const lastQRef = useRef<string | null>(null);
++  const listRef = useRef<HTMLDivElement | null>(null);
++
++  /// kind 片客户端过滤(q 恒传 "",理由见模块注钉面)。
++  const visible = useMemo(
++    () => (entries != null ? filterEntries(entries, chip, "") : null),
++    [entries, chip],
++  );
++  const groups = useMemo(
++    () => (visible != null ? groupByDay(visible, now) : null),
++    [visible, now],
++  );
++
++  /// 设备名/点色投影(devices 快照失败 → null,行面回退 id/中性点;
++  /// CurrentPage badgeOf 同款)。
++  const nameById = useMemo(() => {
++    const m = new Map<string, string>();
++    for (const d of devices ?? []) m.set(d.device_id, d.name ?? d.device_id);
++    return m;
++  }, [devices]);
++  const colorById = useMemo(
++    () => (devices != null ? deviceColorMap(devices) : new Map<string, string>()),
++    [devices],
++  );
++
++  /// 整单重拉(offset 0):q 经闭包进请求;回应按 seq 判新,q 变更的装载
++  /// 完成后回顶一次(refreshKey/确 定同 q 不回顶)。
++  const reload = useCallback(async () => {
++    const my = ++seqRef.current;
++    busyRef.current = true;
++    setFetching(true);
++    try {
++      const [page, devs] = await Promise.all([
++        listClipboard("history", "all", q, 0, CLIP_LIST_DEFAULT_LIMIT),
++        daemonDevices().catch(() => null),
++      ]);
++      if (my !== seqRef.current) return; // 过期回应丢弃
++      setDevices(devs?.devices ?? null);
++      setEntries(page.entries);
++      setTotal(page.total);
++      setNow(Date.now());
++      setExhausted(false);
++      setLoadFailed(false);
++      loadedRef.current = true;
++      const resetScroll = lastQRef.current !== q;
++      lastQRef.current = q;
++      if (resetScroll) listRef.current?.scrollTo({ top: 0 });
++    } catch {
++      if (!loadedRef.current) setLoadFailed(true);
++    } finally {
++      if (my === seqRef.current) {
++        busyRef.current = false;
++        setFetching(false);
++      }
++    }
++  }, [q]);
++
++  /// 滚动续载(offset=已载数):id 去重追加(daemon 只支持 offset 语义,
++  /// 列表中途有插入时窗口重叠,去重防重复行;欠账由下一轮/整拉自愈);
++  /// 零增量置 exhausted 闸(自动续载防死循环;手动滚动仍可重试)。
++  const loadMore = useCallback(async () => {
++    if (busyRef.current || entries == null || entries.length >= total) return;
++    const my = ++seqRef.current;
++    busyRef.current = true;
++    setFetching(true);
++    try {
++      const page = await listClipboard(
++        "history",
++        "all",
++        q,
++        entries.length,
++        CLIP_LIST_DEFAULT_LIMIT,
++      );
++      if (my !== seqRef.current) return; // 过期回应丢弃
++      const seen = new Set(entries.map((e) => e.id));
++      const fresh = page.entries.filter((e) => !seen.has(e.id));
++      setEntries([...entries, ...fresh]);
++      setTotal(page.total);
++      if (fresh.length === 0) setExhausted(true);
++    } catch {
++      // 续载失败静默:已载面不动,再滚到底可重试
++    } finally {
++      if (my === seqRef.current) {
++        busyRef.current = false;
++        setFetching(false);
++      }
++    }
++  }, [entries, total, q]);
++
++  useEffect(() => {
++    void reload();
++  }, [reload, refreshKey]);
++
++  /// 搜索去抖(尾沿 300ms):停键才落 effective q → reload 依 q 身份重拉。
++  useEffect(() => {
++    const h = window.setTimeout(() => setQ(qInput), SEARCH_DEBOUNCE_MS);
++    return () => window.clearTimeout(h);
++  }, [qInput]);
++
++  /// 自动续载(钉面补丁):过滤后无可见行而 loaded<total 时接续拉页,直到
++  /// 见命中或耗尽——否则 kind 片把首屏滤空后滚动面无从触发,死局。
++  useEffect(() => {
++    if (entries == null || fetching || exhausted) return;
++    if (visible != null && visible.length > 0) return; // 有可见行:交滚动续载
++    if (entries.length >= total) return;
++    void loadMore();
++  }, [entries, total, visible, fetching, exhausted, loadMore]);
++
++  /// toast / 内联错误自清(单槽后到换前,当前页同款)。
++  useEffect(() => {
++    if (toast == null) return;
++    const h = window.setTimeout(() => setToast(null), TOAST_TTL_MS);
++    return () => window.clearTimeout(h);
++  }, [toast]);
++  useEffect(() => {
++    if (errLine == null) return;
++    const h = window.setTimeout(() => setErrLine(null), ERR_TTL_MS);
++    return () => window.clearTimeout(h);
++  }, [errLine]);
++
++  const onScroll = (): void => {
++    const el = listRef.current;
++    if (el == null) return;
++    if (el.scrollTop + el.clientHeight >= el.scrollHeight - LOAD_MORE_MARGIN) {
++      void loadMore();
++    }
++  };
++
++  const onToggle = useCallback((id: string): void => {
++    setExpandedId((cur) => (cur === id ? null : id));
++  }, []);
++  const onHover = useCallback((id: string | null): void => {
++    setHoverId(id);
++  }, []);
++
++  /// 删除(一键,无确认框):本地摘行 + total-1;展开行被删则收起。
++  const onDelete = (id: string): void => {
++    if (busyId != null) return;
++    setBusyId(id);
++    void deleteEntry(id)
++      .then(() => {
++        setEntries((prev) => prev?.filter((e) => e.id !== id) ?? null);
++        setTotal((n) => Math.max(0, n - 1));
++        setExpandedId((cur) => (cur === id ? null : cur));
++      })
++      .catch(() => setErrLine(t("cliphist.deleteFailed")))
++      .finally(() => setBusyId(null));
++  };
++
++  /// 确 定(置顶,当前页同语义):成功 toast + 整单重拉(条目已翻新到
++  /// 顶)+收起展开+回顶;败→底缝内联错误行。
++  const onConfirm = (id: string): void => {
++    if (busyId != null) return;
++    setBusyId(id);
++    void confirmEntry(id)
++      .then(() => {
++        setToast(t("cliphist.confirmed"));
++        return reload();
++      })
++      .then(() => {
++        setExpandedId(null);
++        listRef.current?.scrollTo({ top: 0 });
++      })
++      .catch(() => setErrLine(t("cliphist.confirmFailed")))
++      .finally(() => setBusyId(null));
++  };
++
++  // ---- 工具条(chips + 搜索;全分态常驻)----
++  const chipLabels: Record<ClipFilter, string> = {
++    all: t("cliphist.filterAll"),
++    text: t("cliphist.filterText"),
++    files: t("cliphist.filterFiles"),
++  };
++  const toolbar = (
++    <div style={toolStyle}>
++      {(["all", "text", "files"] as const).map((f) => (
++        <button
++          key={f}
++          type="button"
++          style={chip === f ? chipActiveStyle : chipBaseStyle}
++          aria-pressed={chip === f}
++          onClick={() => setChip(f)}
++        >
++          {chipLabels[f]}
++        </button>
++      ))}
++      <input
++        style={searchStyle}
++        value={qInput}
++        placeholder={t("cliphist.searchPlaceholder")}
++        aria-label={t("cliphist.searchPlaceholder")}
++        onChange={(e) => setQInput(e.target.value)}
++      />
++    </div>
++  );
++
++  // ---- 分态渲染:首拉错误 / 首拉中 / 过滤后空 ----
++  if (loadFailed) {
++    return (
++      <div style={rootStyle}>
++        {toolbar}
++        <div style={centerStyle}>
++          <div style={mutedTextStyle}>{t("cliphist.loadFailed")}</div>
++          <button type="button" style={retryBtnStyle} onClick={() => void reload()}>
++            {t("common.retry")}
++          </button>
++        </div>
++      </div>
++    );
++  }
++  if (entries == null || groups == null) {
++    return (
++      <div style={rootStyle}>
++        {toolbar}
++        <div style={centerStyle}>
++          <div style={mutedTextStyle}>{t("cliphist.loading")}</div>
++        </div>
++      </div>
++    );
++  }
++  if (visible != null && visible.length === 0) {
++    // 空态分词:史内无条目 vs 过滤/搜索无命中;命中可能在未装载深处时
++    // 自动续载在场(仍显示加载中,见上 effect)。
++    const noneYet = total === 0;
++    const stillHunting = !exhausted && entries.length < total;
++    return (
++      <div style={rootStyle}>
++        {toolbar}
++        <div style={centerStyle}>
++          <div style={emptyStyle}>
++            {noneYet
++              ? t("cliphist.empty")
++              : stillHunting
++                ? t("cliphist.loading")
++                : t("cliphist.noMatch")}
++          </div>
++        </div>
++      </div>
++    );
++  }
++
++  return (
++    <div style={rootStyle}>
++      {toolbar}
++      <div style={scrollStyle} ref={listRef} onScroll={onScroll}>
++        <div style={rowsWrapStyle}>
++          {groups.map((g) => (
++            <div key={g.label}>
++              <div style={dayHeadStyle}>{g.label}</div>
++              {g.entries.map((e) => (
++                <HistoryRow
++                  key={e.id}
++                  entry={e}
++                  now={now}
++                  deviceName={nameById.get(e.last_device) ?? e.last_device}
++                  dotColor={colorById.get(e.last_device) ?? "var(--muted)"}
++                  expanded={expandedId === e.id}
++                  hovered={hoverId === e.id}
++                  busy={busyId != null}
++                  onToggle={onToggle}
++                  onHover={onHover}
++                  onDelete={onDelete}
++                  onConfirm={onConfirm}
++                />
++              ))}
++            </div>
++          ))}
++        </div>
++        {entries.length > 0 &&
++          (errLine != null ? (
++            <div style={footErrStyle} role="alert">
++              {errLine}
++            </div>
++          ) : (
++            <div style={footStyle}>
++              {t("cliphist.loaded", { loaded: entries.length, total })}
++            </div>
++          ))}
++      </div>
++      {toast != null && (
++        <div role="status" style={toastStyle}>
++          {toast}
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/ui/src/i18n/zh.json b/ui/src/i18n/zh.json
+index 5b8d13a..981f297 100644
+--- a/ui/src/i18n/zh.json
++++ b/ui/src/i18n/zh.json
+@@ -70,32 +70,49 @@
+     "loading": "加载中…",
+     "loadFailed": "加载失败",
+     "emptyDir": "空文件夹",
+     "resize": "拖动调整侧栏宽度"
+   },
+   "clipboardwin": {
+     "title": "超级剪切板",
+     "settingsHint": "设置(即将上线)",
+     "close": "关闭",
+     "tabCurrent": "当前",
+-    "tabHistory": "历史",
+-    "placeholder": "内容随下一任务点亮"
++    "tabHistory": "历史"
+   },
+   "clipcur": {
+     "cardHint": "{{count}} 张卡 · 滚轮翻面",
+     "confirm": "确 定",
+     "confirmed": "已置顶",
+     "empty": "在任意应用按 Ctrl+C,或点右上「导入系统剪切板」;开启自动捕获请点 ⚙",
+     "loading": "加载中…",
+     "loadFailed": "加载失败",
+     "confirmFailed": "确定失败"
+   },
++  "cliphist": {
++    "filterAll": "全部",
++    "filterText": "文字",
++    "filterFiles": "文件",
++    "searchPlaceholder": "搜索历史…",
++    "noMatch": "无匹配条目",
++    "empty": "暂无历史条目",
++    "loaded": "已加载 {{loaded}}/{{total}} 条",
++    "delete": "删除",
++    "deleteFailed": "删除失败",
++    "confirm": "确 定",
++    "confirmed": "已置顶",
++    "confirmFailed": "确定失败",
++    "loading": "加载中…",
++    "loadFailed": "加载失败",
++    "fullLoading": "全文加载中…",
++    "fullLoadFailed": "全文加载失败"
++  },
+   "devices": {
+     "column": {
+       "name": "名称",
+       "platform": "平台",
+       "online": "在线"
+     },
+     "self": "本机",
+     "online": "在线",
+     "offline": "离线",
+     "empty": "暂无设备",
+diff --git a/ui/src/lib/clipboardui.test.ts b/ui/src/lib/clipboardui.test.ts
+index a8dba70..79a335a 100644
+--- a/ui/src/lib/clipboardui.test.ts
++++ b/ui/src/lib/clipboardui.test.ts
+@@ -4,20 +4,22 @@
+ /// zh 文案单源于 clipboardui.ts 本文件(filetype.ts 同款裁定);UI 只渲染。
+ /// 设备徽章点色/名不在此钉:色=64 色板 deviceColorMap(favorites.test.ts
+ /// 已逐字节钉),名=devices 快照投影。手法沿 clipkeys.test.ts(纯逻辑
+ /// 直驱)与 clipboardwire.test.ts(钉面纪律)。
+ import { describe, expect, it } from "vitest";
+ 
+ import type { WireEntry } from "./clipboardwire";
+ import {
+   currentCards,
+   entrySubtitle,
++  filterEntries,
++  groupByDay,
+   humanSize,
+   kindText,
+   relTime,
+ } from "./clipboardui";
+ 
+ /// 测试夹具:WireEntry 恒在字段给占位缺省,测试只关心被钉的键。
+ function ent(partial: Partial<WireEntry> & Pick<WireEntry, "id" | "kind">): WireEntry {
+   return {
+     chars: 5,
+     files: [],
+@@ -170,10 +172,114 @@ describe("entrySubtitle(卡面 kind/size 徽章文案,zh 单源)", () => {
+     ).toBe("64 个文件 · 1.0 MB(已收录 64/共 100)");
+   });
+ });
+ 
+ describe("kindText(叠缝小字 kind 词,zh 单源)", () => {
+   it("text→文字 / files→文件", () => {
+     expect(kindText("text")).toBe("文字");
+     expect(kindText("files")).toBe("文件");
+   });
+ });
++
++describe("filterEntries(kind 闸 + q 子串,镜像 daemon clipboard_filter_entries)", () => {
++  const t1 = ent({ id: "t1", kind: "text", text: "Hello World" });
++  const t2 = ent({ id: "t2", kind: "text", text: "会议纪要:周五评审" });
++  const f1 = ent({
++    id: "f1",
++    kind: "files",
++    files: [
++      { name: "Report.PDF", size: 1 },
++      { name: "b.png", size: 2 },
++    ],
++    total_size: 3,
++  });
++  const f2 = ent({ id: "f2", kind: "files", files: [{ name: "会议纪要.txt", size: 5 }], total_size: 5 });
++  const all = [t1, f1, t2, f2];
++
++  it("三态:all 全保序 / text 只文字 / files 只文件;返回新数组不改入参", () => {
++    expect(filterEntries(all, "all", "").map((e) => e.id)).toEqual(["t1", "f1", "t2", "f2"]);
++    expect(filterEntries(all, "text", "").map((e) => e.id)).toEqual(["t1", "t2"]);
++    expect(filterEntries(all, "files", "").map((e) => e.id)).toEqual(["f1", "f2"]);
++    const out = filterEntries(all, "text", "");
++    expect(out).not.toBe(all);
++    expect(all).toHaveLength(4); // 纯函数:入参不动
++  });
++
++  it("q 命中:text 对内容、files 对任一文件名;空白 q 按字面子串(不 trim,daemon 同语义)", () => {
++    expect(filterEntries(all, "all", "hello").map((e) => e.id)).toEqual(["t1"]);
++    expect(filterEntries(all, "all", "纪要").map((e) => e.id)).toEqual(["t2", "f2"]); // 内容+文件名双臂
++    expect(filterEntries(all, "all", "report.pdf").map((e) => e.id)).toEqual(["f1"]);
++    expect(filterEntries(all, "all", "不存在").map((e) => e.id)).toEqual([]);
++    expect(filterEntries(all, "all", " ").map((e) => e.id)).toEqual(["t1"]); // "Hello World" 含字面空格
++  });
++
++  it("大小写不敏感(needle 与被搜面双向下)", () => {
++    expect(filterEntries(all, "all", "HELLO").map((e) => e.id)).toEqual(["t1"]);
++    expect(filterEntries(all, "all", "REPORT").map((e) => e.id)).toEqual(["f1"]);
++  });
++
++  it("双闸取交:kind 闸先行,q 后行", () => {
++    expect(filterEntries(all, "text", "纪要").map((e) => e.id)).toEqual(["t2"]);
++    expect(filterEntries(all, "files", "纪要").map((e) => e.id)).toEqual(["f2"]);
++    expect(filterEntries(all, "files", "hello")).toEqual([]);
++  });
++
++  it("空输入 → 空数组", () => {
++    expect(filterEntries([], "all", "x")).toEqual([]);
++  });
++});
++
++describe("groupByDay(本地日历日分组:今天/昨天/YYYY-MM-DD)", () => {
++  const now = localMs(2026, 12, 5, 12, 0, 0);
++  const eToday = ent({ id: "d1", kind: "text", last_copied_ms: localMs(2026, 12, 5, 9, 30, 0) });
++  const eToday2 = ent({ id: "d2", kind: "text", last_copied_ms: localMs(2026, 12, 5, 8, 0, 0) });
++  const eYest = ent({ id: "d3", kind: "text", last_copied_ms: localMs(2026, 12, 4, 23, 50, 0) });
++  const eOld = ent({ id: "d4", kind: "text", last_copied_ms: localMs(2026, 11, 30, 10, 0, 0) });
++
++  it("三组:今天/昨天/更早;组间日历日倒序(今天在前),乱序入参不影响", () => {
++    const g = groupByDay([eOld, eYest, eToday, eToday2], now);
++    expect(g.map((x) => x.label)).toEqual(["今天", "昨天", "2026-11-30"]);
++    expect(g[0].entries.map((e) => e.id)).toEqual(["d1", "d2"]); // 组内序保持
++    expect(g[1].entries.map((e) => e.id)).toEqual(["d3"]);
++    expect(g[2].entries.map((e) => e.id)).toEqual(["d4"]);
++  });
++
++  it("跨午夜边界:now 刚过午夜,昨日深夜仍归昨天组(now-24h 日历日,relTime 同炉)", () => {
++    const now2 = localMs(2026, 12, 5, 0, 30, 0);
++    const late = ent({ id: "n1", kind: "text", last_copied_ms: localMs(2026, 12, 4, 23, 59, 0) });
++    const early = ent({ id: "n2", kind: "text", last_copied_ms: localMs(2026, 12, 5, 0, 10, 0) });
++    const g = groupByDay([late, early], now2);
++    expect(g.map((x) => x.label)).toEqual(["今天", "昨天"]);
++    expect(g[0].entries.map((e) => e.id)).toEqual(["n2"]);
++    expect(g[1].entries.map((e) => e.id)).toEqual(["n1"]);
++  });
++
++  it("与 relTime 的关系:分组按日历日,relTime 时长档(<24h)不影响归属", () => {
++    // 23:30 复制,次日 09:00 看:relTime 是「9 小时前」,分组仍归昨天
++    const now2 = localMs(2026, 12, 5, 9, 0, 0);
++    const late = ent({ id: "n3", kind: "text", last_copied_ms: localMs(2026, 12, 4, 23, 30, 0) });
++    expect(groupByDay([late], now2).map((x) => x.label)).toEqual(["昨天"]);
++    expect(relTime(late.last_copied_ms, now2)).toBe("9 小时前");
++  });
++
++  it("空组省略:只有两天的条目 → 两组", () => {
++    const g = groupByDay([eOld, eToday], now);
++    expect(g.map((x) => x.label)).toEqual(["今天", "2026-11-30"]);
++  });
++
++  it("空输入 → 空数组;纯函数不改入参", () => {
++    expect(groupByDay([], now)).toEqual([]);
++    const input = [eToday, eYest];
++    groupByDay(input, now);
++    expect(input.map((e) => e.id)).toEqual(["d1", "d3"]);
++  });
++
++  it("同日多条全落同组,组内序保持(不重排)", () => {
++    const a = ent({ id: "z", kind: "text", last_copied_ms: localMs(2026, 12, 4, 8, 0, 0) });
++    const b = ent({ id: "a", kind: "text", last_copied_ms: localMs(2026, 12, 4, 20, 0, 0) });
++    const c = ent({ id: "m", kind: "text", last_copied_ms: localMs(2026, 12, 4, 12, 0, 0) });
++    const g = groupByDay([a, b, c], now); // 故意乱序入参
++    expect(g).toHaveLength(1);
++    expect(g[0].label).toBe("昨天");
++    expect(g[0].entries.map((e) => e.id)).toEqual(["z", "a", "m"]);
++  });
++});
+diff --git a/ui/src/lib/clipboardui.ts b/ui/src/lib/clipboardui.ts
+index ed52796..6ff28a3 100644
+--- a/ui/src/lib/clipboardui.ts
++++ b/ui/src/lib/clipboardui.ts
+@@ -1,17 +1,18 @@
+-/// 剪切板 UI 纯逻辑(V4-2 Task 12):当前页叠卡的全部派生面收口在此,
+-/// UI(CurrentPage/EntryCard)只渲染不派生。zh 文案单源于本文件
++/// 剪切板 UI 纯逻辑(V4-2 Task 12 起库;Task 13 增历史页派生面):
++/// 当前页叠卡 + 历史页过滤/按天分组的全部派生面收口在此,UI(CurrentPage/
++/// EntryCard/HistoryPage)只渲染不派生。zh 文案单源于本文件
+ /// (filetype.ts 同款裁定:纯函数直接出 zh,单测钉死),组件级按钮/提示
+ /// 文案仍走 i18n。设备徽章点色/名不走本文件:点色=产品钦定 64 色板
+ /// (lib/favorites.ts deviceColorMap,spec §13.4),名=devices 快照,
+-/// 由 CurrentPage 装配后下发。
+-import type { WireEntry } from "./clipboardwire";
++/// 由页面装配后下发。
++import type { ClipFilter, WireEntry } from "./clipboardwire";
+ 
+ // ---------- 当前页叠卡投影 ----------
+ 
+ /// 当前页卡片(spec §5):每 `last_device` 取 `last_copied_ms` 最新一条
+ /// =一张卡;整体按该时间降序(最新设备卡在最上)。并列裁决双 tie-break:
+ /// - 同设备并列: id 升序者胜(确定性,不随入参顺序漂);
+ /// - 跨设备整体并列: id 升序稳定次序。
+ /// 零条目设备不出现(投影只看 entries 在场的 last_device)。
+ export function currentCards(entries: WireEntry[]): WireEntry[] {
+   const best = new Map<string, WireEntry>();
+@@ -92,10 +93,88 @@ export function kindText(kind: WireEntry["kind"]): string {
+ /// - 文件: 「N 个文件 · 人读大小」;截断条目(truncated_total 在场)
+ ///   追加「(已收录 X/共 Y)」——X=收录面 files.length,Y=真实总数。
+ export function entrySubtitle(e: WireEntry): string {
+   if (e.kind === "text") return `文字 · ${e.chars} 字`;
+   const base = `${e.files.length} 个文件 · ${humanSize(e.total_size)}`;
+   if (e.truncated_total != null) {
+     return `${base}(已收录 ${e.files.length}/共 ${e.truncated_total})`;
+   }
+   return base;
+ }
++
++// ---------- 历史页派生面(V4-2 Task 13) ----------
++
++/// 历史页过滤(纯函数,镜像 daemon api.rs clipboard_filter_entries 语义,
++/// 单测钉死):filter 选 kind(单选闸);q 不区分大小写子串——文字条目对
++/// text 内容、文件条目对任一文件名(路径不参与,与 daemon 同裁定);空 q
++/// 只过 kind 不过文本;q 不 trim(空白串按字面子串,daemon 同语义)。两闸
++/// 取交(kind 先行,q 后行)。返回过滤后的新数组,入参序保持、入参不动。
++///
++/// **调用方注意(HistoryPage 钉面)**:q 臂只在 q 为空时等价于「不过滤」;
++/// q 非空时应交给 daemon 侧搜(daemon 对**全文**匹配,本函数对 list 页的
++/// 4 KiB 预览匹配——对截断条目重复套 q 会把命中落在预览帽之外的条目错杀),
++/// HistoryPage 故意以 q="" 调用本函数,q 全走 daemon(组件内已注)。
++export function filterEntries(
++  entries: WireEntry[],
++  filter: ClipFilter,
++  q: string,
++): WireEntry[] {
++  const byKind = entries.filter((e) =>
++    filter === "all" ? true : filter === "text" ? e.kind === "text" : e.kind === "files",
++  );
++  if (q === "") return byKind;
++  const needle = q.toLowerCase();
++  return byKind.filter((e) => {
++    if (e.kind === "text") return (e.text ?? "").toLowerCase().includes(needle);
++    return e.files.some((f) => f.name.toLowerCase().includes(needle));
++  });
++}
++
++/// 历史页按天分组(纯函数,单测钉死):本地时区日历日桶。组标签——本地
++/// 日历今天 → 「今天」、日历昨天 → 「昨天」、更早 → 「YYYY-MM-DD」(补零,
++/// 与 relTime 末档同拼装)。**昨天判定与 relTime 昨天 band 同一算形**:
++/// `new Date(now - DAY_MS)` 的日历日(24h 回退取日历分量,非严格本地午夜
++/// 减法)——两处共用同一语义,跨午夜边界行为一致。组序=日历日倒序(最新
++/// 日在前,与 daemon 降序列表同向,乱序入参不漂);空桶不出现;组内条目
++/// 保持入参序(不重排)。
++///
++/// 与 relTime 的分工:relTime 前 3 档(刚刚/分钟/小时)是时长语义,可跨
++/// 日历日(<24h 优先);分组只看日历日——昨日深夜条目次日晨看,relTime
++/// 显示「N 小时前」但归「昨天」组,两者各有其面不互改。
++export function groupByDay(
++  entries: WireEntry[],
++  now: number,
++): { label: string; entries: WireEntry[] }[] {
++  const today = new Date(now);
++  const yesterday = new Date(now - DAY_MS);
++  const dayNum = (d: Date): number =>
++    d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
++  const sameDay = (a: Date, b: Date): boolean =>
++    a.getFullYear() === b.getFullYear() &&
++    a.getMonth() === b.getMonth() &&
++    a.getDate() === b.getDate();
++  const buckets = new Map<string, { key: number; label: string; entries: WireEntry[] }>();
++  for (const e of entries) {
++    const d = new Date(e.last_copied_ms);
++    let label: string;
++    let key: number;
++    if (sameDay(d, today)) {
++      label = "今天";
++      key = dayNum(today);
++    } else if (sameDay(d, yesterday)) {
++      label = "昨天";
++      key = dayNum(yesterday);
++    } else {
++      label = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
++      key = dayNum(d);
++    }
++    let bucket = buckets.get(label);
++    if (bucket == null) {
++      bucket = { key, label, entries: [] };
++      buckets.set(label, bucket);
++    }
++    bucket.entries.push(e);
++  }
++  return [...buckets.values()]
++    .sort((a, b) => b.key - a.key)
++    .map(({ label, entries }) => ({ label, entries }));
++}

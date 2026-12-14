@@ -10,12 +10,17 @@ export default defineConfig(() => ({
 
   // 多页入口(V4-1 T20):主窗 index.html + 独立预览窗 previewer.html
   // (⧉ 弹出,preview_popout 起 WebWindow 载之;单文件纪律对主窗 dist 面
-  // 不变,previewer.html 只多出自身 chunk)。
+  // 不变,previewer.html 只多出自身 chunk)。V4-2 Task 11 增超级剪切板
+  // 独立窗 clipboard.html(open_clipboard_window 起 WebWindow 载之);
+  // R3b 增粘贴传输小窗 transfer.html(open_clipboard_transfer_window 起
+  // WebWindow 载之,daemon 粘贴渲染臂经 --clipboard-transfer 唤起)。
   build: {
     rollupOptions: {
       input: {
         main: "index.html",
         previewer: "previewer.html",
+        clipboard: "clipboard.html",
+        transfer: "transfer.html",
       },
     },
   },

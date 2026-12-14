@@ -1,0 +1,1 @@
+{"id":1,"jsonrpc":"2.0","method":"clipboard.list","params":{"filter":"all","limit":60,"offset":0,"q":"","tab":"current"}}

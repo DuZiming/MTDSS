@@ -734,6 +734,7 @@ impl CtrlPool {
         policy: &mtdss_core::transport::intake::TransferPolicy,
         old_rels: &[String],
         display_name: &str,
+        total_bytes_hint: u64,
     ) -> Result<mtdss_proto::ctrl::OrchestrateResponse, CtrlErr> {
         use mtdss_proto::ctrl::ctrl_request::Body as Req;
         use mtdss_proto::ctrl::ctrl_response::Body as Resp;
@@ -752,6 +753,8 @@ impl CtrlPool {
                 // V3-1 增量:任务代表名下发(发起端建卡算好;空 = 旧端形态,
                 // 对端回退现状)。
                 display_name: display_name.to_string(),
+                // R6g:发起端预扫合计(源端 stat 早已做;0 = 不托——旧端兼容)
+                total_bytes_hint,
             })),
         };
         let resp = self.request(state, device, req).await?;
@@ -1074,15 +1077,25 @@ impl CtrlPool {
             let (ep, conn, relay, mux) = self.dial_session(state, device, true).await?;
             let relay_is_none = relay.is_none();
             let pooled_mux = pool_mux(mux, relay.is_some());
-            if self.warm_insert(device, ep, conn.clone(), relay, pooled_mux) && relay_is_none {
-                // 直连入池 → 本端挂 serve 双职责(spec §3.1(3)「单侧主动即暖
-                // 双方」的另一半):本端池内连接既能发(对端 serve 应答)也能
-                // 收(本端 serve 应答),对端暖池命中后反向浏览免打洞。serve
-                // 为分离任务,随连接关闭自然收尾(对端关/本端驱逐显式 close);
-                // 中继连接不挂(§3.1(5) 短命自灭,对端不池化中继,无反向消费
-                // 面)。serve 模式随入池 mux 位分流([`serve_pooled`]:mux 直连
-                // 标签分派,旧端/中继裸 serve 逐字节不变)。
-                spawn_initiator_serve(conn.clone(), state.clone(), device, pooled_mux);
+            let inserted = self.warm_insert(device, ep, conn.clone(), relay, pooled_mux);
+            if inserted {
+                if relay_is_none {
+                    // 直连入池 → 本端挂 serve 双职责(spec §3.1(3)「单侧主动即暖
+                    // 双方」的另一半):本端池内连接既能发(对端 serve 应答)也能
+                    // 收(本端 serve 应答),对端暖池命中后反向浏览免打洞。serve
+                    // 为分离任务,随连接关闭自然收尾(对端关/本端驱逐显式 close);
+                    // 中继连接不挂(§3.1(5) 短命自灭,对端不池化中继,无反向消费
+                    // 面)。serve 模式随入池 mux 位分流([`serve_pooled`]:mux 直连
+                    // 标签分派,旧端/中继裸 serve 逐字节不变)。连接即对账的挂钩
+                    // 在 [`spawn_initiator_serve`] 缝内。
+                    spawn_initiator_serve(conn.clone(), state.clone(), device, pooled_mux);
+                } else {
+                    // V4-2 T6 连接即对账(中继条目臂):中继连接不挂 serve,
+                    // 发起端的对账挂钩在此兜住中继拓扑(直连臂的挂钩在
+                    // spawn_initiator_serve 缝;单侧对账已双向收敛,被动侧
+                    // 中继臂无池条目、对端经自端连接事件各自驱动)。
+                    crate::clipboard::on_peer_ready(state, device);
+                }
             }
             drop(guard);
             // 发送模式:中继兜底命中 → 裸(连接不入标签模式,对端中继臂裸
@@ -1321,6 +1334,59 @@ impl CtrlPool {
             body: Some(Req::FileReadRange(req)),
         };
         self.preview_streaming(state, device, creq).await
+    }
+
+    /// 剪切板单帧请求主路径(V4-2 T5 e2e 直驱面后端,与 [`Self::request`]
+    /// 同池同缝同语义——digest/push 的发起端往返;生产发起端归 Task 6
+    /// sync,接线前消费面仅测试直驱)。pub(crate) 独立法同
+    /// [`spawn_initiator_serve`] 注:薄包转发,剪发起端 opaque 环。
+    pub(crate) async fn clipboard_request(
+        &self,
+        state: &Arc<DaemonState>,
+        device: &str,
+        req: CtrlRequest,
+    ) -> Result<CtrlResponse, CtrlErr> {
+        self.request(state, device, req).await
+    }
+
+    /// 剪切板 fetch 流式请求主路径(V4-2 T6 sync 的生产消费面):与
+    /// [`Self::preview_read_range`] 同缝同语义(离线预检/池命中/拨号/
+    /// 失败分派全复用 [`Self::preview_streaming`],首帧后即回消费手柄,
+    /// 逐块消费与重组归调用方 sync)。T5 的 e2e 直驱面
+    /// ([`Daemon::clipboard_ctrl_stream`] 经 [`Self::clipboard_streaming`])
+    /// 归并至此薄转发。
+    pub(crate) async fn clipboard_fetch_stream(
+        &self,
+        state: &Arc<DaemonState>,
+        device: &str,
+        req: CtrlRequest,
+    ) -> Result<CtrlStreamOutcome, CtrlErr> {
+        self.preview_streaming(state, device, req).await
+    }
+
+    /// 剪切板流式请求(V4-2 T5 e2e 直驱面后端,fetch 生产面归
+    /// [`Self::clipboard_fetch_stream`]):薄包转发。
+    pub(crate) async fn clipboard_streaming(
+        &self,
+        state: &Arc<DaemonState>,
+        device: &str,
+        req: CtrlRequest,
+    ) -> Result<CtrlStreamOutcome, CtrlErr> {
+        self.clipboard_fetch_stream(state, device, req).await
+    }
+
+    /// 池内活连接的设备清单(V4-2 T6 sync 的 broadcast_mutation 消费面
+    /// 「当前池内在线对端」):条目在池 ∧ 连接活([`conn_alive`])即入列
+    /// ——池条目只含对端(本机请求走短路,永不入池),死条目不滤出等待
+    /// 既有惰性驱逐,仅不进广播目标。
+    pub(crate) fn pooled_online_peers(&self) -> Vec<String> {
+        self.conns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| conn_alive(&p.conn))
+            .map(|(d, _)| d.clone())
+            .collect()
     }
 
     /// [`Self::preview_read_range`] 注)。
@@ -1888,8 +1954,15 @@ fn device_online(state: &DaemonState, device: &str) -> bool {
 /// CtrlPool 方法)→request 自身的 opaque 回指成环(E0391);置模块级后
 /// request 协程内型只含本次调用的实参类型,环剪断。`mux` = 入池 mux 位
 /// (协商 ∧ 直连):serve 分流见 [`serve_pooled`]。
+///
+/// V4-2 T6 连接即对账(发起端钩点):本缝是「本端拨号建立直连并挂 serve」
+/// 的四个收口点(request 新拨/preview 新拨/ensure_warm/验证缝换新)的
+/// 统一挂载面,在此触发该对端的 reconcile(冷却 + 单飞在 sync actor 内
+/// 收口,多钩点并发触发幂等)——预热路径(ensure_warm)是单侧主动的主
+/// 连接源,挂钩在缝内即覆盖,无须逐调用点插桩。
 fn spawn_initiator_serve(conn: quinn::Connection, state: Arc<DaemonState>, device: &str, mux: bool) {
     let device = device.to_string();
+    crate::clipboard::on_peer_ready(&state, &device);
     tokio::spawn(async move {
         serve_pooled(conn, state, &device, mux).await;
     });
@@ -1910,9 +1983,16 @@ async fn serve_pooled(conn: quinn::Connection, state: Arc<DaemonState>, device: 
     } else {
         serve_conn(conn, move |req: CtrlRequest| {
             let st = state.clone();
-            // V4-1 T3 起经流式分发缝(file_read_range → Stream 臂,其余
-            // → Frame 单帧,线上字节与历史逐字节一致)。
-            async move { crate::preview::handle_ctrl_request_reply(st, req).await }
+            // V4-2 T5 起剪切板三臂先落 serve 缝(digest/push 单帧、fetch
+            // 流式——纯本店面,不为预览限流买单),None 落 V4-1 流式缝,
+            // 再落既有单帧分发;非剪切板请求线上字节逐字节不变(mux 臂与
+            // 中继臂同链,三处 serve 面行为一致)。
+            async move {
+                match crate::clipboard::serve::handle_ctrl_request_reply(&st, req.clone()).await {
+                    Some(reply) => reply,
+                    None => crate::preview::handle_ctrl_request_reply(st, req).await,
+                }
+            }
         })
         .await;
     }
@@ -2391,7 +2471,19 @@ async fn respond_session(
                 let st = state.clone();
                 serve_conn(o.conn, move |req: CtrlRequest| {
                     let st = st.clone();
-                    async move { crate::preview::handle_ctrl_request_reply(st, req).await }
+                    // V4-2 T5 起剪切板三臂先落 serve 缝(与裸 serve_pooled/
+                    // mux TAG_CTRL 同链同序——中继线不豁免:剪切板同步随
+                    // 对端拓扑走中继是常态面,漏接即复刻 V4-1 field 修复
+                    // 「第四处 serve 面」的教训),None 落 preview 缝,再落
+                    // 既有单帧分发;裸帧语义不变(发起端对中继恒发裸帧)。
+                    async move {
+                        match crate::clipboard::serve::handle_ctrl_request_reply(&st, req.clone())
+                            .await
+                        {
+                            Some(reply) => reply,
+                            None => crate::preview::handle_ctrl_request_reply(st, req).await,
+                        }
+                    }
                 })
                 .await;
                 return;
@@ -2411,6 +2503,13 @@ async fn respond_session(
                 .ctrl()
                 .warm_insert(&from, ep.clone(), o.conn.clone(), None, mux);
             if inserted {
+                // V4-2 T6 连接即对账(被动侧钩点):accept 入池即触发本端
+                // 对该对端的 reconcile——大 pk 侧从不主动拨(单侧主动由公
+                // 钥序破缺),被动侧的对账由此缝驱动;发起端的挂钩在
+                // spawn_initiator_serve 缝(直连)/request 拨号臂(中继)。
+                // 单侧对账已双向收敛(fetch 全量 + 尾推),双侧触发是幂等
+                // 加速(冷却 + 单飞收口,不双跑)。
+                crate::clipboard::on_peer_ready(&state, &from);
                 serve_pooled(o.conn, state, &from, mux).await;
             } else {
                 let grace = warm_decline_grace();
@@ -2620,6 +2719,10 @@ pub(crate) fn guard_local_paths(
         Req::RenditionOpen(r) if serve_path(&r.path) => Ok(()),
         Req::RenditionOpen(r) => guard.check(Path::new(&r.path)),
         Req::RenditionSegment(_) | Req::RenditionCancel(_) => Ok(()),
+        // 剪切板三组(V4-2,Task 1 落 proto):无本机路径面,授权守卫
+        // 直通;同步语义在 serve 模块收口(T5 接线,serve 双缝链头与直驱
+        // 臂共用)。
+        Req::ClipboardDigest(_) | Req::ClipboardFetch(_) | Req::ClipboardPush(_) => Ok(()),
     }
 }
 
@@ -3018,6 +3121,24 @@ pub(crate) async fn handle_ctrl_request(state: Arc<DaemonState>, req: CtrlReques
         | Some(Req::RenditionCancel(_)) => {
             Err(mtdss_core::fs::FsError::Internal("预览数据面未接线".into()))
         }
+        // 剪切板三组(V4-2 T5 接线):digest/push 单帧臂经 serve 模块直取
+        // 真帧(digest_body/push_body 与 serve 双缝同一真源,行为一致);
+        // fetch 是流式臂(DataChunk 每批一帧),单帧 CtrlResponse 承载不了
+        // 真流——直驱遗留防线 INTERNAL 明示(沿预览组先例:真变体仍列出,
+        // 匹配穷尽性与「未走缝即显形」双保留;真流只走 serve 双缝)。旧端
+        // 收到未知变体走既有「缺 body」臂,互通降级语义同 plan Review#5。
+        Some(Req::ClipboardDigest(_)) => Ok(Resp::ClipboardDigestResp(
+            crate::clipboard::serve::digest_body(&state),
+        )),
+        Some(Req::ClipboardPush(p)) => {
+            match crate::clipboard::serve::push_body(&state, p).await {
+                Ok(r) => Ok(Resp::ClipboardPushResp(r)),
+                Err(msg) => Err(mtdss_core::fs::FsError::Internal(msg)),
+            }
+        }
+        Some(Req::ClipboardFetch(_)) => Err(mtdss_core::fs::FsError::Internal(
+            "剪切板 fetch 为流式臂,仅 serve 双缝回真流(直驱面不承载)".into(),
+        )),
         None => Err(mtdss_core::fs::FsError::Internal("ctrl 请求缺 body".into())),
     };
     match result {
@@ -3773,6 +3894,7 @@ mod tests {
                         policy: None,
                         old_rels: Vec::new(),
                         display_name: String::new(),
+                        total_bytes_hint: 0,
                     },
                 )),
             },
@@ -3826,6 +3948,7 @@ mod tests {
                     policy: None,
                     old_rels: Vec::new(),
                     display_name: display_name.into(),
+                    total_bytes_hint: 0,
                 },
             )),
         };

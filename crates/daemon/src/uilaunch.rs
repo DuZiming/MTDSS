@@ -2,6 +2,9 @@
 //! 与未登录点「登录」共用的唤起入口,及更新收尾的更新窗入口(`--update-
 //! page` 参数;Task 15 处理参数面)。跨平台编译(纯文件查找 + 子进程拉起,
 //! 无平台专属依赖),仅 Windows 消费,非 Windows 构建零负担。
+//! R3 增补:粘贴传输窗口唤起([`open_clipboard_transfer_window`],
+//! `--clipboard-transfer <id>` + `MTDSS_CLIP_TARGET` 环境变量;V4-2
+//! WM_RENDERFORMAT 远端臂,消费面 = clipwin 泵)。
 //!
 //! 更新守卫(Task 12 / D11):唤起入口先查更新进行中标记
 //! ([`launch_allowed`],纯决策面)——安装器即将接管,此时再拉新窗只会
@@ -119,18 +122,66 @@ pub fn open_update_window() {
     spawn_ui(&["--update-page"]);
 }
 
+/// 拉起剪切板页(V4-2 T9:daemon Alt+Shift+V 热键的 WM_HOTKEY 臂):
+/// 同守卫、同发现序,ui 带 `--clipboard-page` 参数(Task 11 落 ui 侧
+/// 参数接收端;现行 ui 构建对该参数惰性——冷启动标记与单实例回调都只
+/// 点名 `--update-page`,带本参数二次启动仅唤起聚焦既有主窗)。
+pub fn open_clipboard_page() {
+    if !launch_allowed(&mtdss_ipc::mtdss_home()) {
+        tracing::warn!("更新进行中,暂不打开剪切板窗口");
+        return;
+    }
+    spawn_ui(&["--clipboard-page"]);
+}
+
+/// 粘贴传输窗口唤起失败哨兵(R3):目标目录三层探测全失败时写入
+/// `MTDSS_CLIP_TARGET` 的定值——窗口据它显「无法确定粘贴目标」即自退
+/// (无选择器退路)。哨兵含 `!` 打头,任何真实绝对路径(盘符/UNC/斜杠
+/// 形态)都不可能与之相等,无歧义。
+pub const CLIP_TARGET_ERROR: &str = "!error";
+
+/// 拉起粘贴传输窗口(V4-2 R3:WM_RENDERFORMAT 远端臂):ui 带
+/// `--clipboard-transfer <entry_id>` 参数;目标目录经 `MTDSS_CLIP_TARGET`
+/// 环境变量携带(目录可含空格/Unicode/引号,不走 argv 面免转义;entry_id
+/// 是 hex,留在 argv 面足够 ASCII 安全)。探测失败(target=None)置
+/// [`CLIP_TARGET_ERROR`] 哨兵。返回是否成功 spawn(false = 守卫拦截 /
+/// ui 缺席 / 拉起失败)——泵臂据 false 跳过 ack 等待直接按唤起失败口径
+/// 收口(不等一个不可能到来的 ack)。
+pub fn open_clipboard_transfer_window(entry_id: &str, target: Option<&std::path::Path>) -> bool {
+    if !launch_allowed(&mtdss_ipc::mtdss_home()) {
+        tracing::warn!("更新进行中,暂不唤起粘贴传输窗口");
+        return false;
+    }
+    let target_val = target
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| CLIP_TARGET_ERROR.to_string());
+    spawn_ui_with_env(
+        &["--clipboard-transfer", entry_id],
+        &[("MTDSS_CLIP_TARGET", target_val.as_str())],
+    )
+}
+
 /// 后台 spawn ui(共用本体):args 原样透传;Windows 加 CREATE_NO_WINDOW
 /// (debug 构建的 ui 是控制台子系统,不加会闪控制台窗;对 release 无害);
 /// 失败仅 warn。
 fn spawn_ui(args: &[&str]) {
+    let _ = spawn_ui_with_env(args, &[]);
+}
+
+/// spawn 共用实现(带环境变量注入面,R3 粘贴传输窗口用):返回是否成功
+/// spawn(找不到 ui / spawn 失败 = false)。
+fn spawn_ui_with_env(args: &[&str], envs: &[(&str, &str)]) -> bool {
     let Some(bin) = find_ui_bin() else {
         tracing::warn!(
             "未找到 ui 可执行文件(MTDSS_UI_BIN 未设置且部署/调试路径均未命中),无法打开主窗口"
         );
-        return;
+        return false;
     };
     let mut cmd = std::process::Command::new(&bin);
     cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -139,7 +190,11 @@ fn spawn_ui(args: &[&str]) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    if let Err(err) = cmd.spawn() {
-        tracing::warn!(%err, bin = %bin.display(), "拉起主窗口失败");
+    match cmd.spawn() {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(%err, bin = %bin.display(), "拉起主窗口失败");
+            false
+        }
     }
 }

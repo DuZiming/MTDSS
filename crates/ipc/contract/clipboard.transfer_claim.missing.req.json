@@ -1,0 +1,1 @@
+{"id":1,"jsonrpc":"2.0","method":"clipboard.transfer_claim","params":{"entry_id":"不存在的 id"}}

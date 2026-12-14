@@ -223,6 +223,19 @@ impl Registry {
             .filter(|e| e.session.account_id == account_id)
             .count()
     }
+
+    /// 按平面判别计数(v2-P2 purpose 字段):「transport」= 传输面会话;
+    /// ctrl 面(兜底 ctrl 连接,含剪切板对账 presence 翻面自拨,R5b 起
+    /// 常驻)不计——测试断言传输面生命周期(轮换释放/重试落暖)时须排除
+    /// 对账连接的常驻会话,否则慢机上时序相撞即假红。
+    pub fn count_for_account_purpose(&self, account_id: &str, purpose: &str) -> usize {
+        self.sessions
+            .values()
+            .filter(|e| {
+                e.session.account_id == account_id && e.session.purpose == purpose
+            })
+            .count()
+    }
 }
 
 impl Default for Registry {

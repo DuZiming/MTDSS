@@ -29,6 +29,21 @@
 //! 不可见——对端根列表只出 visible 条目);`preview_open`/`preview_close`
 //! 为预览回环面(V4-1 T4):文件标识换短时回环句柄 + 127.0.0.1 口凭据
 //! (仅本机 UI 消费;handle 引用计数/60s 空闲兜底回收,见 preview::handles);
+//! `clipboard.*` 为超级剪切板面(V4-2 T7 起七臂,T8 评审裁定加 **get**
+//! 臂;**R1 重裁定**动作拆分):list(双页投影/过滤/分页;**text 预览
+//! 帽**——4 KiB 字节面字符边界切,截断附 `text_truncated:true`)/get
+//! (条目全文 JSON——text 完整无帽,文件条目 files 全列 ≤64;UI 展开行
+//! 经本臂取全文)/thumb(b64)/**copy**(仅写系统剪切板,零 store 变更
+//! 零置顶零同步零事件)/**make_newest**(设为最新:翻 last_* max-wins、
+//! 对端增量推与 event.clipboard_changed;**不写系统剪切板**——写入面
+//! 拆给 copy 臂与 autosync 引擎)/delete(墓碑+广播)/capture_get|set
+//! (自动捕获开关,**默认开**,开关沿命令缝通知 clipwin)/sync_get|set
+//! (R1 新增:自动同步系统剪切板开关,默认关;autosync 引擎边沿触发、
+//! 本地捕获豁免)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
+//! 延迟渲染壳,origin_device=坐标设备)/transfer_claim|transfer_start|
+//! transfer_window_ack(V4-2 R3 粘贴传输窗口面:窗口取条目清单/窗口驱动
+//! 下载直落目标目录[既有 download 作业,任务卡可见]/传输窗口到点应答——
+//! 泵臂渲染的有界等待面);
 //! 未知方法回
 //! -32601。错误码约定:-32602 参数缺失/
 //! 非法;1 业务失败(验证码错误、服务器拒绝、传输失败报告、远端浏览/操作
@@ -165,6 +180,23 @@ impl Dispatcher for ApiDispatcher {
                 "copy" => ctrl_copy(&state, &ctrl, params).await,
                 "preview_open" => preview_open(&state, params).await,
                 "preview_close" => preview_close(&state, params).await,
+                "clipboard.list" => clipboard_list(&state, params).await,
+                "clipboard.get" => clipboard_get(&state, params).await,
+                "clipboard.thumb" => clipboard_thumb(&state, params).await,
+                "clipboard.copy" => clipboard_copy(&state, params).await,
+                "clipboard.make_newest" => clipboard_make_newest(&state, params).await,
+                "clipboard.delete" => clipboard_delete(&state, params).await,
+                "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
+                "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
+                "clipboard.capture_text" => clipboard_capture_text(&state, params).await,
+                "clipboard.sync_get" => Ok(clipboard_sync_get(&state)),
+                "clipboard.sync_set" => clipboard_sync_set(&state, params).await,
+                "clipboard.note_copy" => clipboard_note_copy(&state, params).await,
+                "clipboard.arm_shell" => clipboard_arm_shell(&state, params).await,
+                "clipboard.transfer_claim" => clipboard_transfer_claim(&state, params).await,
+                "clipboard.transfer_start" => clipboard_transfer_start(&state, params).await,
+                "clipboard.transfer_window_ack" => Ok(clipboard_transfer_window_ack(&state, params)),
+                "clipboard.paste_complete" => clipboard_paste_complete(&state, params).await,
                 other => Err(RpcError {
                     code: ERR_METHOD_NOT_FOUND,
                     message: format!("method not found: {other}"),
@@ -1042,6 +1074,14 @@ async fn login_logout(state: &DaemonState) -> Result<Value, RpcError> {
 // ---------- 传输面(send / set_recv_dir) ----------
 
 /// 从 params 取字符串数组字段(逐项必须为字符串)。
+fn need_array<'a>(params: &'a Value, key: &str) -> Result<&'a Vec<Value>, RpcError> {
+    params.get(key).and_then(Value::as_array).ok_or_else(|| RpcError {
+        code: ERR_INVALID_PARAMS,
+        message: format!("参数 {key} 缺失或不是数组"),
+        data: None,
+    })
+}
+
 fn need_str_array(params: &Value, key: &str) -> Result<Vec<String>, RpcError> {
     let items: Option<Vec<String>> = params
         .get(key)
@@ -1132,6 +1172,9 @@ async fn send(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError
             paths.len(),
         ),
         policy: Default::default(),
+        // R6g:遗留 send 无预扫合计(发送前不 stat 全集)——0 不托,清单
+        // 到达后接收端自然填。
+        total_bytes: 0,
     };
     // 遗留 send 无暂停/取消/中继标记面(SendCtl 全空——含 on_relay None,
     // 零行为差;作业化传输走 transfer.start,由 jobs 驱动注入 ctl)
@@ -1349,12 +1392,22 @@ async fn transfer_start(state: &Arc<DaemonState>, params: Value) -> Result<Value
                 overwrite: opt_str_list(&params, "overwrite")?,
             };
             let cut = params.get("cut").and_then(Value::as_bool).unwrap_or(false);
+            // R6f:可选 bytes_total_hint(发起端已知精确总量时携——移动端
+            // 剪切板「保存」按条目/claim 大小表回填):download 起卡 meta
+            // 恒 0(路径发起无尺寸),hint 经 seed_total_floor 托起快照/
+            // 活动帧分母,清单到达后取真值(max 语义不回退)。
+            let total_hint = params.get("bytes_total_hint").and_then(Value::as_u64);
             state
                 .jobs()
                 // old_rels 恒空:重发编排携旧 rel 集的入口只在 jobs::
                 // reinitiate(transfer.reinitiate),transfer.start 是首发面
                 .start_download(state, &device, paths, &dir, policy, cut, &[])
-                .map(|id| json!({ "job_id": id }))
+                .map(|id| {
+                    if let Some(h) = total_hint.filter(|v| *v > 0) {
+                        state.jobs().seed_total_floor(&id, h);
+                    }
+                    json!({ "job_id": id })
+                })
                 .map_err(|m| RpcError {
                     code: ERR_BUSINESS,
                     message: m,
@@ -2091,6 +2144,706 @@ async fn settings_set(state: &DaemonState, params: Value) -> Result<Value, RpcEr
     Ok(json!({}))
 }
 
+// ---------- 剪切板(clipboard.*;V4-2 T7;R1 动作拆分) ----------
+
+use crate::clipboard::autosync::ClipChangeOrigin;
+use crate::clipboard::{emit_changed, write_cmd_for, ClipCmd, ClipEntry, ClipTomb, FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP};
+
+/// list 缺省页长与帽(spec:default 60,cap 200;超出钳到帽不报错)。
+const CLIP_LIST_LIMIT_DEFAULT: u64 = 60;
+const CLIP_LIST_LIMIT_CAP: u64 = 200;
+
+/// list 双页(current = 每 last_device 最新投影;history = 全量过滤面)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipListTab {
+    Current,
+    History,
+}
+
+/// list 类型过滤(history 页;current 页不作用——投影语义,见
+/// [`clipboard_list`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipListFilter {
+    All,
+    Text,
+    Files,
+}
+
+/// list 参数解析(纯函数):tab/filter 枚举字面校验(未知字面 -32602)、
+/// q 字符串、offset/limit 非负整数(负数/浮点/字符串 -32602);缺省
+/// tab=history、filter=all、q=""、offset=0、limit=60(帽 200)。
+fn parse_clip_list_params(
+    params: &Value,
+) -> Result<(ClipListTab, ClipListFilter, String, u64, u64), RpcError> {
+    let invalid = |key: &str, why: &str| RpcError {
+        code: ERR_INVALID_PARAMS,
+        message: format!("缺少或非法参数: {key}({why})"),
+        data: None,
+    };
+    let tab = match params.get("tab") {
+        None | Some(Value::Null) => ClipListTab::History,
+        Some(Value::String(s)) => match s.as_str() {
+            "current" => ClipListTab::Current,
+            "history" => ClipListTab::History,
+            other => return Err(invalid("tab", &format!("current|history 之外: {other}"))),
+        },
+        Some(_) => return Err(invalid("tab", "须为字符串")),
+    };
+    let filter = match params.get("filter") {
+        None | Some(Value::Null) => ClipListFilter::All,
+        Some(Value::String(s)) => match s.as_str() {
+            "all" => ClipListFilter::All,
+            "text" => ClipListFilter::Text,
+            "files" => ClipListFilter::Files,
+            other => return Err(invalid("filter", &format!("all|text|files 之外: {other}"))),
+        },
+        Some(_) => return Err(invalid("filter", "须为字符串")),
+    };
+    let q = match params.get("q") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err(invalid("q", "须为字符串")),
+    };
+    let offset = opt_u64(params, "offset")?.unwrap_or(0);
+    let limit = opt_u64(params, "limit")?
+        .unwrap_or(CLIP_LIST_LIMIT_DEFAULT)
+        .min(CLIP_LIST_LIMIT_CAP);
+    Ok((tab, filter, q, offset, limit))
+}
+
+/// 可选非负整数参数(缺省/Null = None;类型错 -32602)。
+fn opt_u64(params: &Value, key: &str) -> Result<Option<u64>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| RpcError {
+            code: ERR_INVALID_PARAMS,
+            message: format!("缺少或非法参数: {key}"),
+            data: None,
+        }),
+    }
+}
+
+/// 本机时钟(Unix 毫秒;时钟回拨退 0,store 同款口径)。
+fn clipboard_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 条目 JSON 投影(**全文形态**,clipboard.get 臂形态):id/kind/chars/
+/// files[{name,size}]/total_size/origin_device/last_device/last_copied_ms/
+/// thumbs_n 恒在;text 仅文字条目且**完整无帽**(文件条目整键缺省,kind
+/// 已判别);truncated_total 仅截断时(未截断整键缺省,与 dir_entry
+/// children 同 optional 语义)。键序走 serde_json Value 字母序(与
+/// contract golden 同一实现序列化)。
+fn clipboard_entry_json(e: &ClipEntry) -> Value {
+    let mut v = json!({
+        "id": e.id,
+        "kind": if e.is_files { "files" } else if e.is_image { "image" } else { "text" },
+        "chars": e.chars,
+        "files": e
+            .files
+            .iter()
+            .map(|f| json!({
+                "name": f.name,
+                "size": f.size,
+                // R4n 图标统一面(list/claim 同口径):path 供 EntryThumb
+                // 取缩略图,is_dir 由尾分隔符推得(目录行形态)。
+                "path": f.path,
+                "is_dir": f.path.ends_with('/') || f.path.ends_with('\\'),
+            }))
+            .collect::<Vec<_>>(),
+        "total_size": e.total_size,
+        "origin_device": e.origin_device,
+        "last_device": e.last_device,
+        "last_copied_ms": e.last_copied_ms,
+        "thumbs_n": e.thumbs.len(),
+    });
+    if !e.is_files {
+        v["text"] = json!(e.text);
+    }
+    if let Some(t) = e.truncated_total {
+        v["truncated_total"] = json!(t);
+    }
+    v
+}
+
+/// list 页 text 预览帽(4 KiB,**字节面**):超帽在字符边界切(不劈
+/// UTF-8 多字节),截断附 `text_truncated:true`。list 是列表行/卡片预览
+/// 面,巨型文字整段入行既拖 IPC 又拖渲染;展开行的全文经 clipboard.get
+/// 取(控制器裁定,T8)。
+const CLIP_TEXT_PREVIEW_BYTES: usize = 4096;
+
+/// 预览切面:(前缀, 是否截断)。恰帽/帽内原样(false);超帽取前
+/// 4096 字节的字符边界收缩位(true)。
+fn clip_text_preview(text: &str) -> (&str, bool) {
+    if text.len() <= CLIP_TEXT_PREVIEW_BYTES {
+        return (text, false);
+    }
+    let mut cut = CLIP_TEXT_PREVIEW_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (&text[..cut], true)
+}
+
+/// 条目 JSON 投影(list 页形态):全文投影 + text 预览帽(仅文字条目;
+/// 截断附 text_truncated 键,未截断整键缺省——truncated_total 同 optional
+/// 语义)。
+fn clipboard_entry_list_json(e: &ClipEntry) -> Value {
+    let mut v = clipboard_entry_json(e);
+    if !e.is_files {
+        let (preview, cut) = clip_text_preview(&e.text);
+        v["text"] = json!(preview);
+        if cut {
+            v["text_truncated"] = json!(true);
+        }
+    }
+    v
+}
+
+/// current 页投影(纯函数):每 last_device 最新一条——entries() 降序
+/// (平局 id 升序)保序去重,首见即该设备最新(平局取 id 小者,确定性);
+/// 出序即整体降序。
+fn clipboard_project_current(entries: Vec<ClipEntry>) -> Vec<ClipEntry> {
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .filter(|e| seen.insert(e.last_device.clone()))
+        .collect()
+}
+
+/// history 页过滤(纯函数):filter 选 kind;q 不区分大小写子串(文字条
+/// 目对 text 内容,文件条目对任一文件名;路径不参与——UI 搜索按可见面)。
+/// 两闸取交(filter 先行,q 后行)。
+fn clipboard_filter_entries(
+    mut entries: Vec<ClipEntry>,
+    filter: ClipListFilter,
+    q: &str,
+) -> Vec<ClipEntry> {
+    match filter {
+        ClipListFilter::Text => entries.retain(|e| !e.is_files),
+        ClipListFilter::Files => entries.retain(|e| e.is_files),
+        ClipListFilter::All => {}
+    }
+    if !q.is_empty() {
+        let needle = q.to_lowercase();
+        entries.retain(|e| {
+            if e.is_files {
+                e.files.iter().any(|f| f.name.to_lowercase().contains(&needle))
+            } else {
+                e.text.to_lowercase().contains(&needle)
+            }
+        });
+    }
+    entries
+}
+
+/// `clipboard.list {tab?, filter?, q?, offset?, limit?}` → `{entries:[…],
+/// total}`。history 页 = 全量(降序)过 filter/q 再分页,total = 过滤后
+/// 计数;current 页 = 每 last_device 最新投影,**filter/q 不作用**(投影
+/// 语义:卡片是「各设备最新一条」的实况,q 过滤会把设备整卡摘掉而该设
+/// 备旧条目可能命中,误导),total = 卡片数。分页在过滤+排序之后,
+/// offset 越界 = 空窗 total 不减。
+async fn clipboard_list(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let (tab, filter, q, offset, limit) = parse_clip_list_params(&params)?;
+    let entries = state.clipboard().entries();
+    let page_entries = match tab {
+        ClipListTab::Current => clipboard_project_current(entries),
+        ClipListTab::History => clipboard_filter_entries(entries, filter, &q),
+    };
+    let total = page_entries.len();
+    let entries_page: Vec<Value> = page_entries
+        .into_iter()
+        // u64 → usize:64 位目标无损;越界值(理论不可达,参数面已校验
+        // 非负)钳到 usize::MAX = 全跳,语义仍是空窗
+        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+        .take(usize::try_from(limit).unwrap_or(CLIP_LIST_LIMIT_CAP as usize))
+        .map(|e| clipboard_entry_list_json(&e))
+        .collect();
+    Ok(json!({ "entries": entries_page, "total": total }))
+}
+
+/// `clipboard.get {id}` → 条目全文 JSON(text 完整无预览帽;文件条目与
+/// list 同形,files 全列 ≤64)。list 页 text 有 4 KiB 预览帽(UI 展开行
+/// 经本臂取全文,控制器裁定 T8)。未知 id = 业务错(状态相关,非参数错)。
+async fn clipboard_get(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let entry = state
+        .clipboard()
+        .get(&id)
+        .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
+    Ok(clipboard_entry_json(&entry))
+}
+
+/// `clipboard.thumb {id, index}` → `{jpeg_b64}`。index 须落在条目缩略图
+/// 张数内(越界 = 业务错);blob 缺席(退役/悬空引用)= 业务错「缩略图
+/// 缺席」——UI 回退类型图标的判据文案。未知 id 同业务错(状态相关,非
+/// 参数错)。
+async fn clipboard_thumb(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let index = opt_u64(&params, "index")?.ok_or_else(|| RpcError {
+        code: ERR_INVALID_PARAMS,
+        message: "缺少或非法参数: index".into(),
+        data: None,
+    })?;
+    let store = state.clipboard();
+    let entry = store.get(&id).ok_or_else(|| {
+        RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}"))
+    })?;
+    // u64 → usize 一致性(T8 评审携带;32 位目标下巨下标即参数错,不截断)
+    let index =
+        usize::try_from(index).map_err(|_| RpcError::new(ERR_INVALID_PARAMS, "非法参数: index"))?;
+    let r = entry.thumbs.get(index).ok_or_else(|| {
+        RpcError::new(ERR_BUSINESS, format!("缩略图下标越界: {index}"))
+    })?;
+    let bytes = store.thumb_bytes(r).ok_or_else(|| {
+        RpcError::new(ERR_BUSINESS, "缩略图缺席".to_string())
+    })?;
+    use base64::Engine as _;
+    Ok(json!({
+        "jpeg_b64": base64::engine::general_purpose::STANDARD.encode(bytes),
+    }))
+}
+
+/// 本机变更收口四连(V4-2 T7 三连;R1 起加 autosync 收口;store 变更返
+/// 回 true 后调):脏集记账 → 对端增量推(在线对端 clipboard_push)→
+/// IPC 事件广播 → 自动同步引擎入账(`origin` 标来源,引擎按边沿/豁免
+/// 判写;`MakeNewest` 可写,`LocalMutation` 豁免)。无变更不推不发(幂
+/// 等重放静默,serve push 臂同口径)。
+fn clip_notify_changed(state: &Arc<DaemonState>, id: &str, origin: ClipChangeOrigin) {
+    let ids = [id.to_string()];
+    crate::clipboard::sync::note_dirty(state, &ids);
+    crate::clipboard::sync::broadcast_mutation(state);
+    emit_changed(state, &ids);
+    crate::clipboard::autosync::note_store_change(state, origin, &ids);
+}
+
+/// `clipboard.make_newest {id}` → `{ok:true}`(**R1 重命名** = 原
+/// clipboard.confirm;「设为最新」):置顶面 = 翻 last_device(本机;未
+/// 登录 fallback 空串)+推 last_copied_ms 入 store(max-wins 折叠,同文
+/// 同 id 不重复)→ 本机变更四连(含 autosync,`MakeNewest` 来源)。**本
+/// 臂不再写系统剪切板**(R1 拆分:写入面 = clipboard.copy 手动 / autosync
+/// 引擎自动——开关开时本臂翻 newest 即边沿触发自动写)。**事件/增量推
+/// 无条件发**(同毫秒重置顶折叠无变更时也发——置顶动作每次都发生,UI
+/// 刷新面必须到;对端 push 同载荷幂等折叠,冗余无害;delete 臂与此不同
+/// :幂等重删无动作,无变更不发)。
+async fn clipboard_make_newest(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let store = state.clipboard();
+    let mut entry = store
+        .get(&id)
+        .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
+    // R4s 用户钦定:置顶**不翻 last_device**——卡面归属(设备)是内容
+    // 来源的记录,不得随手改;只翻 last_copied_ms(纯换序:叠堆按时刻
+    // 排,分组归属不动;历史旧条置顶=顶替该设备代表位,语义自洽)。
+    entry.last_copied_ms = clipboard_now_ms();
+    store.upsert(&entry);
+    clip_notify_changed(state, &id, ClipChangeOrigin::MakeNewest);
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.copy {id}` → `{ok:true}`(**R1 新增**,「复制」):**仅写
+/// 系统剪切板**(文字 SetText / 文件 SetDeferredFiles 延迟渲染壳,沿
+/// write_cmd_for 同一装配面与 autosync 自动写同缝——防回声自动覆盖),
+/// **零 store 变更、零置顶、零同步、零事件**(列表顺序不动,引擎无变更
+/// 事件可看,copy 永不被自动同步波及)。未知 id = 业务错(状态相关)。
+async fn clipboard_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let store = state.clipboard();
+    let entry = store
+        .get(&id)
+        .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
+    // 位图臂 DIB blob 缺失 → None = 静默跳过(不覆写用户现行板,cmd 注)
+    if let Some(cmd) = write_cmd_for(&store, &entry) {
+        state.clip_cmd_send(cmd);
+    }
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.delete {id}` → `{ok:true}`(墓碑 + 广播 + 清 clip-cache;
+/// store.delete 摘条目/清 blob 与粘贴缓存,条目不在场也录墓碑——压制
+/// 对账回灌,幂等恒 ok)。无变更(同墓碑重放)不推不发。
+async fn clipboard_delete(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let id = need_str(&params, "id")?;
+    let tomb = ClipTomb {
+        id: id.clone(),
+        deleted_ms: clipboard_now_ms(),
+        deleted_by: state.self_device_id().unwrap_or_default(),
+    };
+    if state.clipboard().delete(&tomb) {
+        // LocalMutation 来源:删除驱动的 newest 回退不自动写(autosync
+        // 豁免臂;悄悄改写用户剪切板不成体统),引擎只入账 newest。
+        clip_notify_changed(state, &id, ClipChangeOrigin::LocalMutation);
+    }
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.capture_get {}` → `{enabled}`(settings 权威;**R1 重裁定
+/// 默认开**,无首启提示)。
+fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
+    json!({ "enabled": state.clipboard_capture() })
+}
+
+/// `clipboard.sync_get {}` → `{enabled}`(**R1 新增**;settings 权威,默
+/// 认关)。自动同步 = 历史 newest 变更时自动写系统剪切板(边沿触发、本
+/// 地捕获豁免,语义见 clipboard::autosync)。
+fn clipboard_sync_get(state: &Arc<DaemonState>) -> Value {
+    json!({ "enabled": state.clipboard_sync_to_system() })
+}
+
+/// `clipboard.sync_set {enabled}` → `{ok:true}`(**R1 新增**;落 settings
+/// 持久化)。引擎逐变更读权威值,无通知面(与 capture_set 的 Listen 沿
+/// 不同——自动同步没有挂/摘动作)。
+async fn clipboard_sync_set(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let enabled = need_bool(&params, "enabled")?;
+    state
+        .set_clipboard_sync_to_system(enabled)
+        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("设置自动同步失败: {e:#}")))?;
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.note_copy {device, paths}` → `{ok:true}`(V4-2 T10,in-Synshu
+/// Ctrl+C 的显式记条面;spec §3 的「同时记一条文件条目(显式插入,不走
+/// 捕获)且写延迟渲染壳」——与超级剪切板共用同一条延迟渲染+下载链)。
+/// 本臂也是 e2e 造远端 origin 条目的注入面(不经 Explorer)。
+///
+/// - **origin_device = device(路径坐标系设备,spec §1#10 不可变)**:
+///   paths 是 device 盘上的绝对路径,条目的拉取链永远指回该坐标系;
+/// - 本机源(device == 自己):`build_files_entry`——存在性过滤(缺席/
+///   目录剔除)+ 本机缩略图;剔空(全缺席)→ ERR_BUSINESS;
+/// - 远端源:`remote_thumbs` 尽力拉对端缩略图(离线/源端提不出 = 空表,
+///   合法降级不拦记条)+ 合成文件 meta(size/mtime 恒 0 =「不可得」
+///   proto 口径;拉取坐标以 path 为准,字节面在下载时核对)→ 纯核心
+///   `build_files_entry_with_thumbs`,时刻面由本臂补(核心拆分裁定,
+///   capture.rs 注);
+/// - 入库 + 变更四连(note_dirty→broadcast→emit→autosync,LocalMutation
+///   豁免臂:本臂已显式挂壳,autosync 不重复写)+
+///   `SetDeferredFiles` 挂壳(壳即时可粘:in-Synshu 复制 → Explorer
+///   粘贴转正面,spec §1#4;无 clipwin 在场时命令缓冲/满弃,无害)。
+async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let device = need_str(&params, "device")?;
+    let paths = need_str_array(&params, "paths")?;
+    let store = state.clipboard();
+    let now = clipboard_now_ms();
+    let self_device = state.self_device_id().unwrap_or_default();
+    let pathbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let entry = if device == self_device {
+        crate::clipboard::capture::build_files_entry(&store, &device, &pathbufs, now)
+    } else {
+        // 远端臂同截帽(T10 评审携带):本地 builder 先截 FILES_PER_ENTRY_CAP
+        // 帽再选缩略图;远端臂此前漏截,paths 超帽时全量合成 meta 并全量进
+        // 缩略图拉取扫描。同口径修:截帽先行,缩略图拉取与条目构建同在截后
+        // 面上;截前真实总数以 truncated_total 披露(build_files_entry 包装
+        // 同款——Some 恒 ≥ 帽+1)。
+        let total = pathbufs.len();
+        let capped = &pathbufs[..total.min(FILES_PER_ENTRY_CAP)];
+        let thumbs = crate::clipboard::capture::remote_thumbs(state, &device, capped).await;
+        let files_meta: Vec<crate::clipboard::ClipFile> = capped
+            .iter()
+            .map(|p| crate::clipboard::ClipFile {
+                path: p.to_string_lossy().into_owned(),
+                name: p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                // 远端无 stat 面:恒 0 =「不可得」proto 口径(capture.rs
+                // remote_thumbs 注同源);total_size 随之为 0。
+                size: 0,
+                mtime: 0,
+            })
+            .collect();
+        let mut e =
+            crate::clipboard::capture::build_files_entry_with_thumbs(&store, &device, files_meta, thumbs);
+        // 截断可见面(本地 builder 同款)+ 时刻面归调用方(核心拆分裁定,
+        // capture.rs 注);last_device = 本机
+        // (复制动作发生地,make_newest 臂同口径——origin 保持坐标系设备
+        // 不动,spec §1#10;id 不含 last_*,同集合跨端折叠仍单条,max-wins
+        // 记「谁最近复制」)。
+        e.last_copied_ms = now;
+        e.origin_ms = now;
+        e.last_device = self_device;
+        e.truncated_total = (total > FILES_PER_ENTRY_CAP)
+            .then(|| u32::try_from(total).unwrap_or(u32::MAX));
+        Some(e)
+    };
+    let entry = entry.ok_or_else(|| RpcError {
+        code: ERR_BUSINESS,
+        message: "无可收录文件(路径全部缺席或为目录,或为空表)".to_string(),
+        data: None,
+    })?;
+    let id = entry.id.clone();
+    store.upsert(&entry);
+    // LocalMutation 来源(autosync 豁免臂):本臂已显式 SetDeferredFiles
+    // 挂壳(内容已在系统剪切板),自动同步不重复写。
+    clip_notify_changed(state, &id, ClipChangeOrigin::LocalMutation);
+    state.clip_cmd_send(ClipCmd::SetDeferredFiles { entry_id: id });
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.arm_shell {device, files:[{path,name,size}]}` -> {ok:true}
+/// (R4d:Synshu 内部 Ctrl=C 只挂壳;R4i 载荷 paths → files——远端臂把
+/// 清单存 direct claim 单槽,传输窗口 claim 面要文件名/大小;本机臂
+/// 只用 path。文件数收口同条目面 FILES_PER_ENTRY_CAP)。
+async fn clipboard_arm_shell(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let device = need_str(&params, "device")?;
+    let arr = need_array(&params, "files")?;
+    if arr.is_empty() {
+        return Err(RpcError { code: ERR_INVALID_PARAMS, message: "files 不得为空".into(), data: None });
+    }
+    let total = arr.len();
+    let capped = &arr[..total.min(FILES_PER_ENTRY_CAP)];
+    let mut files: Vec<crate::clipboard::cmd::ClipShellFile> = Vec::with_capacity(capped.len());
+    for (i, v) in capped.iter().enumerate() {
+        let path = v.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if path.is_empty() {
+            return Err(RpcError {
+                code: ERR_INVALID_PARAMS,
+                message: format!("files[{i}].path 不得为空"),
+                data: None,
+            });
+        }
+        let mut name = v.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            name = std::path::Path::new(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        let size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let is_dir = v.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
+        files.push(crate::clipboard::cmd::ClipShellFile { path, name, size, is_dir });
+    }
+    if files.is_empty() {
+        return Err(RpcError { code: ERR_INVALID_PARAMS, message: "files 不得为空".into(), data: None });
+    }
+    state.clip_cmd_send(ClipCmd::ArmShellDirect { device, files });
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.capture_set {enabled}` → `{ok:true}`(落 settings 持久化,
+/// 开关沿命令缝通知 clipwin 挂/摘 WM_CLIPBOARDUPDATE 监听——持久化失败
+/// 即不发,开关与监听不劈叉;托盘「自动接收剪切板内容」同一接线)。
+async fn clipboard_capture_set(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let enabled = need_bool(&params, "enabled")?;
+    state
+        .set_clipboard_capture(enabled)
+        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("设置自动捕获失败: {e:#}")))?;
+    state.clip_cmd_send(ClipCmd::Listen { on: enabled });
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.capture_text {text}` → `{ok:true}`(v4p2m 移动端前台捕获入
+/// 库面,Kotlin 前台捕获经此入引擎库;Task 2 消费):入库装配镜像桌面
+/// capture——`build_text_entry`(id=sha256(text)、chars=UTF-16 码元、
+/// total_size=UTF-8 字节;origin/last 同源 = 捕获设备即本机,时刻 = now;
+/// echo 语义钉死:捕获**不翻归属**,R4s make-newest 同裁定)→ store.upsert
+/// → 变更四连,来源标 `LocalCapture`(WM_CLIPBOARDUPDATE 同标:autosync
+/// 只入账 newest 不回写,豁免臂)。**事件无条件发**(同文重捕同 id 折叠
+/// 可能无变更,捕获动作每次都发生,UI 刷新面必须到——make_newest 臂同
+/// 口径;对端 push 同载荷幂等折叠,冗余无害)。空串 -32602(need_str 允
+/// 许空串是路径面惯例,入库面文字必须非空);超 [`TEXT_CAPTURE_CAP`] 业
+/// 务错——桌面 capture 口径是**拒收不截断**(build_text_entry 超帽 None,
+/// capture.rs 注),恰帽必收。纯 store/通知面,零 windows 依赖,全平台可跑。
+async fn clipboard_capture_text(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let text = need_str(&params, "text")?;
+    if text.is_empty() {
+        return Err(RpcError {
+            code: ERR_INVALID_PARAMS,
+            message: "text 不得为空".into(),
+            data: None,
+        });
+    }
+    let device = state.self_device_id().unwrap_or_default();
+    let entry = crate::clipboard::capture::build_text_entry(&device, &text, clipboard_now_ms())
+        .ok_or_else(|| {
+            RpcError::new(
+                ERR_BUSINESS,
+                format!("文字超出捕获帽: {} > {} 字节", text.len(), TEXT_CAPTURE_CAP),
+            )
+        })?;
+    let id = entry.id.clone();
+    state.clipboard().upsert(&entry);
+    clip_notify_changed(state, &id, ClipChangeOrigin::LocalCapture);
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.transfer_claim {entry_id}` → `{files:[{name,size}…],
+/// total_size, truncated_total?, origin_device, origin_name, thumbs_n}`
+/// (**R3 新增**,粘贴传输窗口的条目清单面):窗口据它渲染文件列表/总量/
+/// 来源名(缩略图另经既有 clipboard.thumb 取)。origin_name = 设备目录的
+/// 显示名(目录缺席回退 origin_device id 原样)。文件条目才有传输面
+/// (文字条目/未知 id = 业务错)。
+async fn clipboard_transfer_claim(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let entry_id = need_str(&params, "entry_id")?;
+    // R4i 双源:先 store 条目,缺席再试 direct claim 单槽(Synshu Ctrl=C
+    // 远端壳——键盘钩子拉窗用的 claim id 走此臂,响应面同形)。
+    if let Some(entry) = state.clipboard().get(&entry_id) {
+        if !entry.is_files {
+            return Err(RpcError::new(
+                ERR_BUSINESS,
+                format!("条目不是文件类型,无粘贴传输面: {entry_id}"),
+            ));
+        }
+        let origin = &entry.origin_device;
+        let mut v = json!({
+            "files": entry
+                .files
+                .iter()
+                .map(|f| json!({
+                    "name": f.name,
+                    "size": f.size,
+                    // R4m 图标统一面:path 供 EntryThumb 取缩略图,is_dir
+                    // 由尾分隔符推得(V3-3 波 4 目录行=尾斜杠零文件清单条目)。
+                    "path": f.path,
+                    "is_dir": f.path.ends_with('/') || f.path.ends_with('\\'),
+                }))
+                .collect::<Vec<_>>(),
+            "total_size": entry.total_size,
+            "origin_device": origin,
+            "origin_name": state.peer_device_name(origin).unwrap_or_else(|| origin.clone()),
+            "thumbs_n": entry.thumbs.len(),
+        });
+        if let Some(t) = entry.truncated_total {
+            v["truncated_total"] = json!(t);
+        }
+        return Ok(v);
+    }
+    if let Some(claim) = state.clip_direct_claim_get(&entry_id) {
+        let total: u64 = claim.files.iter().map(|f| f.size).sum();
+        return Ok(json!({
+            "files": claim
+                .files
+                .iter()
+                .map(|f| json!({ "name": f.name, "size": f.size, "path": f.path, "is_dir": f.is_dir }))
+                .collect::<Vec<_>>(),
+            "total_size": total,
+            "origin_device": claim.device,
+            "origin_name": state
+                .peer_device_name(&claim.device)
+                .unwrap_or_else(|| claim.device.clone()),
+            "thumbs_n": 0,
+        }));
+    }
+    Err(RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}")))
+}
+
+/// `clipboard.transfer_start {entry_id, target_dir, skip?, overwrite?}` →
+/// `{job_id}`(**R3 新增**,粘贴传输窗口的下载驱动面):从条目的
+/// origin_device/文件表建既有 download 作业直落 target_dir(粘贴语义 =
+/// 复制,cut 恒 false;策略 skip/overwrite 冲突收口在窗口面,经
+/// [`policy_from_params`] 同款校验)。作业化传输:错误(源离线/未登录/
+/// dir 非法)在作业面随 transfer.wait 呈现,窗口轮询既有
+/// transfer.list/transfer.wait/transfer.cancel(关窗即取消),本波零新
+/// 进度 RPC。
+async fn clipboard_transfer_start(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let entry_id = need_str(&params, "entry_id")?;
+    let target_dir = need_str(&params, "target_dir")?;
+    let policy = policy_from_params(&params)?;
+    // R4i 双源:store 条目 → direct claim(同 claim 臂取料口径)。
+    let (device, paths) = if let Some(entry) = state.clipboard().get(&entry_id) {
+        if !entry.is_files {
+            return Err(RpcError::new(
+                ERR_BUSINESS,
+                format!("条目不是文件类型,无粘贴传输面: {entry_id}"),
+            ));
+        }
+        (
+            entry.origin_device.clone(),
+            entry.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+        )
+    } else if let Some(claim) = state.clip_direct_claim_get(&entry_id) {
+        (
+            claim.device.clone(),
+            claim.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+        )
+    } else {
+        return Err(RpcError::new(ERR_BUSINESS, format!("条目不存在: {entry_id}")));
+    };
+    // R4k 进度条根修:download 起卡 meta.bytes_total 恒 0(路径发起无尺
+    // 寸)→ 快照/帧分母恒 0 → 条恒空。claim 面的精确总量回填 total_floor
+    // (条目/直接双源各自求和;条目面 truncated_total 不进——截断的
+    // 32MiB 熔断面上显示 100% 封顶比假分母好)。
+    let known_total: u64 = if let Some(entry) = state.clipboard().get(&entry_id) {
+        entry.total_size
+    } else {
+        state
+            .clip_direct_claim_get(&entry_id)
+            .map(|c| c.files.iter().map(|f| f.size).sum())
+            .unwrap_or(0)
+    };
+    match state
+        .jobs()
+        .start_download(state, &device, paths, &target_dir, policy, false, &[])
+    {
+        Ok(job_id) => {
+            if known_total > 0 {
+                state.jobs().seed_total_floor(&job_id, known_total);
+            }
+            Ok(json!({ "job_id": job_id }))
+        }
+        Err(m) => Err(RpcError {
+            code: ERR_BUSINESS,
+            message: m,
+            data: None,
+        }),
+    }
+}
+
+/// `clipboard.paste_complete {target_dir, names:[..]}` → `{ok:true}`
+/// (**R4i 新增**,多次粘贴面的收口):粘贴传输作业完成后,传输窗口把
+/// 落盘文件名表(扣除 skip 裁决)与源 id 交回,daemon 泵臂恰配在场
+/// pending 壳才直写**真实本地 HDROP** 并清壳——此后 Ctrl+V = 原生本地
+/// 粘贴(与 Explorer 内 Ctrl+C 同语义,可重复粘贴);传输期间用户复制
+/// 了别的内容(壳已翻动)则整笔回写跳过,不覆写用户现行剪贴板。写臂
+/// 自带存在性过滤(skip/缺席文件自然落选),全缺仅 warn(壳滞留 = 下次
+/// Ctrl+V 重开窗口重试,可接受降级)。
+async fn clipboard_paste_complete(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let target_dir = need_str(&params, "target_dir")?;
+    let names = need_str_array(&params, "names")?;
+    let id = need_str(&params, "id")?;
+    if names.is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+    let dir = std::path::PathBuf::from(&target_dir);
+    let files: Vec<crate::clipboard::cmd::ClipShellFile> = names
+        .into_iter()
+        .map(|name| crate::clipboard::cmd::ClipShellFile {
+            path: dir.join(&name).to_string_lossy().into_owned(),
+            name,
+            size: 0,
+            is_dir: false,
+        })
+        .collect();
+    // 恰配守卫在泵臂(与壳同线程串行,check+write 原子);此处只透传
+    // expected_id。names 空 = 全 skip,直接 ok(壳留在场=再粘重开窗口)。
+    state.clip_cmd_send(ClipCmd::PasteBack { expected_id: id, files });
+    Ok(json!({ "ok": true }))
+}
+
+/// `clipboard.transfer_window_ack {entry_id}` → `{ok:true}`(**R3 新增**,
+/// 粘贴传输窗口到点应答):恰配在场武装槽的 entry_id 才引爆泵臂的
+/// oneshot(渲染臂的有界等待收口);不配(陈旧窗口迟到 ack)或槽空也
+/// 恒 `{ok:true}`——ack 永不报错,泵臂有自己的超时收口,迟到 ack 无
+/// 额外语义(state::clip_transfer_ack_resolve 注)。
+fn clipboard_transfer_window_ack(state: &Arc<DaemonState>, params: Value) -> Value {
+    if let Ok(entry_id) = need_str(&params, "entry_id") {
+        let matched = state.clip_transfer_ack_resolve(&entry_id);
+        tracing::debug!(id = %entry_id, matched, "传输窗口 ack 应答");
+    }
+    json!({ "ok": true })
+}
+
 // ---------- 更新面(update.*;Task 11,M4 仅 Windows) ----------
 
 /// 非 Windows 垫片:M4 更新仅 Windows,update.* 全臂以类型化错误回绝
@@ -2479,6 +3232,221 @@ mod tests {
         ] {
             let e = parse_settings_patch(&bad).unwrap_err();
             assert_eq!(e.code, ERR_INVALID_PARAMS, "类型错应 -32602: {bad}");
+        }
+    }
+
+    // ---------- 剪切板投影(V4-2 T7;golden 帧同源纯函数) ----------
+
+    /// 文字条目速造(id 随文,store 单测同款)。
+    fn clip_text(text: &str, ts: u64, dev: &str) -> ClipEntry {
+        ClipEntry {
+            id: crate::clipboard::text_entry_id(text),
+            is_files: false,
+            text: text.to_string(),
+            chars: text.chars().count() as u32,
+            origin_device: dev.into(),
+            last_device: dev.into(),
+            last_copied_ms: ts,
+            origin_ms: ts,
+            ..Default::default()
+        }
+    }
+
+    /// 条目 JSON 形状(键面/可选键语义;**全文投影** = clipboard.get 臂
+    /// 形态):文字条目带 text(完整)、无 truncated_total;文件条目带
+    /// truncated_total、text 整键缺省;files 元素恰 {name,size};键名
+    /// snake_case(UI/契约面)。serde_json Value 键序字母序,与 contract
+    /// golden 同一实现序列化。
+    #[test]
+    fn clipboard_entry_json_shapes() {
+        let t = clip_text("契约 Hello", 42, "dev-a");
+        let v = clipboard_entry_json(&t);
+        assert_eq!(
+            v,
+            json!({
+                "id": t.id,
+                "kind": "text",
+                "text": "契约 Hello",
+                "chars": 8,
+                "files": [],
+                "total_size": 0,
+                "origin_device": "dev-a",
+                "last_device": "dev-a",
+                "last_copied_ms": 42,
+                "thumbs_n": 0,
+            }),
+            "文字条目形状(truncated_total 整键缺省): {v}"
+        );
+        let f = ClipEntry {
+            id: "file-id".into(),
+            is_files: true,
+            text: String::new(), // 文件条目无文字
+            chars: 0,
+            files: vec![crate::clipboard::ClipFile {
+                path: "C:\\x\\a.png".into(),
+                name: "a.png".into(),
+                size: 9,
+                mtime: 5,
+            }],
+            thumbs: vec![crate::clipboard::ThumbRef { file: "t.jpg".into() }],
+            total_size: 9,
+            origin_device: "dev-b".into(),
+            last_device: "dev-b".into(),
+            last_copied_ms: 7,
+            origin_ms: 7,
+            truncated_total: Some(7),
+            is_image: false,
+            image_dib: None,
+        };
+        let v = clipboard_entry_json(&f);
+        assert_eq!(
+            v,
+            json!({
+                "id": "file-id",
+                "kind": "files",
+                "chars": 0,
+                "files": [{ "name": "a.png", "size": 9, "path": "C:\\x\\a.png", "is_dir": false }],
+                "total_size": 9,
+                "origin_device": "dev-b",
+                "last_device": "dev-b",
+                "last_copied_ms": 7,
+                "thumbs_n": 1,
+                "truncated_total": 7,
+            }),
+            "文件条目形状(text 整键缺省): {v}"
+        );
+    }
+
+    /// list 预览帽(T8 评审裁定,4 KiB 字节面):短文原样无标记键;恰
+    /// 4096 字节不截;超帽字符边界切 + text_truncated:true(多字节不劈
+    /// ——切点收缩到边界);文件条目整键不受影响;get 投影(全文)不戴帽。
+    #[test]
+    fn clipboard_list_text_preview_cap() {
+        // 短文:list = 全文,无 text_truncated 键
+        let short = clip_text("契约 Hello", 42, "dev-a");
+        let v = clipboard_entry_list_json(&short);
+        assert_eq!(v["text"], json!("契约 Hello"));
+        assert!(v.get("text_truncated").is_none(), "未截断整键缺省");
+        // 恰帽(4096 ASCII 字节):不截
+        let exact = clip_text(&"a".repeat(CLIP_TEXT_PREVIEW_BYTES), 1, "dev-a");
+        let v = clipboard_entry_list_json(&exact);
+        assert_eq!(v["text"].as_str().map(str::len), Some(CLIP_TEXT_PREVIEW_BYTES));
+        assert!(v.get("text_truncated").is_none(), "恰帽不截");
+        // 超帽(4097 ASCII):切 4096 + 标记
+        let over = clip_text(&"a".repeat(CLIP_TEXT_PREVIEW_BYTES + 1), 1, "dev-a");
+        let v = clipboard_entry_list_json(&over);
+        assert_eq!(v["text"].as_str().map(str::len), Some(CLIP_TEXT_PREVIEW_BYTES));
+        assert_eq!(v["text_truncated"], json!(true));
+        // 多字节边界:3 字节汉字排满切点附近——切点必须落在字符边界
+        // (4096 = 1365×3 + 1 → 收缩到 4095 = 恰 1365 个整字)
+        let mb = "\u{6587}".repeat(2000); // 6000 字节
+        let v = clipboard_entry_list_json(&clip_text(&mb, 1, "dev-a"));
+        let preview = v["text"].as_str().unwrap();
+        assert!(preview.len() < CLIP_TEXT_PREVIEW_BYTES, "切点收缩: {}", preview.len());
+        assert_eq!(preview.len() % 3, 0, "整字边界: {}", preview.len());
+        assert_eq!(preview, "\u{6587}".repeat(1365), "4095 字节 = 1365 整字");
+        assert_eq!(v["text_truncated"], json!(true));
+        // get 投影(全文形态)对同条目不截、无标记键
+        let g = clipboard_entry_json(&clip_text(&mb, 1, "dev-a"));
+        assert_eq!(g["text"].as_str().map(str::len), Some(6000));
+        assert!(g.get("text_truncated").is_none());
+        // 文件条目:list 投影不进 text 预览面(text 整键缺省保持)
+        let f = ClipEntry {
+            id: "f".into(),
+            is_files: true,
+            ..clip_text("ignored", 1, "dev-a")
+        };
+        let v = clipboard_entry_list_json(&f);
+        assert!(v.get("text").is_none());
+        assert!(v.get("text_truncated").is_none());
+    }
+
+    /// current 投影:每 last_device 恰一条(最新;输入降序时首见即最新,
+    /// 平局 id 升序取小者),出序整体降序。
+    #[test]
+    fn clipboard_project_current_keeps_latest_per_device() {
+        let entries = vec![
+            clip_text("f", 100, "dev-b"),
+            clip_text("a2", 90, "dev-a"), // dev-a 最新
+            clip_text("a1", 80, "dev-a"), // dev-a 旧(出局)
+            clip_text("b-old", 70, "dev-b"), // dev-b 旧(出局)
+            clip_text("c", 70, "dev-c"),  // 平局时刻在列
+        ];
+        let cards = clipboard_project_current(entries);
+        let ids: Vec<String> = cards.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids.len(), 3, "三设备三卡");
+        assert_eq!(ids[0], crate::clipboard::text_entry_id("f"));
+        assert_eq!(ids[1], crate::clipboard::text_entry_id("a2"), "dev-a 取最新");
+        assert_eq!(ids[2], crate::clipboard::text_entry_id("c"), "dev-c 首见保留");
+    }
+
+    /// history 过滤:filter 双臂;q 子串不区分大小写(文字对内容、文件对
+    /// 文件名,路径不参与);filter+q 取交;空 q 不过。
+    #[test]
+    fn clipboard_filter_matrix() {
+        let mk_files = |name: &str, ts: u64| ClipEntry {
+            id: format!("f-{name}-{ts}"),
+            is_files: true,
+            files: vec![crate::clipboard::ClipFile {
+                path: format!("C:\\deep\\{name}"),
+                name: name.into(),
+                size: 1,
+                mtime: ts as i64,
+            }],
+            last_copied_ms: ts,
+            ..Default::default()
+        };
+        let entries = vec![
+            clip_text("Hello World", 30, "a"),
+            clip_text("契约文本", 20, "b"),
+            mk_files("照片.PNG", 10),
+        ];
+        // filter 双臂
+        let t = clipboard_filter_entries(entries.clone(), ClipListFilter::Text, "");
+        assert_eq!(t.len(), 2);
+        let f = clipboard_filter_entries(entries.clone(), ClipListFilter::Files, "");
+        assert_eq!(f.len(), 1);
+        // q:大写命中小写文本;文件名不区分大小写;路径不参与
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "HELLO");
+        assert_eq!(q.len(), 1);
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "照片.png");
+        assert_eq!(q.len(), 1, "文件名 q 不区分大小写");
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::All, "deep");
+        assert_eq!(q.len(), 0, "路径不参与 q");
+        // filter+q 取交
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::Text, "契约");
+        assert_eq!(q.len(), 1);
+        let q = clipboard_filter_entries(entries.clone(), ClipListFilter::Files, "契约");
+        assert_eq!(q.len(), 0);
+    }
+
+    /// list 参数解析矩阵:缺省面(history/all/空 q/0/60);limit 钳帽 200;
+    /// 非法字面与类型错 -32602。
+    #[test]
+    fn clipboard_list_params_parse_matrix() {
+        let (tab, filter, q, offset, limit) =
+            parse_clip_list_params(&json!({})).unwrap();
+        assert_eq!(tab, ClipListTab::History);
+        assert_eq!(filter, ClipListFilter::All);
+        assert_eq!(q, "");
+        assert_eq!((offset, limit), (0, 60));
+        let (tab, _, _, _, limit) = parse_clip_list_params(&json!({
+            "tab": "current", "filter": "files", "q": "x", "offset": 3, "limit": 500,
+        }))
+        .unwrap();
+        assert_eq!(tab, ClipListTab::Current);
+        assert_eq!(limit, 200, "limit 钳帽(不报错)");
+        for bad in [
+            json!({"tab": "最新"}),
+            json!({"tab": 1}),
+            json!({"filter": "kind"}),
+            json!({"q": 1}),
+            json!({"offset": -1}),
+            json!({"offset": 1.5}),
+            json!({"limit": "60"}),
+        ] {
+            let e = parse_clip_list_params(&bad).unwrap_err();
+            assert_eq!(e.code, ERR_INVALID_PARAMS, "应 -32602: {bad}");
         }
     }
 }

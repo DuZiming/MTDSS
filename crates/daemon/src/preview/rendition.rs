@@ -1018,6 +1018,10 @@ struct SessionState {
     /// 会话代次(远跳重开判重:并发等待者各自携带入窗代次,过半触发时代
     /// 次已翻 = 他请求已重开,勿再 cancel+open)。
     gen: u64,
+    /// 本代次已重开过的目标段(V4-1b flake 迟入者判重:等待环起点晚于
+    /// 首轮重开完成时,其 gen 快照即当前代次,代次闸形同虚设——撞此
+    /// 标记即让面加入等待,勿二次 cancel+open。自愈路径 force 不看它)。
+    reopen_mark: Option<u32>,
     /// init 段缓存代次(== gen 时盘上 vseg0 属当前会话;远跳重开 gen 翻
     /// 转即作废旧 init——重开换管线 = 旧 moov 作废,下次拉取以当前会话
     /// init 覆写缓存件,MAP 面字节恒当前。缓存无删除 API,代次判据替代)。
@@ -1081,6 +1085,7 @@ impl ViewerRendition {
                 origin: 1,
                 pulled: 0,
                 gen: 0,
+                reopen_mark: None,
                 init_gen: u64::MAX, // 本 handle 尚无本会话 init(拉取即覆写)
             }),
             reopen_gate: tokio::sync::Mutex::new(()),
@@ -1284,7 +1289,7 @@ impl ViewerRendition {
                             } else {
                                 (index, None)
                             };
-                            self.reopen_far(target, start_at, gen).await;
+                            self.reopen_far(target, start_at, gen, true).await;
                             gen = self.gen_snapshot();
                             continue; // 换道重取(同 deadline,总界不放宽)
                         }
@@ -1299,7 +1304,7 @@ impl ViewerRendition {
                             && index != 0
                             && now - started >= RENDITION_SEG_REOPEN_AT
                         {
-                            self.reopen_far(index, None, gen).await;
+                            self.reopen_far(index, None, gen, false).await;
                             gen = self.gen_snapshot();
                             reopened = true;
                         }
@@ -1322,12 +1327,25 @@ impl ViewerRendition {
     /// 失败(源端离线/unsupported)= 旧会话已 cancel 的死面,代次照翻封
     /// 闸(其余等待者不再重复 cancel+open;后续段读 NotFound = 503 诚实
     /// 面,V4-1b T2 起该面由调用方 healed 旗收敛为每请求恰一次自愈尝试)。
-    async fn reopen_far(&self, target: u32, start_at_override: Option<u64>, observed_gen: u64) {
+    async fn reopen_far(
+        &self,
+        target: u32,
+        start_at_override: Option<u64>,
+        observed_gen: u64,
+        force: bool,
+    ) {
         let _gate = self.reopen_gate.lock().await;
         {
             let st = self.state.lock().unwrap();
             if st.gen != observed_gen {
                 return; // 并发请求已重开:让面(勿再 cancel+open)
+            }
+            // 迟入等待者判重兜底(V4-1b flake 实锚 [0,20000,20000]):等待环
+            // 起点晚于首轮重开完成时,其 gen 快照即当前代次——代次闸形同
+            // 虚设。撞本代次重开标记 = 已有等待者对本目标重开过,加入等
+            // 待而非二次 cancel+open;死会话自愈(force)不看此闸。
+            if !force && st.reopen_mark == Some(target) {
+                return;
             }
         }
         let (old_sid, segment_ms) = {
@@ -1351,10 +1369,13 @@ impl ViewerRendition {
                 st.origin = target;
                 st.pulled = 0;
                 st.gen += 1;
+                st.reopen_mark = Some(target);
             }
             Err((code, msg)) => {
                 tracing::warn!(%code, %msg, target, "远跳重开失败(源端面),等待按窗尽收口");
-                self.state.lock().unwrap().gen += 1;
+                let mut st = self.state.lock().unwrap();
+                st.gen += 1;
+                st.reopen_mark = Some(target);
             }
         }
     }

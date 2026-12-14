@@ -2771,13 +2771,13 @@ async fn receive_completion_emits_notify_event() {
         .await;
         assert_eq!(
             ev.params["title"].as_str(),
-            Some("Synshu"),
-            "通知标题恒为 Synshu(V3-2 品牌): {:?}",
+            Some("Synshu 传输成功"),
+            "通知标题(R4g 类型化:Synshu 传输成功): {:?}",
             ev.params
         );
         let body = ev.params["body"].as_str().unwrap_or_default().to_string();
         assert!(body.contains(&dir_str), "body 必须含落盘目录: {body}");
-        assert!(body.contains("写入 1 个文件"), "body 必须含数量: {body}");
+        assert!(body.contains("1 个文件已保存"), "body 必须含数量(R4g 文案): {body}");
 
         p.shutdown().await;
     });

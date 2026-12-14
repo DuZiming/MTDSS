@@ -1017,6 +1017,47 @@ pub(crate) async fn wait_relay_dead(
     }
 }
 
+/// 死亡通告宽限查因(跨信道竞速收口,2026-12-11 CI 两连红根修):传输面
+/// (QUIC 数据面)与信令面(Dead 广播)是两条独立信道,无跨信道顺序保证
+/// ——服务端 quota 杀会话时,数据面发送错误(`SendError::Network`)常先于
+/// 信令面 `Dead{sid}` 帧被观察到(负载下尤其如此),发送轮 select 由此归
+/// Network(retryable)=true,终局死因被误分类、空耗一轮重试。调用点在
+/// 传输臂错误返回后作短而有界的补查:步进 try_recv 扫描既存/将达的
+/// `Dead{sid}`(语义镜像 [`wait_relay_dead`]:非本会话事件丢弃,Lagged
+/// warn 后继续;Closed 不再有死亡可感知,停扫)。窗内命中返回死因(调用
+/// 方经 [`relay_dead_err`] 收束——quota/disabled 终局,idle/空仍 Network
+/// 可重试,良性死因不放大);窗尽无 Dead 返回 None(真网络错,调用方把
+/// 原错误原样上报,不另造)。有界是关键:数据面错误常是会话死亡的第一
+/// 可观测症状,但真网络错不能为此拖满整个空闲窗。
+pub(crate) async fn wait_relay_dead_grace(
+    relay_rx: &mut broadcast::Receiver<RelayEvt>,
+    sid: u64,
+    grace: Duration,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        match relay_rx.try_recv() {
+            Ok(RelayEvt::Dead { sid: s, reason }) if s == sid => return Some(reason),
+            Ok(_) => {} // 其他会话死亡/无关推送:不属本会话,丢弃继续扫
+            Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                tracing::warn!(
+                    "中继事件滞后丢 {n} 帧,宽限查因继续(本会话死亡若被丢,由 QUIC 空闲超时兜底)"
+                );
+            }
+            Err(broadcast::error::TryRecvError::Empty) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                // 信令代际更替:不再有死亡可感知,停扫(调用方交还原错误)
+                return None;
+            }
+        }
+    }
+}
+
 /// 死因 → 发送错误:quota/disabled → [`transfer::SendError::Relay`](终局,
 /// 外层 retryable()=false);idle/空及其他未知死因 → Network(可重试
 /// 「中继会话已中断」——空闲回收/旧服务器形态,下一轮重新走直连→失败→
@@ -1053,6 +1094,14 @@ mod tests {
             expires_at: 0,
             purpose: purpose.into(),
             rendezvous: rendezvous.into(),
+        }
+    }
+
+    /// 速构一条死亡通告(sid + 死因透传)。
+    fn dead(sid: u64, reason: &str) -> RelayEvt {
+        RelayEvt::Dead {
+            sid,
+            reason: reason.into(),
         }
     }
 
@@ -1125,6 +1174,47 @@ mod tests {
             panic!("超窗须为可重试 RelayFailed: {r:?}")
         };
         assert!(m.contains("等待中继分配推送超时"), "超窗文案钉死: {m}");
+    }
+
+    /// 宽限查因·缓冲命中:传输臂错误先返回、本会话 Dead 帧已滞留广播缓冲
+    /// (竞速子形态二的数据面后达序,帧先于窗尽落盘)→ 即时命中死因,
+    /// 不空耗满窗。
+    #[tokio::test]
+    async fn wait_relay_dead_grace_hits_buffered_dead() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let _ = tx.send(dead(9, "quota"));
+        let got = wait_relay_dead_grace(&mut rx, 9, Duration::from_millis(250))
+            .await
+            .expect("缓冲中的本会话 Dead 必须命中");
+        assert_eq!(got, "quota");
+    }
+
+    /// 宽限查因·他会话过滤 + 窗尽:非本会话的 Dead/Push 丢弃(镜像
+    /// wait_relay_dead 语义);窗尽无本会话帧 → None(真网络错,调用方
+    /// 原错误上报,不另造)。
+    #[tokio::test]
+    async fn wait_relay_dead_grace_filters_other_sids_and_expires() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let _ = tx.send(dead(1, "quota")); // 他会话死亡:丢弃
+        let _ = tx.send(push("peer", 2, "transport", "")); // 无关推送:丢弃
+        let got = wait_relay_dead_grace(&mut rx, 9, Duration::from_millis(40)).await;
+        assert_eq!(got, None, "窗尽无本会话 Dead 须返回 None");
+    }
+
+    /// 宽限查因·窗内迟到:扫描开始后 Dead 帧才到达(竞速真实形态:数据面
+    /// 错误先被观察到,信令面死因帧随后落盘)→ 窗内命中,不漏。
+    #[tokio::test]
+    async fn wait_relay_dead_grace_catches_late_dead_within_window() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let t = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(dead(7, "disabled"));
+        });
+        let got = wait_relay_dead_grace(&mut rx, 7, Duration::from_millis(250))
+            .await
+            .expect("窗内迟到的本会话 Dead 必须命中");
+        assert_eq!(got, "disabled");
+        t.await.unwrap();
     }
 
     /// V3-7 票②:nonce 生成契约——每握手一份(同进程两次生成必不同),

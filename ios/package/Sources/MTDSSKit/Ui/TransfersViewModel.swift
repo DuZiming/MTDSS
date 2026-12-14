@@ -138,6 +138,16 @@ public enum TransfersFormat {
         return min(max(Double(bytesDone) / Double(bytesTotal), 0), 1)
     }
 
+    /// running 态副题进度词(R3#1 现场修;android TasksReducer
+    /// .runningProgressText 同构):transferring = false(源端准备窗——排队/
+    /// 打洞/扫描/全量 sha256,首字节未达)→「准备中」——直治「进度条不动
+    /// 像死条」观感(determinate 0% 定格期),文案让用户知道在干嘛;true →
+    /// 速率词(现行为)。仅 running 态消费(queued 无速率词/终态各态自有
+    /// 词面);进度条手法维持现状(有分母 0% 也行)。
+    public static func runningProgressText(_ job: TransferJob) -> String {
+        job.transferring ? speedText(job.speedBps) : "准备中"
+    }
+
     /// 速率文案(android speedText 同口径:0 → 「0 B/s」;<1024 整数;
     /// 此后 1024 进制一位小数)。
     public static func speedText(_ bps: Int64) -> String {
@@ -285,6 +295,7 @@ public final class TransfersViewModel: ObservableObject {
                     filesDone: p.filesDone, filesTotal: p.filesTotal,
                     bytesDone: p.bytesDone, bytesTotal: p.bytesTotal,
                     speedBps: p.speedBps, skipped: p.skipped, relay: p.relay,
+                    transferring: p.transferring, // R3#1 相位随帧(首字节到 → true)
                     src: nil, dst: nil, error: p.error,
                 ),
                 at: 0,
@@ -305,6 +316,7 @@ public final class TransfersViewModel: ObservableObject {
             filesDone: p.filesDone, filesTotal: p.filesTotal,
             bytesDone: p.bytesDone, bytesTotal: p.bytesTotal,
             speedBps: p.speedBps, skipped: p.skipped, relay: p.relay,
+            transferring: p.transferring, // R3#1 相位随帧
             src: prev.src, dst: prev.dst, error: p.error,
         )
         return false

@@ -931,8 +931,12 @@ async fn ws_allocate_refused_when_quota_exhausted() {
     expect_error(&mut ws_a, 5, "余量为 0").await;
 }
 
+/// 拒 6(并发计数门)已随用户裁定撤除(2026-12-12):按账号会话数不再
+/// 限制——所限者=设备数/流量配额/每会话限速;会话表由空闲清扫自界。
+/// 原 ws_allocate_refused_when_concurrency_capped 用例退役(所钉行为
+/// 不复存在:8 条在册后再分配应成功,由其余在场用例覆盖插册路径)。
 #[tokio::test]
-async fn ws_allocate_refused_when_concurrency_capped() {
+async fn ws_allocate_succeeds_beyond_legacy_cap_of_eight() {
     let (addr, state) = signaling::spawn_test_server().await;
     let _relay_addr = spawn_relay_on(&state).await;
     let acc = prep_account(&state, "c6@x.y");
@@ -944,19 +948,17 @@ async fn ws_allocate_refused_when_concurrency_capped() {
     hello(&mut ws_b, &jwt_b, &dev_b).await;
     expect_peer_online(&mut ws_a).await;
 
-    // 该账号已有 8 条在册会话(直插注册表,等价已满额的历史分配;上限
-    // 8 = V3-5 Stage B 实机场热修 1f0fc5d,旧值 2 下同账号多设备对互饿)
-    insert_session(&state, 41, &acc, 1024);
-    insert_session(&state, 42, &acc, 1024);
-    insert_session(&state, 43, &acc, 1024);
-    insert_session(&state, 44, &acc, 1024);
-    insert_session(&state, 45, &acc, 1024);
-    insert_session(&state, 46, &acc, 1024);
-    insert_session(&state, 47, &acc, 1024);
-    insert_session(&state, 48, &acc, 1024);
-
+    // 旧并发门(8)已撤:在册 8 条后第 9 笔分配照常成功(裁定倒置钉面)
+    for sid in 41..=48 {
+        insert_session(&state, sid, &acc, 1024);
+    }
     allocate(&mut ws_a, &dev_b).await;
-    expect_error(&mut ws_a, 6, "并发满 8").await;
+    let f = ws_recv(&mut ws_a).await;
+    let got = format!("{f:?}");
+    assert!(
+        matches!(f.frame, Some(ws_server_frame::Frame::RelayAllocated(_))),
+        "并发门已撤:满 8 后应照常分配, got {got}"
+    );
 }
 
 #[tokio::test]

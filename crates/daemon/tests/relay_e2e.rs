@@ -11,7 +11,7 @@ use mtdss_core::identity::DeviceIdentity;
 use mtdss_core::signaling::client::AllocOutcome;
 use mtdss_core::transport::endpoint as ep;
 use mtdss_core::transport::punch::PunchConfig;
-use mtdss_daemon::fallback::{FallbackErr, FallbackRole, RelayPurpose};
+use mtdss_daemon::fallback::{FallbackRole, RelayPurpose};
 use mtdss_daemon::hub::RelayEvt;
 use mtdss_daemon::{Daemon, DaemonOpts};
 use mtdss_ipc::IpcClient;
@@ -783,9 +783,10 @@ async fn quota_kill_terminal() {
         let id = r["job_id"].as_str().expect("job_id 字符串").to_string();
 
         // 等传输已在途(上传卡 bytes_done > 0:兜底已建立、文件数据在流上,
-        // 注杀必落在传输段而非互拨段)
+        // 注杀必落在传输段而非互拨段)。60s 预算:慢跑机上互拨重试(10s/轮)
+        // 会叠吃窗口,30s 曾在 CI 载荷下假红(2026-12-11)。
         {
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let lst = call(&p.ca, "transfer.list", json!({})).await;
                 let done = lst["jobs"]
@@ -859,64 +860,8 @@ async fn refusal_disabled_terminal() {
     run.await.expect("refusal disabled e2e exceeded 120s");
 }
 
-/// 修复轮裁定:分配拒 6(超并发)= 容量瞬态可重试,非终局——与 4/5(裁定
-/// G 只钉「配额耗尽」终局,未开通/停用同理)本质不同:并发槽位由服务端
-/// 120s 空闲回收自愈,下一轮重试即可通过,终局失真。钉:占满账号 8 会话
-/// 并发上限(V3-5 Stage B 实机场热修 1f0fc5d:2→8——旧值下一对设备的
-/// ctrl+传输两用途即占满,同账号其余设备对全数互饿)后下一笔分配兜底 →
-/// FallbackErr::RelayFailed(「中继并发会话已达上限」,send_round 归
-/// Network 可重试),不得误归 RelayDenied 终局。
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refusal_cap_limit_retryable() {
-    let _g = case_gate().await;
-    let run = tokio::time::timeout(Duration::from_secs(120), async {
-        let p = Pair::new("rlycap@x.y").await;
-        // 占满并发上限:直驱分配各持一会话(服务端无释放帧,测试窗口内
-        // 必然在场;同账号上限 8)
-        for i in 1..=8 {
-            match p
-                .daemon_a
-                .relay_allocate(&p.dev_b, RelayPurpose::Transport.as_str(), "")
-                .await
-            {
-                Ok(AllocOutcome::Allocated { .. }) => {}
-                other => panic!("第 {i} 次分配应成功占位: {other:?}"),
-            }
-        }
-        // 第 9 次经兜底编排分配(Initiator + force_relay):拒 6 须映射
-        // RelayFailed(可重试);4/5 终局路径由 refusal_disabled_terminal /
-        // quota_kill_terminal 另钉,此处不重复
-        let me_a = identity_of(p._home_a.path());
-        let pk_b = identity_of(p._home_b.path()).public_key();
-        let ep_a = direct_endpoint(&me_a, &p.dev_b, &pk_b);
-        let mut rx_a = p.daemon_a.relay_events().expect("A 在线必须有中继事件通道");
-        let hole = [black_hole()];
-        match p
-            .daemon_a
-            .connect_with_fallback(
-                &mut rx_a,
-                &me_a,
-                &p.dev_b,
-                &pk_b,
-                &ep_a,
-                &hole,
-                test_punch(Duration::from_secs(3)),
-                FallbackRole::Initiator,
-                RelayPurpose::Transport,
-                "", // 无响应方对侧,nonce 不参与断言
-                true,
-            )
-            .await
-        {
-            Err(FallbackErr::RelayFailed(m)) => {
-                assert_eq!(m, "中继并发会话已达上限", "拒 6 文案钉死: {m}");
-            }
-            other => panic!("拒 6 须映射可重试 RelayFailed,不得终局: {other:?}"),
-        }
-        p.shutdown().await;
-    });
-    run.await.expect("cap-limit refusal e2e exceeded 120s");
-}
+// 拒 6(并发计数门)已随用户裁定撤除(2026-12-12):按账号会话数不再
+// 限制,原 refusal_cap_limit_retryable 用例退役(所钉行为不复存在)。
 
 // ---------- v2-P1c 第二刀:ctrl 两点位兜底 ----------
 
@@ -1210,6 +1155,23 @@ fn registry_count(state: &Arc<AppState>, email: &str) -> usize {
         .count_for_account(&acc)
 }
 
+/// 注册表中本账号**传输面**(purpose="transport")会话数:ctrl 面
+/// (兜底 ctrl 连接,含剪切板对账 presence 翻面自拨,R5b 起可常驻)
+/// 不计——传输面生命周期断言(轮换释放/重试落暖)须排除对账连接,
+/// 否则慢机上对账拨号落兜底的常驻会话使计数 +1 假红(2026-12-11
+/// CI 四败同位实锚)。
+fn registry_count_transport(state: &Arc<AppState>, email: &str) -> usize {
+    let acc = account_id(state, email);
+    state
+        .relay
+        .get()
+        .expect("relay plane assembled")
+        .registry
+        .lock()
+        .unwrap()
+        .count_for_account_purpose(&acc, "transport")
+}
+
 /// 穷尽即切(spec §4.2 主收益面):发起方黑洞直连(预算 8s)+ 预备计时
 /// 默认 3s——计时先到并行分配并推送,响应方(黑洞 1s 快败后进 5s 等推窗)
 /// 即刻收推、先行配对毕;发起方 8s 穷尽 → 预备结果即切(零等待零再分配)。
@@ -1268,7 +1230,7 @@ async fn hedged_exhaust_switches_instantly_within_push_window() {
 /// 场后才起 B 的拨入,接受令牌舞步照旧):胜出必然晚于 3s 预备计时,时序
 /// 由观测驱动非真睡。胜出 → 直连返场(预备会话弃单,从未承载数据);预
 /// 备互拨无人配对,预算内快败 → 预备任务收口显式释放 → 注册表清零;释放
-/// 后 8 槽全量可再分配(未释放则第 8 次必拒 6)。
+/// 后全量可再分配(并发门已撤,注释存史)。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hedged_punch_win_releases_for_reuse() {
     let _g = case_gate().await;
@@ -1335,7 +1297,7 @@ async fn hedged_punch_win_releases_for_reuse() {
             "弃单显式释放(注册表清零)",
         )
         .await;
-        // 配额回收复用:释放后 8 槽全量可再分配(未释放则第 8 次必拒 6)
+        // 配额回收复用:释放后全量可再分配(并发门已撤,注释存史)
         for i in 1..=8 {
             match p
                 .daemon_a
@@ -1388,7 +1350,9 @@ async fn wait_flag(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
     let _g = case_gate().await;
-    let run = tokio::time::timeout(Duration::from_secs(150), async {
+    // 外层总窗 240s:登记/预热三窗已放宽 60s(慢跑机拨号链 10s/轮
+    // 叠吃,30s 窗两度 CI 假红 2026-12-11),极端串联需总窗让位。
+    let run = tokio::time::timeout(Duration::from_secs(240), async {
         let p = Pair::new("rlyrot@x.y").await;
         let pk_a = identity_of(p._home_a.path()).public_key();
         let pk_b = identity_of(p._home_b.path()).public_key();
@@ -1414,7 +1378,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         // 等登录预热落地(warmer 事件去抖 750ms + 回环打洞,晚于 Pair
         // 装配返回;只小 pk 侧预热,恰发送端)
         wait_until(
-            30,
+            60,
             || snd_daemon.ctrl_warm_conn(&rcv_dev).is_some(),
             "登录预热直连条目在场",
         )
@@ -1454,7 +1418,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         // 发送轮登记在场(轮落地即注册;上界覆盖信令+分配+发起方中继互拨
         // 的 ~10s punch 预算全程)
         wait_until(
-            30,
+            60,
             || snd_daemon.punch_relay_round_active(&rcv_dev),
             "发送轮中继登记在场",
         )
@@ -1470,7 +1434,7 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
             // 登记亦在场 → 杀暖连驱动 warmer 重打(1s 退避 → ensure_warm
             // 回环直连成 → 回切;轮在途配速窗 ~30s,裕量充分)
             wait_until(
-                30,
+                60,
                 || rcv_daemon.punch_relay_round_active(&snd_dev),
                 "接收轮中继登记在场",
             )
@@ -1537,7 +1501,9 @@ async fn rotation_switchback_closes_relay_and_retry_lands_warm() {
         assert_eq!(fin["state"].as_str(), Some("done"), "终态: {fin}");
         let landed = target.path().join("回切 全链.bin");
         assert_eq!(std::fs::read(&landed).unwrap(), data, "落盘字节须一致");
-        let live = registry_count(&p._state, "rlyrot@x.y");
+        // 传输面口径:对账(R5b presence 自拨)的 ctrl 面常驻会话不计——
+        // 断言的是传输会话生命周期(轮换支回切释放/载荷支孤儿回收兜底)。
+        let live = registry_count_transport(&p._state, "rlyrot@x.y");
         if rotation_closed {
             assert_eq!(live, 0, "轮换支:轮 1 会话随回切释放,重试轮无新中继会话");
         } else {

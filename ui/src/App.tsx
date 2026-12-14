@@ -182,6 +182,15 @@ import {
 } from "./settings/model";
 import { loadTheme, nextTheme, saveTheme, type ThemeId } from "./lib/theme";
 import {
+  armShell,
+  clipboardPageRequested,
+  onClipboardTransferRequested,
+  openClipboardWindow,
+  openTransferWindow,
+  takeClipboardPageRequest,
+  takeClipboardTransferRequest,
+} from "./lib/clipboardwire";
+import {
   INBOX_SENTINEL,
   approvalRespond,
   clipboardFiles,
@@ -209,7 +218,9 @@ import {
   listenDeviceEvicted,
   listenDevices,
   listenLogin,
-  listenNotify,
+  // listenNotify 不再消费(R4g 撤窗内 toast;事件面保留给移动端)
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  listenNotify as _listenNotify,
   listenOnline,
   listenOpenUpdate,
   listenTransfer,
@@ -794,6 +805,37 @@ export default function App() {
     };
   }, []);
 
+  /// 冷启动 `--clipboard-page` 路由标记(V4-2 Task 11,镜像上款):
+  /// daemon Alt+Shift+V 热键拉起 ui.exe 带参(无既有实例转发)时 Rust
+  /// 侧置位,挂载后拉取消费(取走即清)→ 开剪切板独立窗(单例置前)。
+  useEffect(() => {
+    let stale = false;
+    void takeClipboardPageRequest()
+      .then((req) => {
+        if (req && !stale) void openClipboardWindow().catch(() => {});
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, []);
+
+  /// 冷启动 `--clipboard-transfer <entry_id>` 路由标记(V4-2 R3b,镜像
+  /// 上款,载荷 = entry_id):daemon 粘贴渲染臂拉起 ui.exe 带参(无既有
+  /// 实例转发)时 Rust 侧置位,挂载后拉取消费(取走即清)→ 开粘贴传输
+  /// 小窗(单例置前;目标目录由小窗经 stash 转交自取)。
+  useEffect(() => {
+    let stale = false;
+    void takeClipboardTransferRequest()
+      .then((id) => {
+        if (id != null && !stale) void openTransferWindow(id).catch(() => {});
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, []);
+
   /// 更新页挂载对账(Task 15):拉一次 update.state——UI 启动前已发生、
   /// 无新事件可推的状态翻转(冷启动时 daemon 已检得新版)由此补齐。
   useEffect(() => {
@@ -879,15 +921,23 @@ export default function App() {
       // 传输作业事件(Task 13):reducer 收敛(乱序/重复/终态粘滞全在
       // lib/transfer 收口),卡片与状态栏速率随之渲染。
       listenTransfer((evt) => setJobs((prev) => applyTransferEvents(prev, evt))),
-      // 接收完成通知(Task 13):daemon 已自发 OS 系统通知,此处仅窗内
-      // toast 回显同文案(5s 自隐,队列上限 3)。
-      listenNotify((n) => pushToast({ title: n.title, body: n.body, tone: "info" })),
+      // 接收完成通知(Task 13):**R4g 用户钦定撤窗内 toast**——OS 右下角
+      // 通知已足够,窗内回显冗余。listenNotify 保留(事件面不动,移动端
+      // 仍消费 event.notify 帧),桌面不再弹 toast。
       // 更新状态机事件(Task 15):reducer 收敛(乱序旧帧/终态粘滞/failed
       // 保错全在 lib/update 收口),available 翻转由收口面 toast。
       listenUpdate((frame) => applyUpdateFrame(frame)),
       // 更新页打开路由(Task 15):托盘「检查更新…」拉起 ui.exe
       // --update-page → 单实例回调转发本事件 → 开更新页覆盖层。
       listenOpenUpdate(() => setUpdatePageOpen(true)),
+      // 剪切板窗打开路由(V4-2 Task 11):daemon Alt+Shift+V 热键拉起
+      // ui.exe --clipboard-page → 单实例回调转发本事件 → 开剪切板独立窗
+      // (单例置前;窗已开即聚焦)。
+      clipboardPageRequested(() => void openClipboardWindow().catch(() => {})),
+      // 粘贴传输小窗打开路由(V4-2 R3b;R4j 按源 id 一窗):daemon 键盘
+      // 钩子拉起 ui.exe --clipboard-transfer <id> → 单实例回调转发本事件
+      // → 同 id 聚焦 / 新 id 开新窗(并行,无上限)。
+      onClipboardTransferRequested((id) => void openTransferWindow(id).catch(() => {})),
     ];
     return () => {
       void Promise.all(unlisteners).then((uns) => uns.forEach((u) => u()));
@@ -2007,6 +2057,12 @@ export default function App() {
       const entries = rows.filter((r) => selection.has(r.path));
       if (entries.length === 0) return;
       setClip({ device: cur.device, entries, cut });
+      // R4c:in-Synshu Ctrl=C → 同步记条 + 挂延迟渲染壳(Synshu→Explorer
+      // 粘贴接线,fire-and-forget——内部剪贴板语义不动,失败仅丢壳不拦
+      // 内部粘贴)。
+      // R4i:携 name/size(远端臂存 direct claim,传输窗口 claim 面取料)
+      const files = entries.map((e) => ({ path: e.path, name: e.name, size: e.size, is_dir: e.is_dir }));
+      armShell(cur.device, files).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
     },
     [nav.current, selection, rows],
   );
@@ -2347,6 +2403,9 @@ export default function App() {
         return;
       }
       setClip({ device: groups[0].device, entries: groups[0].entries, cut });
+      // R4c:快捷目录面同接线
+      const ffiles = groups[0].entries.map((e: FsEntry) => ({ path: e.path, name: e.name, size: e.size, is_dir: e.is_dir }));
+      armShell(groups[0].device, ffiles).catch(() => pushToast({ title: t("common.copyFailed") != null ? t("common.copyFailed") : "复制失败", body: "", tone: "error" }));
     },
     [nav.current, pushToast, t],
   );
@@ -3260,6 +3319,7 @@ export default function App() {
         }
         deleteEnabled={toolbarDeleteEnabled}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenClipboard={() => void openClipboardWindow().catch(() => {})}
       />
       <AddressBar
         current={nav.current}

@@ -85,6 +85,7 @@ object TasksReducer {
             speedBps = evt.speedBps,
             skipped = evt.skipped,
             relay = evt.relay,
+            transferring = evt.transferring, // R3#1 相位随帧(首字节到 → true)
             src = prev?.src,
             dst = prev?.dst,
             error = evt.error,
@@ -329,6 +330,17 @@ object TasksReducer {
     fun progressRatio(bytesDone: Long, bytesTotal: Long): Float? =
         if (bytesTotal <= 0) null
         else (bytesDone.toDouble() / bytesTotal).coerceIn(0.0, 1.0).toFloat()
+
+    /**
+     * running 态副题进度词(R3#1 现场修;iOS TransfersFormat
+     * .runningProgressText 同构):transferring = false(源端准备窗——排队/
+     * 打洞/扫描/全量 sha256,首字节未达)→「准备中」——直治「进度条不动
+     * 像死条」观感,文案让用户知道在干嘛;true → 速率词(现行为)。仅
+     * running 态消费(queued 无速率词/终态各态自有词面);进度条手法两端
+     * 维持现状(无分母不定循环、有分母 determinate 0% 皆正确)。
+     */
+    fun runningProgressText(job: TransferJob): String =
+        if (!job.transferring) "准备中" else speedText(job.speedBps)
 
     /** 速率文案(镜像桌面 fmtSpeed:0 → 「0 B/s」;<1024 整数;此后 1024 进制一位小数)。 */
     fun speedText(bps: Long): String {

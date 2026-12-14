@@ -25,7 +25,7 @@ const t = ((key: string) => i18n.t(key)) as (key: string) => string;
 const sectionsOf = (): MenuSection[] => viewMenuSections(t, "list", noop, (fn) => fn);
 
 /// 整栏 props(与 App 下发同形;R5 起 newEnabled/onNewFav 必传;V3-4 §5
-/// 起 deleteEnabled/onOpenSettings 必传)。
+/// 起 deleteEnabled/onOpenSettings 必传;V4-2 R2 起 onOpenClipboard 必传)。
 const baseBar = (newEnabled: boolean): ComponentProps<typeof Toolbar> => ({
   sortState: { key: "name", dir: "asc" },
   onSortState: noop,
@@ -43,6 +43,7 @@ const baseBar = (newEnabled: boolean): ComponentProps<typeof Toolbar> => ({
   onNewFav: noop,
   deleteEnabled: true,
   onOpenSettings: noop,
+  onOpenClipboard: noop,
 });
 
 /// 展开态菜单 SSR(真实 MenuGroup,钉 menuitemradio/aria-checked 标记)。
@@ -174,6 +175,21 @@ describe("Toolbar 设置齿轮与删除门(V3-4 §5)", () => {
     const html = renderToStaticMarkup(createElement(Toolbar, baseBar(true)));
     expect(html).toContain("设置");
     btnByLabel(html, "设置");
+  });
+
+  it("超级剪切板钮在位(V4-2 R2):图标钮在「查看」后,title/aria 同词,点击直发回调", () => {
+    let picked = 0;
+    const html = renderToStaticMarkup(
+      createElement(Toolbar, { ...baseBar(true), onOpenClipboard: () => (picked += 1) }),
+    );
+    const btn = btnByLabel(html, "超级剪切板");
+    expect(btn).toContain('title="超级剪切板"');
+    expect(btn).toContain("<svg"); // icon-only(无文字子面,词面只在 title/aria)
+    // 位次锚:超级剪切板钮在「查看」触发钮之后(操作栏查看右侧)
+    expect(html.indexOf("超级剪切板")).toBeGreaterThan(html.indexOf('aria-label="查看"'));
+    // 直驱渲染层 onClick 面不能在 SSR 验,词面在位即锚;回调经 MenuGroup
+    // 同款 props 透传(App 下发 openClipboardWindow),此处只钉属性面。
+    expect(picked).toBe(0);
   });
 
   it("deleteEnabled=false + opsEnabled=true:删除钮禁用且 title 指路设置(入口显隐)", () => {

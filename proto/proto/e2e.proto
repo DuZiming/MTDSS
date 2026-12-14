@@ -26,7 +26,10 @@ message SignalPayload {
 // 随握手带给响应端——响应端的兜底等推凭「本握手 nonce 精确匹配 ∥ 空」
 // 过滤分配推送,杜绝同对端多握手并存的推送互偷;路由标签非机密、不进
 // 持久面;旧端未知字段忽略 → 解出缺省空串 = 响应端对空不过滤,互通不破)。
-message ConnectRequest { bytes session_id = 1; string target_dir = 2; string job_id = 3; TransferPolicy policy = 4; string display_name = 5; bool warm_reuse = 6; string rendezvous = 7; }
+message ConnectRequest { bytes session_id = 1; string target_dir = 2; string job_id = 3; TransferPolicy policy = 4; string display_name = 5; bool warm_reuse = 6; string rendezvous = 7;
+                            // R6g:源端清单字节合计(接收端匿名卡 seed_total_floor 托进度分母;
+                            // 旧端缺省 0 = 不托,互通不破)
+                            uint64 total_bytes = 8; }
 message TransferPolicy { repeated string skip = 1; repeated string overwrite = 2; }
 // V3-5 Stage B 增量(只增不改号):warm_ok = 接收端同意暖复用的应答;
 // 旧端未知字段忽略 → 解出缺省 false(不复用,照旧新拨),互通不破。

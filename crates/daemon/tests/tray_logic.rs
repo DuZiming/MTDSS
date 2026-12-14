@@ -188,6 +188,24 @@ fn update_install_toggle_checked_follows_set_result() {
     }
 }
 
+/// 通用设置开关切换(V4-2 R1 剪切板双开关的托盘落勾面;与自动安装同
+/// 决策表):成功 = 目标态,失败回读当前权威值——全组合钉死。
+#[test]
+fn setting_toggle_checked_follows_set_result() {
+    for current in [false, true] {
+        for target in [false, true] {
+            for set_ok in [false, true] {
+                let got = mtdss_daemon::tray::setting_toggle_checked(current, target, set_ok);
+                let expect = if set_ok { target } else { current };
+                assert_eq!(
+                    got, expect,
+                    "失配(current={current}, target={target}, ok={set_ok})"
+                );
+            }
+        }
+    }
+}
+
 /// check() 成功返回的状态 JSON → 三分支投影:available+latest →
 /// Available(latest);idle → UpToDate;缺 state / 幂等挡回的中间态 →
 /// UpToDate。Err 分支不经投影(调用方直接落 Failed),不在此测。

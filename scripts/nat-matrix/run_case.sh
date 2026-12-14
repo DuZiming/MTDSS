@@ -86,7 +86,13 @@ cleanup() {
     nm_dump_netns_state
   fi
   bash "$HERE/teardown.sh" >/dev/null 2>&1 || true
-  rm -rf "$CASE_DIR"
+  # rm 竞态容忍(CI 实锚「Directory not empty」:收尾窗内仍有写者刷
+  # CASE_DIR 文件,set -e 下把已通过用例掀翻成 FAIL)。1s 后重试一次,
+  # 仍败放弃(残留归 runner 临时目录,不影响判定)。
+  rm -rf "$CASE_DIR" || {
+    sleep 1
+    rm -rf "$CASE_DIR" || nm_log "CASE_DIR 残留(rm 两试均败,忽略): $CASE_DIR"
+  }
   exit "$rc"
 }
 trap 'cleanup $?' EXIT

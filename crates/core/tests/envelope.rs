@@ -22,6 +22,7 @@ fn roundtrip_all_bodies() {
             policy: None,
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
         SignalBody::ConnectAccept { session_id: vec![1, 2, 3], warm_ok: false },
         SignalBody::Candidates { session_id: vec![1, 2, 3], addrs: vec!["127.0.0.1:9000".into()] },
@@ -52,6 +53,7 @@ fn connect_request_target_fields_roundtrip() {
             }),
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
         // legacy 全空:旧发送端不带字段的线上形态(空串 + 无策略)
         SignalBody::ConnectRequest {
@@ -62,6 +64,7 @@ fn connect_request_target_fields_roundtrip() {
             policy: None,
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
     ];
     for body in bodies {
@@ -91,6 +94,7 @@ fn connect_request_display_name_roundtrip_and_legacy_empty() {
             policy: None,
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
     );
     let opened = open(&sealed, &b, &a.public_key()).unwrap();
@@ -112,6 +116,7 @@ fn connect_request_display_name_roundtrip_and_legacy_empty() {
             policy: None,
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
     );
     let opened = open(&sealed, &b, &a.public_key()).unwrap();
@@ -143,6 +148,7 @@ fn policy_entries_normalized_on_receive_and_hit_engine() {
             }),
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
     );
     let opened = open(&sealed, &b, &a.public_key()).unwrap();
@@ -203,6 +209,7 @@ fn tampered_ciphertext_rejected() {
             policy: None,
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
     );
     let n = sealed.len();
@@ -226,6 +233,7 @@ fn wrong_sender_key_rejected() {
             policy: None,
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
     );
     // 接收方以为发送者是 mallory（公钥不对）→ 验签失败
@@ -248,6 +256,7 @@ fn wrong_recipient_cannot_open() {
             policy: None,
             warm_reuse: false,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
     );
     assert!(matches!(open(&sealed, &c, &a.public_key()), Err(EnvelopeError::Open)));
@@ -308,6 +317,7 @@ fn new_signal_fields_roundtrip_and_legacy_default() {
             policy: None,
             warm_reuse: true,
             rendezvous: String::new(),
+            total_bytes: 0,
         },
     );
     let SignalBody::ConnectRequest {
@@ -318,6 +328,7 @@ fn new_signal_fields_roundtrip_and_legacy_default() {
         policy,
         warm_reuse,
         rendezvous: _,
+        total_bytes: _,
     } = open(&sealed, &b, &a.public_key()).unwrap()
     else {
         panic!("expected ConnectRequest");
@@ -378,6 +389,7 @@ fn new_signal_fields_roundtrip_and_legacy_default() {
                 policy: None,
                 warm_reuse: false,
                 rendezvous: String::new(),
+                total_bytes: 0,
             })),
         },
     );
@@ -459,6 +471,7 @@ fn connect_request_rendezvous_roundtrip_and_legacy_default() {
             policy: None,
             warm_reuse: false,
             rendezvous: "handshake-42".into(),
+            total_bytes: 0,
         },
     );
     let SignalBody::ConnectRequest { rendezvous, .. } =
@@ -497,6 +510,7 @@ fn connect_request_rendezvous_roundtrip_and_legacy_default() {
                 policy: None,
                 warm_reuse: false,
                 rendezvous: String::new(),
+                total_bytes: 0,
             })),
         },
     );

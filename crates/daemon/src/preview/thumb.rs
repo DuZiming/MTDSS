@@ -427,9 +427,38 @@ pub(crate) fn cache_key(path: &str, mtime: i64, size: u64, w: u32) -> String {
 static GEN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// 生成计数用例的串行锁(并行测试下增量不失真;heic TEST_SERIAL 同款,
-/// tokio Mutex——回环口用例跨 await 持锁)。
-#[cfg(all(test, windows))]
+/// tokio Mutex——回环口用例跨 await 持锁)。全平台声明:跨平台用例
+/// (no_backend/ffmpeg)在 Windows 上也走 generate 计数,须同样持锁。
+#[cfg(test)]
 pub(crate) static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 分键生成计数(仅测试面,d7f2ff2 家族残案根修):GEN_CALLS 是进程级
+/// 全局量,「恰 N 次生成」的精确差值断言对**他例泄漏的后台生成任务**
+/// (引擎级用例收尾后 preview worker 迟到的一炮)零免疫——锁只能挡持
+/// 锁用例,挡不住散兵。按 key_path(vpath/本机路径原词)分键后,本键
+/// 增量只反映本键的生成;各用例键字面量互异,外来键零污染。
+#[cfg(test)]
+static GEN_BY_KEY: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::OnceLock::new();
+
+/// 测试面取分键计数表(OnceLock 惰性初始化)。
+#[cfg(test)]
+fn gen_by_key() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    GEN_BY_KEY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 测试面读某键的累计生成次数(拷贝读,锁即放)。消费面均在 windows
+/// 门控用例(unix 侧分键断言暂无消费)→ 同门防 unix 测试面的 dead_code。
+#[cfg(all(test, windows))]
+fn gen_calls_for(key: &str) -> usize {
+    gen_by_key()
+        .lock()
+        .unwrap()
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
 
 /// 平台生成分发(COM/fs 阻塞面,调用方 spawn_blocking):成功 = JPEG
 /// 字节;失败/无后端 = 空(调用方跳过缓存,见模块注「空结果不入缓存」)。
@@ -615,11 +644,23 @@ pub(crate) async fn thumb_keyed(
         return bytes;
     }
     let key2 = key.clone();
+    #[cfg(test)]
+    let gen_tag = key_path.to_string();
     let jpeg = local_thumb_flight()
         .run(format!("local:{key}"), || async {
             // 在飞重查:等待窗内他程已 store 即命中(单飞等待面,非首查)
             if let Some(bytes) = cache.load(&key2) {
                 return Ok(bytes);
+            }
+            #[cfg(test)]
+            {
+                // 分键生成计数(仅测试面,GEN_BY_KEY 注释同款背景):计在
+                // 在飞重查 miss 之后 = 只计真将执行的生成。
+                *gen_by_key()
+                    .lock()
+                    .unwrap()
+                    .entry(gen_tag.clone())
+                    .or_insert(0) += 1;
             }
             let path_buf = PathBuf::from(gen_path);
             // 生成收阻塞池(COM/fs 阻塞;JoinError = 池收尾,映失败空字节)
@@ -1255,8 +1296,8 @@ mod tests {
         let (p2, _s2) = fixture_jpeg(dir.path(), "exp-2.jpg", 96, 64, [10, 20, 30]);
         assert_ne!(p1, p2, "两次导出的临时件路径不同(键漂移回归面前提)");
         let cache = ThumbCache::new(home.path());
-        let gens = || GEN_CALLS.load(std::sync::atomic::Ordering::SeqCst);
         let vpath = "/桥根/photo.jpg";
+        let gens = || gen_calls_for(vpath);
 
         let g0 = gens();
         let t1 = thumb_keyed(&cache, vpath, p1.to_string_lossy().as_ref(), 7, s1, 64).await;
@@ -1281,7 +1322,8 @@ mod tests {
         )
         .await;
         assert!(!t3.is_empty());
-        assert_eq!(gens(), g0 + 2, "异 vpath = 新键重生成");
+        assert_eq!(gens(), g0 + 1, "原 vpath 计数不动(异键生成不入本键)");
+        assert_eq!(gen_calls_for("/桥根/另图.jpg"), 1, "异 vpath = 新键恰一生成");
         assert_eq!(cache.len(), 2);
     }
 
@@ -1298,9 +1340,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (p1, s1) = fixture_jpeg(dir.path(), "conc.jpg", 96, 64, [10, 20, 30]);
         let cache = Arc::new(ThumbCache::new(home.path()));
-        let gens = || GEN_CALLS.load(std::sync::atomic::Ordering::SeqCst);
-        let g0 = gens();
         let vpath = "/桥根/conc.jpg";
+        let gens = || gen_calls_for(vpath);
+        let g0 = gens();
         let gen_path = Arc::new(p1.to_string_lossy().into_owned());
         let barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut futs = Vec::new();
@@ -1329,6 +1371,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn thumb_no_backend_platform_returns_empty() {
+        let _serial = TEST_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         // 真 PNG(8×8 红)——image 特性含 png 编码,测试自造输入。
@@ -1360,6 +1403,7 @@ mod tests {
     #[tokio::test]
     async fn thumb_video_ffmpeg_frame() {
         use std::process::Command;
+        let _serial = TEST_SERIAL.lock().await;
         let have = Command::new("ffmpeg").arg("-version").output().map(|o| o.status.success()).unwrap_or(false);
         if !have {
             eprintln!("skip: ffmpeg 不在场");

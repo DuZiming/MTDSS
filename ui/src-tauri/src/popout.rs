@@ -41,11 +41,10 @@ const POPOUT_LABELS: [&str; 8] = [
 /// 不可见判定失败(窗口管理器竞态)按在用处理,宁多开不抢占。
 fn pick_popout_label(app: &tauri::AppHandle) -> String {
     use tauri::Manager as _;
-    if let Some(w) = app.get_webview_window(POPOUT_LABELS[0]) {
-        match w.is_visible() {
-            Ok(false) => return POPOUT_LABELS[0].to_string(), // 沉睡预建窗
-            _ => {}                                           // 在用/判态失败 → 走编号池
-        }
+    if let Some(w) = app.get_webview_window(POPOUT_LABELS[0])
+        && matches!(w.is_visible(), Ok(false))
+    {
+        return POPOUT_LABELS[0].to_string(); // 沉睡预建窗(在用/判态失败 → 走编号池)
     }
     for label in POPOUT_LABELS.iter().skip(1) {
         if app.get_webview_window(label).is_none() {
@@ -135,11 +134,10 @@ document.body.style.background=c>0?'crimson':(r>0?'orange':'royalblue');\
             // boot 注入由下方重试环兜住。
             if label == POPOUT_LABELS[0]
                 && !CONFIG_WINDOW_NONCED.swap(true, std::sync::atomic::Ordering::AcqRel)
+                && let Ok(url) = tauri::Url::parse(&format!("http://tauri.localhost/{page}"))
             {
-                if let Ok(url) = tauri::Url::parse(&format!("http://tauri.localhost/{page}")) {
-                    diag_log("config window: nonce navigate");
-                    let _ = w.navigate(url);
-                }
+                diag_log("config window: nonce navigate");
+                let _ = w.navigate(url);
             }
             w
         }

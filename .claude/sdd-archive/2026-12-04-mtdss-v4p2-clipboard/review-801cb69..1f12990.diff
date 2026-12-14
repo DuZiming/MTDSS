@@ -1,0 +1,1507 @@
+# Review package: 801cb69..1f12990
+
+## Commits
+1f12990 feat(v4p2): 超级剪切板窗口壳(vite 多页/独立窗/--clipboard-page 路由/侧栏入口)
+bce1fb4 fix(v4p2): note_copy 远端臂 64 帽前置+注释订正
+
+## Files changed
+ crates/daemon/src/api.rs              |  22 ++-
+ crates/daemon/src/clipboard/render.rs |   8 +-
+ ui/clipboard.html                     |  27 ++++
+ ui/src-tauri/src/ipc_bridge.rs        | 162 +++++++++++++++++++++-
+ ui/src-tauri/src/lib.rs               |  48 ++++++-
+ ui/src/App.tsx                        |  24 ++++
+ ui/src/clipboard/ClipboardWindow.tsx  | 185 ++++++++++++++++++++++++++
+ ui/src/clipboard/main.tsx             |  18 +++
+ ui/src/components/Sidebar.tsx         |  25 +++-
+ ui/src/i18n/zh.json                   |   9 ++
+ ui/src/lib/clipboardwire.test.ts      | 244 ++++++++++++++++++++++++++++++++++
+ ui/src/lib/clipboardwire.ts           | 208 +++++++++++++++++++++++++++++
+ ui/vite.config.ts                     |   4 +-
+ 13 files changed, 969 insertions(+), 15 deletions(-)
+
+## Diff
+diff --git a/crates/daemon/src/api.rs b/crates/daemon/src/api.rs
+index f46cd9a..853fdbb 100644
+--- a/crates/daemon/src/api.rs
++++ b/crates/daemon/src/api.rs
+@@ -2105,21 +2105,21 @@ async fn settings_set(state: &DaemonState, params: Value) -> Result<Value, RpcEr
+     state.update_settings(next).map_err(|e| RpcError {
+         code: ERR_BUSINESS,
+         message: format!("设置保存失败: {e:#}"),
+         data: None,
+     })?;
+     Ok(json!({}))
+ }
+ 
+ // ---------- 剪切板(clipboard.*;V4-2 T7) ----------
+ 
+-use crate::clipboard::{emit_changed, ClipCmd, ClipEntry, ClipTomb};
++use crate::clipboard::{emit_changed, ClipCmd, ClipEntry, ClipTomb, FILES_PER_ENTRY_CAP};
+ 
+ /// list 缺省页长与帽(spec:default 60,cap 200;超出钳到帽不报错)。
+ const CLIP_LIST_LIMIT_DEFAULT: u64 = 60;
+ const CLIP_LIST_LIMIT_CAP: u64 = 200;
+ 
+ /// list 双页(current = 每 last_device 最新投影;history = 全量过滤面)。
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum ClipListTab {
+     Current,
+     History,
+@@ -2453,44 +2453,54 @@ fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
+ async fn clipboard_note_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+     let device = need_str(&params, "device")?;
+     let paths = need_str_array(&params, "paths")?;
+     let store = state.clipboard();
+     let now = clipboard_now_ms();
+     let self_device = state.self_device_id().unwrap_or_default();
+     let pathbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+     let entry = if device == self_device {
+         crate::clipboard::capture::build_files_entry(&store, &device, &pathbufs, now)
+     } else {
+-        let thumbs = crate::clipboard::capture::remote_thumbs(state, &device, &pathbufs).await;
+-        let files_meta: Vec<crate::clipboard::ClipFile> = paths
++        // 远端臂同截帽(T10 评审携带):本地 builder 先截 FILES_PER_ENTRY_CAP
++        // 帽再选缩略图;远端臂此前漏截,paths 超帽时全量合成 meta 并全量进
++        // 缩略图拉取扫描。同口径修:截帽先行,缩略图拉取与条目构建同在截后
++        // 面上;截前真实总数以 truncated_total 披露(build_files_entry 包装
++        // 同款——Some 恒 ≥ 帽+1)。
++        let total = pathbufs.len();
++        let capped = &pathbufs[..total.min(FILES_PER_ENTRY_CAP)];
++        let thumbs = crate::clipboard::capture::remote_thumbs(state, &device, capped).await;
++        let files_meta: Vec<crate::clipboard::ClipFile> = capped
+             .iter()
+             .map(|p| crate::clipboard::ClipFile {
+-                path: p.clone(),
+-                name: Path::new(p)
++                path: p.to_string_lossy().into_owned(),
++                name: p
+                     .file_name()
+                     .map(|n| n.to_string_lossy().into_owned())
+                     .unwrap_or_default(),
+                 // 远端无 stat 面:恒 0 =「不可得」proto 口径(capture.rs
+                 // remote_thumbs 注同源);total_size 随之为 0。
+                 size: 0,
+                 mtime: 0,
+             })
+             .collect();
+         let mut e =
+             crate::clipboard::capture::build_files_entry_with_thumbs(&store, &device, files_meta, thumbs);
+-        // 时刻面归调用方(核心拆分裁定,capture.rs 注);last_device = 本机
++        // 截断可见面(本地 builder 同款)+ 时刻面归调用方(核心拆分裁定,
++        // capture.rs 注);last_device = 本机
+         // (复制动作发生地,confirm 臂同口径——origin 保持坐标系设备不动,
+         // spec §1#10;id 不含 last_*,同集合跨端折叠仍单条,max-wins 记
+         // 「谁最近复制」)。
+         e.last_copied_ms = now;
+         e.origin_ms = now;
+         e.last_device = self_device;
++        e.truncated_total = (total > FILES_PER_ENTRY_CAP)
++            .then(|| u32::try_from(total).unwrap_or(u32::MAX));
+         Some(e)
+     };
+     let entry = entry.ok_or_else(|| RpcError {
+         code: ERR_BUSINESS,
+         message: "无可收录文件(路径全部缺席或为目录,或为空表)".to_string(),
+         data: None,
+     })?;
+     let id = entry.id.clone();
+     store.upsert(&entry);
+     clip_notify_changed(state, &id);
+diff --git a/crates/daemon/src/clipboard/render.rs b/crates/daemon/src/clipboard/render.rs
+index d7a738c..2899afb 100644
+--- a/crates/daemon/src/clipboard/render.rs
++++ b/crates/daemon/src/clipboard/render.rs
+@@ -160,21 +160,21 @@ pub(crate) fn build_hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
+ /// e2e 经 lib.rs doc(hidden) 直驱面驱动,同体):
+ /// - Fail:reason 原样上抛;
+ /// - Local:存在性过滤(brief 两案裁定:filter + 全缺 Fail——交出的
+ ///   HDROP 全部指向在场文件,不产「Explorer 点开报缺失」的表项;部分缺
+ ///   照交在场子集,残缺可见性归 store 的文件表本身);
+ /// - Pull:缓存快路径(cache_hit)→ 未命中 `start_download`(默认策略
+ ///   空表 = 引擎按收件记录去重/续传,cut=false = 粘贴语义是复制,spec
+ ///   §4)→ 看门狗 [`RENDER_WATCHDOG`] 包 `jobs().wait` → done 落定后以
+ ///   dest_dir 下条目文件名装配路径表(全量在场复核,缺一即失败——下载
+ ///   引擎报 done 但文件缺席属异常,不产半表);非终态 done(failed/
+-///   cancelled/interrupted)携 job error 上抛;超时尽力 cancel 作业后
++///   cancelled)携 job error 上抛;超时尽力 cancel 作业后
+ ///   携「拉取超时」文案上抛。
+ pub(crate) async fn execute_pull(
+     state: &Arc<DaemonState>,
+     plan: &RenderPlan,
+ ) -> Result<Vec<PathBuf>, String> {
+     match plan {
+         RenderPlan::Fail { reason } => Err(reason.clone()),
+         RenderPlan::Local { paths } => {
+             // 存在性过滤(brief 两案裁定 filter+Fail,模块注):交出的表全
+             // 指向在场文件;部分缺照交在场子集,全缺即失败文案转 toast。
+@@ -215,22 +215,24 @@ pub(crate) async fn execute_pull(
+             let dir = dest_dir.to_string_lossy().into_owned();
+             let remote_paths: Vec<String> = paths
+                 .iter()
+                 .map(|p| p.to_string_lossy().into_owned())
+                 .collect();
+             let job = state
+                 .jobs()
+                 .start_download(state, device, remote_paths, &dir, policy, false, &[])?;
+             tracing::info!(device, job = %job, dest = %dir, "延迟渲染拉取开始(下载作业已建)");
+             // 看门狗(模块注):wait 超时即尽力取消作业(不留僵尸下载与
+-            // 后续快路径竞写)并携文案失败;终态非 done(failed/cancelled/
+-            // interrupted)携 job error 上抛。
++            // 后续快路径竞写)并携文案失败;终态非 done(failed/cancelled)
++            // 携 job error 上抛(interrupted 只是重启 load 的恢复标记,
++            // jobs.rs is_terminal_state 恒 done|failed|cancelled,活进程
++            // wait 不可达,注释不得虚指)。
+             let waited = tokio::time::timeout(RENDER_WATCHDOG, state.jobs().wait(&job)).await;
+             match waited {
+                 Err(_) => {
+                     let cancelled = state.jobs().cancel(&job);
+                     tracing::warn!(job = %job, cancelled, "延迟渲染拉取超看门狗,作业已尽力取消");
+                     Err("粘贴拉取超时(10 分钟)".into())
+                 }
+                 Ok(Err(missing)) => Err(missing),
+                 Ok(Ok(snap)) if snap.state == "done" => {
+                     cache_hit(dest_dir, &names).ok_or_else(|| {
+diff --git a/ui/clipboard.html b/ui/clipboard.html
+new file mode 100644
+index 0000000..71e9a8f
+--- /dev/null
++++ b/ui/clipboard.html
+@@ -0,0 +1,27 @@
++<!doctype html>
++<html lang="zh-CN">
++  <head>
++    <meta charset="UTF-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
++    <title>超级剪切板</title>
++    <!-- 超级剪切板独立窗(V4-2 Task 11):壳最小化——themes.css 变量经
++         入口 tsx 注入(previewer.html 同款壳形);窗由 ipc_bridge
++         open_clipboard_window 运行时创建(带进程 nonce URL 防陈缓存)。 -->
++    <style>
++      html,
++      body,
++      #root {
++        height: 100%;
++        margin: 0;
++      }
++      body {
++        background: var(--surface, #fafafc);
++        color: var(--text, #1f1f26);
++      }
++    </style>
++  </head>
++  <body>
++    <div id="root"></div>
++    <script type="module" src="/src/clipboard/main.tsx"></script>
++  </body>
++</html>
+diff --git a/ui/src-tauri/src/ipc_bridge.rs b/ui/src-tauri/src/ipc_bridge.rs
+index f54f2a0..a9b56ee 100644
+--- a/ui/src-tauri/src/ipc_bridge.rs
++++ b/ui/src-tauri/src/ipc_bridge.rs
+@@ -1,22 +1,24 @@
+ //! ipc_bridge:把 mtdss-ipc(JSON-RPC over 本地套接字)桥接为 Tauri 命令与窗口事件。
+ //!
+ //! 连接策略(setup 钩子拉起常驻 pump 任务):
+ //! 1. 先直连 `mtdss_home()` 派生的套接字(daemon 已在 → 直接用);
+ //! 2. 失败 → `find_daemon_bin()` 找 mtdssd 并后台拉起(Windows 隐藏窗口;
+ //!    环境原样继承;不传 --no-tray,托盘随 daemon 正常出现),随后 ≤10s
+ //!    内每 500ms 重试连接;
+ //! 3. 连上后订阅事件泵,把 `event.online`/`event.devices`/`event.send_log`/
+-//!    `event.login`/`event.transfer`/`event.notify`/`event.update` 转发为
++//!    `event.login`/`event.transfer`/`event.notify`/`event.update`/
++//!    `event.clipboard_changed`(V4-2 Task 11)转发为
+ //!    窗口事件 `daemon://online`/`daemon://devices`/`daemon://send_log`/
+ //!    `daemon://login`/`daemon://transfer`/`daemon://notify`/
+-//!    `daemon://update`(Task 15);`event.quit`(守护
++//!    `daemon://update`/`daemon://clipboard_changed`(Task 15;Task 11);
++//!    `event.quit`(守护
+ //!    进程优雅退出,fix-wave Defect D)不经前端,桥直接退出 app 关掉窗口;
+ //!    另有 5s 心跳(RPC hello),探活失败即断开重进外层循环重连——崩溃/
+ //!    被杀没有 `event.quit`,走离线态不关窗。
+ //!
+ //! 命令面(Task 12 起十三 + 拖出落点;Task 13 增四;Task 15 增三更新
+ //! 命令;v2-P2 Task 9 增二传输历史面;V3-1 Task 10 增七登录面;V3-4 §5
+ //! 起设置面三命令收口在 cmd_settings.rs 复用本模块 rpc 泵;V4-1 T19 增
+ //! 预览回环两命令 preview_open / preview_close——回环句柄面透传,返回
+ //! handle/port/token,UI 拼 127.0.0.1 回环 URL 拉取 raw/thumb):daemon_hello /
+ //! status / devices / list / stat / delete / fs_move / fs_copy / transfer_start /
+@@ -289,20 +291,23 @@ fn event_action(method: &str) -> EventAction {
+         // Task 15:更新状态机事件(状态翻转即发/进度 ≥400ms 节流;帧 =
+         // 状态 JSON 同形,reducer 见前端 lib/update.ts)。
+         "event.update" => EventAction::Forward("daemon://update"),
+         // V3-1 Task 10:登录审批/被移除两事件(前端消费面见 lib/daemon
+         // listenApproval/listenDeviceEvicted)。
+         "event.approval" => EventAction::Forward("daemon://approval"),
+         "event.device_evicted" => EventAction::Forward("daemon://device_evicted"),
+         // V3-3:快捷目录变更通告(payload = {"key":...}),前端据此失效
+         // 快捷目录缓存重拉(kv.get)。
+         "event.data_changed" => EventAction::Forward("daemon://data_changed"),
++        // V4-2 Task 11:剪切板变更通告(payload = {"ids":[...]},增量 id
++        // 集),剪切板窗前端据此合并去抖后整单重拉。
++        "event.clipboard_changed" => EventAction::Forward("daemon://clipboard_changed"),
+         "event.quit" => EventAction::QuitApp,
+         _ => EventAction::Ignore,
+     }
+ }
+ 
+ /// daemon 事件 → 窗口事件 / 桥动作(映射见 [`event_action`])。
+ fn forward(handle: &AppHandle, frame: EventFrame) {
+     match event_action(&frame.method) {
+         EventAction::Forward(event) => {
+             if let Err(e) = handle.emit(event, frame.params) {
+@@ -875,20 +880,172 @@ pub async fn preview_close(state: State<'_, DaemonBridge>, handle: String) -> Re
+     )
+     .await
+ }
+ 
+ /// `login.logout`:登出(daemon 侧幂等)。
+ #[tauri::command]
+ pub async fn logout(state: State<'_, DaemonBridge>) -> Result<(), String> {
+     rpc(&state, "login.logout", json!({}), RPC_TIMEOUT).await.map(|_| ())
+ }
+ 
++// ---------- 超级剪切板(V4-2 Task 11;daemon clipboard.* 透传) ----------
++
++/// 剪切板独立窗 label(WebviewWindow 唯一标签;单例复用判定键)。
++const CLIPBOARD_WINDOW_LABEL: &str = "clipboard";
++
++/// 剪切板窗入口页 URL(带进程 nonce,popout.rs r16 同款防线):WebView2
++/// 对入口 html 走启发式缓存,升级安装后旧 html+旧 hash JS 可整体命中陈
++/// 缓存(弹窗「没做出来」三件套的现场形态)。每进程一枚 nonce,入口
++/// URL 变即缓存必 miss;hash 资产名自版本,二级缓存无害。
++fn clipboard_page_url() -> String {
++    use std::sync::OnceLock;
++    static NONCE: OnceLock<String> = OnceLock::new();
++    let n = NONCE.get_or_init(|| {
++        std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_millis())
++            .unwrap_or(0)
++            .to_string()
++    });
++    format!("clipboard.html?v={n}")
++}
++
++/// `open_clipboard_window {}`(Task 11):超级剪切板独立窗——单例复用:
++/// 窗在场即 unminimize+show+set_focus 置前(不重建不重载,页面状态保留;
++/// unminimize 先行,Windows 的 show 不反转最小化态,lib.rs 单实例回调同
++/// 款顺序);缺席才运行时创建(可见起步,popout.rs 同款已证路径;420×640)。
++/// 入口:侧栏「超级剪切板」按钮,与热键路由(daemon Alt+Shift+V 拉起
++/// ui.exe `--clipboard-page` → 冷启动标记/单实例转发 → 前端消费)双入口
++/// 共用。
++#[tauri::command]
++pub async fn open_clipboard_window(app: AppHandle) -> Result<(), String> {
++    if let Some(w) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
++        let _ = w.unminimize();
++        let _ = w.show();
++        let _ = w.set_focus();
++        return Ok(());
++    }
++    use tauri::webview::WebviewWindowBuilder;
++    use tauri::WebviewUrl;
++    WebviewWindowBuilder::new(
++        &app,
++        CLIPBOARD_WINDOW_LABEL,
++        WebviewUrl::App(clipboard_page_url().into()),
++    )
++    .title("超级剪切板")
++    .inner_size(420.0, 640.0)
++    .visible(true)
++    .build()
++    .map_err(|e| format!("创建剪切板窗口失败: {e}"))?;
++    Ok(())
++}
++
++/// `close_clipboard_window {}`(Task 11):剪切板窗销毁(页面 Esc/X 收口
++/// 面;窗 label 定点,仅剪切板页调)。destroy 直销(不走 close-requested
++/// 事件环,popout.rs 关窗链同款判定);窗已亡幂等成功。
++#[tauri::command]
++pub async fn close_clipboard_window(app: AppHandle) -> Result<(), String> {
++    if let Some(w) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
++        w.destroy().map_err(|e| format!("关闭剪切板窗口失败: {e}"))?;
++    }
++    Ok(())
++}
++
++/// `clipboard_list {tab,filter,q,offset,limit}` → {entries,total}(
++/// clipboard.list 透传;本地 store 读,通用超时。缺省填充在 TS 侧
++/// clipboardwire.ts clipListParams 装配,桥面全参透传不整形)。
++#[tauri::command]
++pub async fn clipboard_list(
++    state: State<'_, DaemonBridge>,
++    tab: String,
++    filter: String,
++    q: String,
++    offset: u64,
++    limit: u64,
++) -> Result<Value, String> {
++    rpc(
++        &state,
++        "clipboard.list",
++        json!({ "tab": tab, "filter": filter, "q": q, "offset": offset, "limit": limit }),
++        RPC_TIMEOUT,
++    )
++    .await
++}
++
++/// `clipboard_get {id}` → 条目全文 JSON(clipboard.get 透传;text 完整
++/// 无 list 页 4 KiB 预览帽)。
++#[tauri::command]
++pub async fn clipboard_get(state: State<'_, DaemonBridge>, id: String) -> Result<Value, String> {
++    rpc(&state, "clipboard.get", json!({ "id": id }), RPC_TIMEOUT).await
++}
++
++/// `clipboard_thumb {id,index}` → {jpeg_b64}(clipboard.thumb 透传;单张
++/// ≤ 预算帽,通用超时足够)。
++#[tauri::command]
++pub async fn clipboard_thumb(
++    state: State<'_, DaemonBridge>,
++    id: String,
++    index: u64,
++) -> Result<Value, String> {
++    rpc(
++        &state,
++        "clipboard.thumb",
++        json!({ "id": id, "index": index }),
++        RPC_TIMEOUT,
++    )
++    .await
++}
++
++/// `clipboard_confirm {id}` → {ok:true}(clipboard.confirm 透传:确定=
++/// 粘贴语义,翻 last_device/last_copied_ms + 粘贴面交 clipwin)。
++#[tauri::command]
++pub async fn clipboard_confirm(state: State<'_, DaemonBridge>, id: String) -> Result<Value, String> {
++    rpc(&state, "clipboard.confirm", json!({ "id": id }), RPC_TIMEOUT).await
++}
++
++/// `clipboard_delete {id}` → {ok:true}(clipboard.delete 透传:墓碑+广播,
++/// 幂等恒 ok)。
++#[tauri::command]
++pub async fn clipboard_delete(state: State<'_, DaemonBridge>, id: String) -> Result<Value, String> {
++    rpc(&state, "clipboard.delete", json!({ "id": id }), RPC_TIMEOUT).await
++}
++
++/// `clipboard_import {}` → {entry_id,pending}(clipboard.import 透传:
++/// CaptureNow 入 clipwin 命令缝即返)。
++#[tauri::command]
++pub async fn clipboard_import(state: State<'_, DaemonBridge>) -> Result<Value, String> {
++    rpc(&state, "clipboard.import", json!({}), RPC_TIMEOUT).await
++}
++
++/// `clipboard_capture_get {}` → {enabled}(clipboard.capture_get 透传:
++/// settings 权威,默认关)。
++#[tauri::command]
++pub async fn clipboard_capture_get(state: State<'_, DaemonBridge>) -> Result<Value, String> {
++    rpc(&state, "clipboard.capture_get", json!({}), RPC_TIMEOUT).await
++}
++
++/// `clipboard_capture_set {enabled}` → {ok:true}(clipboard.capture_set
++/// 透传:落 settings 持久化 + 沿命令缝通知 clipwin 挂/摘监听)。
++#[tauri::command]
++pub async fn clipboard_capture_set(
++    state: State<'_, DaemonBridge>,
++    enabled: bool,
++) -> Result<Value, String> {
++    rpc(
++        &state,
++        "clipboard.capture_set",
++        json!({ "enabled": enabled }),
++        RPC_TIMEOUT,
++    )
++    .await
++}
++
+ // ---------------------------------------------------------------------------
+ // Windows 剪贴板 CF_HDROP 直读(Task 12;unsafe FFI 收口在本模块)。
+ // ---------------------------------------------------------------------------
+ #[cfg(windows)]
+ mod clipboard_imp {
+     use windows_sys::Win32::Foundation::GlobalFree;
+     use windows_sys::Win32::System::DataExchange::{
+         CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+         OpenClipboard, SetClipboardData,
+     };
+@@ -1058,20 +1215,21 @@ mod tests {
+             ("event.online", "daemon://online"),
+             ("event.devices", "daemon://devices"),
+             ("event.send_log", "daemon://send_log"),
+             ("event.login", "daemon://login"),
+             ("event.transfer", "daemon://transfer"),
+             ("event.notify", "daemon://notify"),
+             ("event.update", "daemon://update"),
+             ("event.approval", "daemon://approval"),
+             ("event.device_evicted", "daemon://device_evicted"),
+             ("event.data_changed", "daemon://data_changed"),
++            ("event.clipboard_changed", "daemon://clipboard_changed"),
+         ];
+         for (method, window_event) in forwards {
+             assert_eq!(
+                 event_action(method),
+                 EventAction::Forward(window_event),
+                 "{method} 的窗口事件映射被改动"
+             );
+         }
+         assert_eq!(
+             event_action("event.quit"),
+diff --git a/ui/src-tauri/src/lib.rs b/ui/src-tauri/src/lib.rs
+index 4151f3d..c6e0594 100644
+--- a/ui/src-tauri/src/lib.rs
++++ b/ui/src-tauri/src/lib.rs
+@@ -1,21 +1,25 @@
+ //! MTDSS 主窗口壳(Tauri v2):前端(React)经本 crate 的桥接命令访问
+ //! daemon IPC。见 ipc_bridge 模块文档:启动即尝试连接/拉起 mtdssd,
+ //! 事件转发为 `daemon://*` 窗口事件(守护进程优雅退出 `event.quit` 则由
+ //! 桥直接关窗,fix-wave Defect D),RPC 命令带超时(通用 10s,浏览/更新
+ //! 检查 35s)。
+ //! 单实例(tauri-plugin-single-instance):二次启动不新开进程窗,
+ //! 唤起既有主窗并聚焦——托盘「打开主窗口」重复点击即走此路聚焦;
+ //! 二次启动带 `--update-page`(托盘「检查更新…」拉起更新窗,Task 14)
+ //! 另转发 `daemon://open-update`,前端据此打开更新页覆盖层。冷启动
+ //! (无既有实例)同参数直接启动时,经 `OPEN_UPDATE_REQUESTED` 标记 +
+-//! `take_open_update_request` 命令由前端挂载后拉取消费。
++//! `take_open_update_request` 命令由前端挂载后拉取消费。V4-2 Task 11
++//! 起 `--clipboard-page`(daemon Alt+Shift+V 热键拉起超级剪切板窗)
++//! 全套镜像同一双路:冷启动标记 `OPEN_CLIPBOARD_REQUESTED` +
++//! `take_clipboard_page_request`,热转发 `daemon://open-clipboard`——
++//! 前端消费后走 `open_clipboard_window` 开独立窗(单例置前)。
+ 
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ mod cmd_settings;
+ mod dropresolve;
+ mod ipc_bridge;
+ mod popout;
+ 
+ /// 冷启动 `--update-page` 路由标记(Task 15):ui.exe 带 `--update-page`
+ /// 直接启动且无既有实例可转发(单实例回调只在**第一个**实例进程内触发)
+@@ -26,43 +30,72 @@ mod popout;
+ static OPEN_UPDATE_REQUESTED: AtomicBool = AtomicBool::new(false);
+ 
+ /// 冷启动 `--update-page` 路由标记的取走口(Task 15):true = 本次进程
+ /// 以 `--update-page` 启动且尚未消费,前端应打开更新页覆盖层。取走即清
+ /// (幂等:二次调用恒 false,防重复开页)。
+ #[tauri::command]
+ fn take_open_update_request() -> bool {
+     OPEN_UPDATE_REQUESTED.swap(false, Ordering::AcqRel)
+ }
+ 
++/// 冷启动 `--clipboard-page` 路由标记(V4-2 Task 11,镜像
++/// OPEN_UPDATE_REQUESTED 全套):daemon Alt+Shift+V 热键拉起 ui.exe 带
++/// `--clipboard-page` 且无既有实例可转发(单实例回调只在**第一个**实例
++/// 进程内触发)→ 置位。由前端挂载后的 [`take_clipboard_page_request`]
++/// 拉取消费(取走即清),消费面即调 `open_clipboard_window`(ipc_bridge)
++/// 开剪切板独立窗。不直接 emit:setup 先于 webview 加载完成,事件会落在
++/// 前端监听器注册之前而丢失(冷启动 WebView2 可达数秒),拉取式消费与
++/// 加载耗时彻底解耦。
++static OPEN_CLIPBOARD_REQUESTED: AtomicBool = AtomicBool::new(false);
++
++/// 冷启动 `--clipboard-page` 路由标记的取走口(V4-2 Task 11):true =
++/// 本次进程以 `--clipboard-page` 启动且尚未消费,前端应开剪切板独立窗。
++/// 取走即清(幂等:二次调用恒 false,防重复开窗)。
++#[tauri::command]
++fn take_clipboard_page_request() -> bool {
++    OPEN_CLIPBOARD_REQUESTED.swap(false, Ordering::AcqRel)
++}
++
+ #[cfg_attr(mobile, tauri::mobile_entry_point)]
+ pub fn run() {
+-    // 冷启动 `--update-page` 路由:置标记(见 OPEN_UPDATE_REQUESTED 注释)。
++    // 冷启动路由标记:置位(见各标记注释)。
+     if std::env::args().any(|a| a == "--update-page") {
+         OPEN_UPDATE_REQUESTED.store(true, Ordering::Release);
+     }
++    if std::env::args().any(|a| a == "--clipboard-page") {
++        OPEN_CLIPBOARD_REQUESTED.store(true, Ordering::Release);
++    }
+     tauri::Builder::default()
+         // 单实例必须最先注册(官方建议):第二实例启动即触达回调——
+         // 唤起既有主窗(恢复最小化 + 显示 + 聚焦)后自身退出;窗口缺失
+         //(理论不可达:tauri.conf.json 唯一窗口 label 缺省为 "main")则
+         // 静默放过。unminimize 必须先行(fix-wave):Windows 的 show()
+         // 只置可见位、不反转最小化态(SW_SHOW ≠ SW_RESTORE),最小化的
+         // 主窗此前仅 show+set_focus 时表现为「托盘唤起无响应」。
+         // `--update-page` 路由(Task 15):托盘「检查更新…」拉起 ui.exe
+         // 带参 → 本回调转发 `daemon://open-update`,由既有前端打开更新
+         // 页覆盖层(与唤起聚焦并存:更新页叠在既有界面上层)。
++        // `--clipboard-page` 路由(V4-2 Task 11):daemon Alt+Shift+V 热
++        // 键拉起 ui.exe 带参 → 本回调转发 `daemon://open-clipboard`,由
++        // 既有前端开剪切板独立窗(单例置前)。
+         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+             use tauri::{Emitter as _, Manager as _};
+             if args.iter().any(|a| a == "--update-page")
+                 && let Err(err) = app.emit("daemon://open-update", ())
+             {
+                 tracing::warn!(%err, "单实例路由:更新页打开事件发送失败");
+             }
++            if args.iter().any(|a| a == "--clipboard-page")
++                && let Err(err) = app.emit("daemon://open-clipboard", ())
++            {
++                tracing::warn!(%err, "单实例路由:剪切板窗打开事件发送失败");
++            }
+             if let Some(win) = app.get_webview_window("main") {
+                 if let Err(err) = win.unminimize() {
+                     tracing::warn!(%err, "单实例唤起:恢复最小化主窗失败");
+                 }
+                 if let Err(err) = win.show() {
+                     tracing::warn!(%err, "单实例唤起:显示主窗失败");
+                 }
+                 if let Err(err) = win.set_focus() {
+                     tracing::warn!(%err, "单实例唤起:聚焦主窗失败");
+                 }
+@@ -135,19 +168,30 @@ pub fn run() {
+             ipc_bridge::login_cancel,
+             ipc_bridge::login_qr_begin,
+             ipc_bridge::login_qr_status,
+             ipc_bridge::approval_respond,
+             ipc_bridge::kv_get,
+             ipc_bridge::kv_put,
+             ipc_bridge::preview_open,
+             ipc_bridge::preview_close,
+             popout::preview_popout,
+             ipc_bridge::logout,
++            ipc_bridge::open_clipboard_window,
++            ipc_bridge::close_clipboard_window,
++            ipc_bridge::clipboard_list,
++            ipc_bridge::clipboard_get,
++            ipc_bridge::clipboard_thumb,
++            ipc_bridge::clipboard_confirm,
++            ipc_bridge::clipboard_delete,
++            ipc_bridge::clipboard_import,
++            ipc_bridge::clipboard_capture_get,
++            ipc_bridge::clipboard_capture_set,
+             cmd_settings::settings_get,
+             cmd_settings::settings_set,
+             cmd_settings::roots_set,
+             take_open_update_request,
++            take_clipboard_page_request,
+             dropresolve::drop_resolve_at_cursor,
+         ])
+         .run(tauri::generate_context!())
+         .expect("error while running tauri application");
+ }
+diff --git a/ui/src/App.tsx b/ui/src/App.tsx
+index d07047c..01b7cdd 100644
+--- a/ui/src/App.tsx
++++ b/ui/src/App.tsx
+@@ -174,20 +174,25 @@ import {
+ import { zhCmp } from "./lib/collate";
+ import { modalBusy } from "./lib/modality";
+ import { shouldInterceptClipboardKey } from "./lib/clipkeys";
+ import {
+   V34_DEFAULTS,
+   trustRootsPayload,
+   type SettingsPatch,
+   type V34Settings,
+ } from "./settings/model";
+ import { loadTheme, nextTheme, saveTheme, type ThemeId } from "./lib/theme";
++import {
++  clipboardPageRequested,
++  openClipboardWindow,
++  takeClipboardPageRequest,
++} from "./lib/clipboardwire";
+ import {
+   INBOX_SENTINEL,
+   approvalRespond,
+   clipboardFiles,
+   daemonCopy,
+   daemonCopyText,
+   daemonDelete,
+   daemonDevices,
+   daemonHello,
+   daemonList,
+@@ -787,20 +792,35 @@ export default function App() {
+     void takeOpenUpdateRequest()
+       .then((req) => {
+         if (req && !stale) setUpdatePageOpen(true);
+       })
+       .catch(() => {});
+     return () => {
+       stale = true;
+     };
+   }, []);
+ 
++  /// 冷启动 `--clipboard-page` 路由标记(V4-2 Task 11,镜像上款):
++  /// daemon Alt+Shift+V 热键拉起 ui.exe 带参(无既有实例转发)时 Rust
++  /// 侧置位,挂载后拉取消费(取走即清)→ 开剪切板独立窗(单例置前)。
++  useEffect(() => {
++    let stale = false;
++    void takeClipboardPageRequest()
++      .then((req) => {
++        if (req && !stale) void openClipboardWindow().catch(() => {});
++      })
++      .catch(() => {});
++    return () => {
++      stale = true;
++    };
++  }, []);
++
+   /// 更新页挂载对账(Task 15):拉一次 update.state——UI 启动前已发生、
+   /// 无新事件可推的状态翻转(冷启动时 daemon 已检得新版)由此补齐。
+   useEffect(() => {
+     if (!updatePageOpen) return;
+     let stale = false;
+     void updateState()
+       .then((snap) => {
+         if (!stale) applyUpdateFrame(snap);
+       })
+       .catch(() => {});
+@@ -881,20 +901,24 @@ export default function App() {
+       listenTransfer((evt) => setJobs((prev) => applyTransferEvents(prev, evt))),
+       // 接收完成通知(Task 13):daemon 已自发 OS 系统通知,此处仅窗内
+       // toast 回显同文案(5s 自隐,队列上限 3)。
+       listenNotify((n) => pushToast({ title: n.title, body: n.body, tone: "info" })),
+       // 更新状态机事件(Task 15):reducer 收敛(乱序旧帧/终态粘滞/failed
+       // 保错全在 lib/update 收口),available 翻转由收口面 toast。
+       listenUpdate((frame) => applyUpdateFrame(frame)),
+       // 更新页打开路由(Task 15):托盘「检查更新…」拉起 ui.exe
+       // --update-page → 单实例回调转发本事件 → 开更新页覆盖层。
+       listenOpenUpdate(() => setUpdatePageOpen(true)),
++      // 剪切板窗打开路由(V4-2 Task 11):daemon Alt+Shift+V 热键拉起
++      // ui.exe --clipboard-page → 单实例回调转发本事件 → 开剪切板独立窗
++      // (单例置前;窗已开即聚焦)。
++      clipboardPageRequested(() => void openClipboardWindow().catch(() => {})),
+     ];
+     return () => {
+       void Promise.all(unlisteners).then((uns) => uns.forEach((u) => u()));
+     };
+   }, [refresh, favStore.refresh, resetToDevices, seedTransfers, pushToast, applyUpdateFrame]);
+ 
+   /// 窗口 focus 重拉 devices(Task 13 打磨):切走再切回时设备在线态/新
+   /// 设备尽快对齐(事件只推增量翻转,focus 全量重拉是对账面);失败静默
+   /// (事件流兜底)。hello/status 不重拉:登录/在线态均有事件翻转面。
+   /// 快捷列表一并重拉(终审修①,与 devices 同理的对账面;未登录时
+diff --git a/ui/src/clipboard/ClipboardWindow.tsx b/ui/src/clipboard/ClipboardWindow.tsx
+new file mode 100644
+index 0000000..81ccf97
+--- /dev/null
++++ b/ui/src/clipboard/ClipboardWindow.tsx
+@@ -0,0 +1,185 @@
++/// 超级剪切板独立窗壳(V4-2 Task 11):标题栏(「超级剪切板」+ ⚙ 占位 +
++/// 关闭)+ 当前/历史两页签的空壳页。本任务只落窗壳,列表/卡片内容随
++/// 下一任务点亮;窗体由 ipc_bridge `open_clipboard_window` 运行时创建
++/// (label="clipboard" 单例置前),Esc/✕ 经 `close_clipboard_window`
++/// 收口(Rust destroy,自定义命令面免 capabilities)。
++///
++/// 样式纪律:全部走 React 内联样式 + themes.css 令牌(零字面色)——
++/// field r14 #2 教训:运行时 <style> 注入会被服务面 CSP 拒,内联样式
++/// 属性走 CSSOM 不受限;themes.css 由入口 main.tsx 构建期引入(<link>
++/// 同源放行)。主题:入口 main.tsx 挂载前落 data-theme(无闪烁);挂载
++/// 后监听 storage 事件尽力跟随主窗切换(同源 localStorage 共享,跨窗
++/// 事件为尽力面,窗重开必然正确)。
++import { useEffect, useState, type CSSProperties } from "react";
++import { useTranslation } from "react-i18next";
++
++import { closeClipboardWindow, type ClipTab } from "../lib/clipboardwire";
++import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
++import { IcGear, IcX } from "../components/icons";
++
++/// 标题栏:chrome 面 + 发丝底缘,左题右钮(单行 40px,420px 窗宽不折行)。
++const titleBarStyle: CSSProperties = {
++  display: "flex",
++  alignItems: "center",
++  gap: 6,
++  height: 40,
++  flexShrink: 0,
++  padding: "0 8px 0 12px",
++  background: "var(--chrome)",
++  borderBottom: "1px solid var(--hair)",
++};
++
++const titleStyle: CSSProperties = {
++  fontSize: 13,
++  fontWeight: 600,
++  color: "var(--text)",
++  flex: "1 1 auto",
++  minWidth: 0,
++  overflow: "hidden",
++  textOverflow: "ellipsis",
++  whiteSpace: "nowrap",
++};
++
++/// 标题栏圆钮(齿轮占位/关闭):28px 方位,悬停 --hover 面随主题。
++const titleBtnStyle: CSSProperties = {
++  display: "inline-flex",
++  alignItems: "center",
++  justifyContent: "center",
++  width: 28,
++  height: 28,
++  flexShrink: 0,
++  border: "none",
++  borderRadius: 6,
++  padding: 0,
++  background: "transparent",
++  color: "var(--muted)",
++  cursor: "pointer",
++};
++
++/// 页签行:当前/历史两签(本任务纯视觉,无内容面)。
++const tabBarStyle: CSSProperties = {
++  display: "flex",
++  gap: 4,
++  flexShrink: 0,
++  padding: "8px 12px",
++  borderBottom: "1px solid var(--hair)",
++  background: "var(--surface)",
++};
++
++const tabBtnStyle: CSSProperties = {
++  border: "none",
++  borderRadius: 6,
++  padding: "5px 14px",
++  fontSize: 12.5,
++  background: "transparent",
++  color: "var(--muted)",
++  cursor: "pointer",
++};
++
++const tabActiveStyle: CSSProperties = {
++  ...tabBtnStyle,
++  background: "var(--sel)",
++  color: "var(--accent)",
++  fontWeight: 600,
++};
++
++/// 内容占位面(flex 1 撑满;居中灰字,列表随下一任务点亮)。
++const contentStyle: CSSProperties = {
++  flex: "1 1 auto",
++  minHeight: 0,
++  overflowY: "auto",
++  display: "flex",
++  alignItems: "center",
++  justifyContent: "center",
++  padding: 12,
++  background: "var(--surface)",
++};
++
++const placeholderStyle: CSSProperties = {
++  color: "var(--muted)",
++  fontSize: 12.5,
++  textAlign: "center",
++  lineHeight: 1.7,
++};
++
++export default function ClipboardWindow() {
++  const { t } = useTranslation();
++  const [tab, setTab] = useState<ClipTab>("current");
++
++  /// Esc = 关窗(收口面经 close_clipboard_window → Rust destroy;失败
++  /// 静默——窗亡即达,无重试面)。
++  useEffect(() => {
++    const onKey = (e: KeyboardEvent): void => {
++      if (e.key === "Escape") {
++        void closeClipboardWindow().catch(() => {});
++      }
++    };
++    document.addEventListener("keydown", onKey);
++    return () => document.removeEventListener("keydown", onKey);
++  }, []);
++
++  /// 主题跟随(尽力面):主窗切换主题落 localStorage,同源 storage 事件
++  /// 到达即重落 data-theme;事件不达(WebView2 跨窗实现差异)不碍正确性
++  /// ——窗重开时入口 main.tsx 必取最新持久化主题。
++  useEffect(() => {
++    const onStorage = (e: StorageEvent): void => {
++      if (e.key === THEME_STORAGE_KEY || e.key === null) {
++        document.documentElement.dataset.theme = loadTheme();
++      }
++    };
++    window.addEventListener("storage", onStorage);
++    return () => window.removeEventListener("storage", onStorage);
++  }, []);
++
++  return (
++    <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
++      <div style={titleBarStyle}>
++        <span style={titleStyle}>{t("clipboardwin.title")}</span>
++        {/* ⚙ 占位(捕获开关等设置面随后续任务点亮):禁用态灰显占位,
++            位置与语义先占定 */}
++        <button
++          type="button"
++          style={{ ...titleBtnStyle, cursor: "default", opacity: 0.5 }}
++          disabled
++          title={t("clipboardwin.settingsHint")}
++          aria-label={t("clipboardwin.settingsHint")}
++        >
++          <IcGear size={15} />
++        </button>
++        <button
++          type="button"
++          style={titleBtnStyle}
++          title={t("clipboardwin.close")}
++          aria-label={t("clipboardwin.close")}
++          onClick={() => void closeClipboardWindow().catch(() => {})}
++        >
++          <IcX size={15} />
++        </button>
++      </div>
++      <div style={tabBarStyle} role="tablist">
++        <button
++          type="button"
++          role="tab"
++          aria-selected={tab === "current"}
++          style={tab === "current" ? tabActiveStyle : tabBtnStyle}
++          onClick={() => setTab("current")}
++        >
++          {t("clipboardwin.tabCurrent")}
++        </button>
++        <button
++          type="button"
++          role="tab"
++          aria-selected={tab === "history"}
++          style={tab === "history" ? tabActiveStyle : tabBtnStyle}
++          onClick={() => setTab("history")}
++        >
++          {t("clipboardwin.tabHistory")}
++        </button>
++      </div>
++      {/* 壳占位内容(本任务纯视觉):两签各一枚空占位,内容随下一任务 */}
++      <div style={contentStyle} role="tabpanel">
++        <div style={placeholderStyle}>{t("clipboardwin.placeholder")}</div>
++      </div>
++    </div>
++  );
++}
+diff --git a/ui/src/clipboard/main.tsx b/ui/src/clipboard/main.tsx
+new file mode 100644
+index 0000000..99f063b
+--- /dev/null
++++ b/ui/src/clipboard/main.tsx
+@@ -0,0 +1,18 @@
++/// 超级剪切板独立窗入口(V4-2 Task 11):壳页挂载。主题无闪烁起步同
++/// 主窗 main.tsx(createRoot 前同步落 data-theme,首帧即用持久化主题);
++/// i18n/themes.css 自本入口引入(独立页不进主窗 index 面的 chunk 图)。
++import React from "react";
++import ReactDOM from "react-dom/client";
++
++import ClipboardWindow from "./ClipboardWindow";
++import "../i18n";
++import "../themes.css";
++import { loadTheme } from "../lib/theme";
++
++document.documentElement.dataset.theme = loadTheme();
++
++ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
++  <React.StrictMode>
++    <ClipboardWindow />
++  </React.StrictMode>,
++);
+diff --git a/ui/src/components/Sidebar.tsx b/ui/src/components/Sidebar.tsx
+index e92f7a1..46d2bda 100644
+--- a/ui/src/components/Sidebar.tsx
++++ b/ui/src/components/Sidebar.tsx
+@@ -46,31 +46,32 @@
+ ///
+ /// 视觉(P4b Task 7,spec §11):caret 换 SVG chevron(展开态 CSS 旋
+ /// 90°);设备节点=平台图标+名+在线点(--ok,仅在线设备渲染——离线行
+ /// 整体灰显,点略);目录子节点与快捷成员节点=16px 文件夹图标。分组
+ /// 标头不带文件图标(裁定记档);侧栏独立滚动见 App.css .sidebar。
+ import { useCallback, useEffect, useState, type MouseEvent } from "react";
+ import { useTranslation } from "react-i18next";
+ 
+ import { sortEntries, type FsEntry } from "../lib/browse";
+ import { zhCmp } from "../lib/collate";
++import { openClipboardWindow } from "../lib/clipboardwire";
+ import { daemonList } from "../lib/daemon";
+ import { sortDevices, type DeviceInfo } from "../lib/derived";
+ import { type Favorite } from "../lib/favorites";
+ import { splitPath, type Loc } from "../lib/nav";
+ 
+ /// 侧栏展开态持久键(2026-11-16 用户裁定「记住上一次」):展开键集
+ /// (fav\u0000id / device\u0000path)JSON 数组;沿 theme/colwidths 的
+ /// localStorage 观感偏好先例(mtdss.* 命名族)。
+ const EXPANDED_STORAGE_KEY = "mtdss.sidebar.expanded";
+ 
+-import { IcChevronRight, IcFolder, IcPc, IcPhone } from "./icons";
++import { IcChevronRight, IcFolder, IcPaste, IcPc, IcPhone } from "./icons";
+ 
+ /// 目录子节点缓存条目(懒加载结果;failed 时下次展开重试)。entries=该
+ /// 目录**全部**条目(目录+文件,目录恒前+名称升序):渲染层按面滤形——
+ /// 设备树滤回仅目录(§17.5 设备树维持仅目录),快捷树面(成员节点/
+ /// 收件箱行/其子级)子级含文件行;缓存整单保留维持既有加载管线不动。
+ interface DirChildren {
+   loading: boolean;
+   entries: FsEntry[];
+   failed: boolean;
+ }
+@@ -512,20 +513,42 @@ export default function Sidebar({
+   /// 成员节点在线态/设备名索引(成员子树从快照 join,不入库)。
+   const deviceById = new Map(devices.map((d) => [d.device_id, d]));
+ 
+   // 收件箱行(返工裁定五 §17.2)= DirNode 原样复用:拖放落点键
+   // (device\0recv_dir)、selected 高亮、caret 懒加载展开全部由 DirNode
+   // 同一套机制自管,无需 Sidebar 另算键/高亮(self 设备恒本地在线,
+   // deviceOnline 恒 true;selfDeviceId/recv_dir 缺席整行不渲染)。
+ 
+   return (
+     <div className="sidebar">
++      {/* 超级剪切板入口(V4-2 Task 11,顶区置顶行):点击=开独立窗
++          (open_clipboard_window,单例置前;daemon Alt+Shift+V 热键同
++          窗)。自足按钮——不经 App 转发(Sidebar 既有 daemonList 直连
++          同款);行形复用 .tree-node.clickable 全套(主题变量、hover/
++          省略随既有面,零新色)。未登录也可见(窗壳独立于登录态) */}
++      <div
++        className="tree-node clickable"
++        title={t("sidebar.clipboard")}
++        onClick={() => void openClipboardWindow().catch(() => {})}
++        onKeyDown={(e) => {
++          if (e.key === "Enter" || e.key === " ") {
++            void openClipboardWindow().catch(() => {});
++          }
++        }}
++        role="button"
++        tabIndex={0}
++      >
++        <span className="tree-icon" aria-hidden="true">
++          <IcPaste size={16} />
++        </span>
++        <span className="tree-label">{t("sidebar.clipboard")}</span>
++      </div>
+       {showFavorites && (
+         <>
+           {/* 快捷区组行(返工裁定五 §17.1,推翻 §15.2 落收件箱):与
+               「Synshu 设备」组行同构——行本体点击/键盘=导航落快捷目录
+               着陆位(App 右侧渲染着陆页),caret=切换展开(stopPropagation
+               防串导航);当前位=着陆位时 selected 高亮。右端「+」新建钮
+               已撤(返工 §13.2,R5 由左上「新建」下拉承接) */}
+           <div
+             className={
+               "tree-node clickable" + (current.kind === "favs" ? " selected" : "")
+diff --git a/ui/src/i18n/zh.json b/ui/src/i18n/zh.json
+index 02ac1bd..8bc316a 100644
+--- a/ui/src/i18n/zh.json
++++ b/ui/src/i18n/zh.json
+@@ -59,25 +59,34 @@
+     "deviceNotFound": "未找到设备:{{name}}",
+     "deviceAmbiguous": "存在多台同名设备,请从设备列表选择",
+     "favAmbiguous": "该快捷目录有多个成员目录,请从导航进入",
+     "needDeviceOrAbsolute": "请输入以设备名开头(\\设备名\\路径)的地址,或先进入一台设备"
+   },
+   "sidebar": {
+     "favorites": "快捷目录",
+     "inbox": "收件箱",
+     "manage": "管理",
+     "devices": "Synshu 设备",
++    "clipboard": "超级剪切板",
+     "loading": "加载中…",
+     "loadFailed": "加载失败",
+     "emptyDir": "空文件夹",
+     "resize": "拖动调整侧栏宽度"
+   },
++  "clipboardwin": {
++    "title": "超级剪切板",
++    "settingsHint": "设置(即将上线)",
++    "close": "关闭",
++    "tabCurrent": "当前",
++    "tabHistory": "历史",
++    "placeholder": "内容随下一任务点亮"
++  },
+   "devices": {
+     "column": {
+       "name": "名称",
+       "platform": "平台",
+       "online": "在线"
+     },
+     "self": "本机",
+     "online": "在线",
+     "offline": "离线",
+     "empty": "暂无设备",
+diff --git a/ui/src/lib/clipboardwire.test.ts b/ui/src/lib/clipboardwire.test.ts
+new file mode 100644
+index 0000000..dde1922
+--- /dev/null
++++ b/ui/src/lib/clipboardwire.test.ts
+@@ -0,0 +1,244 @@
++/// 超级剪切板 wire 面钉板(V4-2 Task 11):TS↔Rust 跨语言缝的第一段——
++/// clipboardwire.ts 的 RPC 包装 invoke 线形(命令名逐字+参数装配/缺省
++/// 填充)+ 事件订阅名逐字 + 变更静默窗合并器。daemon 契约(Task 7-10
++/// clipboard.* 面)另一侧由 api.rs 单测钉死;任一侧改名,本文件先红,
++/// 不再静默落到「命令不存在」防御面。手法沿 preview.wire.test.ts
++/// (invoke 线形)与 clipkeys.test.ts(纯逻辑直驱)。
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const invokeMock = vi.fn();
++const listenMock = vi.fn();
++
++vi.mock("@tauri-apps/api/core", () => ({
++  invoke: (...args: unknown[]) => invokeMock(...args),
++}));
++vi.mock("@tauri-apps/api/event", () => ({
++  listen: (...args: unknown[]) => listenMock(...args),
++}));
++
++import {
++  CLIP_CHANGED_QUIET_MS,
++  CLIP_LIST_DEFAULT_LIMIT,
++  ClipChangedCoalescer,
++  EV_CLIPBOARD_CHANGED,
++  EV_OPEN_CLIPBOARD,
++  captureGet,
++  captureSet,
++  clipListParams,
++  clipboardPageRequested,
++  closeClipboardWindow,
++  confirmEntry,
++  deleteEntry,
++  getEntry,
++  getThumb,
++  importClipboard,
++  listClipboard,
++  onClipboardChanged,
++  openClipboardWindow,
++  takeClipboardPageRequest,
++} from "./clipboardwire";
++
++beforeEach(() => {
++  invokeMock.mockReset().mockResolvedValue(undefined);
++  listenMock.mockReset().mockResolvedValue(() => {});
++});
++
++afterEach(() => {
++  vi.useRealTimers();
++});
++
++describe("clipListParams(参数装配纯函数,缺省填充)", () => {
++  it("只给 tab:filter=all、q=\"\"、offset=0、limit=60(daemon 缺省对齐)", () => {
++    expect(clipListParams("history")).toEqual({
++      tab: "history",
++      filter: "all",
++      q: "",
++      offset: 0,
++      limit: 60,
++    });
++    expect(clipListParams("current")).toEqual({
++      tab: "current",
++      filter: "all",
++      q: "",
++      offset: 0,
++      limit: 60,
++    });
++  });
++
++  it("显式覆盖逐参透传,不整形", () => {
++    expect(clipListParams("history", "files", "报告", 120, 200)).toEqual({
++      tab: "history",
++      filter: "files",
++      q: "报告",
++      offset: 120,
++      limit: 200,
++    });
++  });
++
++  it("缺省页长常量 = 60(daemon CLIP_LIST_LIMIT_DEFAULT 对齐)", () => {
++    expect(CLIP_LIST_DEFAULT_LIMIT).toBe(60);
++  });
++});
++
++describe("RPC 包装(invoke 线形,命令名逐字)", () => {
++  it("listClipboard:clipboard_list,参数=clipListParams 装配原样", async () => {
++    await listClipboard("current", "text", "剪", 30, 10);
++    expect(invokeMock).toHaveBeenCalledTimes(1);
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_list", {
++      tab: "current",
++      filter: "text",
++      q: "剪",
++      offset: 30,
++      limit: 10,
++    });
++    // 缺省臂同走装配缺省
++    await listClipboard("history");
++    expect(invokeMock).toHaveBeenLastCalledWith("clipboard_list", {
++      tab: "history",
++      filter: "all",
++      q: "",
++      offset: 0,
++      limit: 60,
++    });
++  });
++
++  it("getEntry:clipboard_get {id}", async () => {
++    await getEntry("e-1");
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_get", { id: "e-1" });
++  });
++
++  it("getThumb:clipboard_thumb {id,index}", async () => {
++    await getThumb("e-1", 2);
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_thumb", { id: "e-1", index: 2 });
++  });
++
++  it("confirmEntry:clipboard_confirm {id}", async () => {
++    await confirmEntry("e-1");
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_confirm", { id: "e-1" });
++  });
++
++  it("deleteEntry:clipboard_delete {id}", async () => {
++    await deleteEntry("e-1");
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_delete", { id: "e-1" });
++  });
++
++  it("importClipboard:clipboard_import 无参", async () => {
++    await importClipboard();
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_import", undefined);
++  });
++
++  it("captureGet/captureSet:开关两命令读写形", async () => {
++    await captureGet();
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_capture_get", undefined);
++    await captureSet(true);
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_capture_set", { enabled: true });
++    await captureSet(false);
++    expect(invokeMock).toHaveBeenCalledWith("clipboard_capture_set", { enabled: false });
++  });
++
++  it("open/close 窗口命令与冷启动标记取走口:命令名逐字", async () => {
++    await openClipboardWindow();
++    expect(invokeMock).toHaveBeenCalledWith("open_clipboard_window", undefined);
++    await closeClipboardWindow();
++    expect(invokeMock).toHaveBeenCalledWith("close_clipboard_window", undefined);
++    invokeMock.mockResolvedValueOnce(true);
++    await expect(takeClipboardPageRequest()).resolves.toBe(true);
++    expect(invokeMock).toHaveBeenCalledWith("take_clipboard_page_request", undefined);
++  });
++});
++
++describe("事件订阅(事件名逐字,payload 拆包)", () => {
++  it("onClipboardChanged:daemon://clipboard_changed;ids 直递回调", async () => {
++    let handler!: (e: { payload: { ids: string[] } }) => void;
++    listenMock.mockImplementation(async (_event: string, h: typeof handler) => {
++      handler = h;
++      return () => {};
++    });
++    const seen: string[][] = [];
++    const un = await onClipboardChanged((ids) => seen.push(ids));
++    expect(listenMock).toHaveBeenCalledWith(EV_CLIPBOARD_CHANGED, expect.any(Function));
++    handler({ payload: { ids: ["a", "b"] } });
++    expect(seen).toEqual([["a", "b"]]);
++    expect(typeof un).toBe("function");
++  });
++
++  it("clipboardPageRequested:daemon://open-clipboard(镜像 open-update)", async () => {
++    let handler!: () => void;
++    listenMock.mockImplementation(async (_event: string, h: () => void) => {
++      handler = h;
++      return () => {};
++    });
++    let n = 0;
++    const un = await clipboardPageRequested(() => n++);
++    expect(listenMock).toHaveBeenCalledWith(EV_OPEN_CLIPBOARD, expect.any(Function));
++    handler();
++    expect(n).toBe(1);
++    expect(typeof un).toBe("function");
++  });
++
++  it("事件名常量钉死(跨端缝面,漂移即显形)", () => {
++    expect(EV_CLIPBOARD_CHANGED).toBe("daemon://clipboard_changed");
++    expect(EV_OPEN_CLIPBOARD).toBe("daemon://open-clipboard");
++  });
++});
++
++describe("ClipChangedCoalescer(变更静默窗合并,纯逻辑)", () => {
++  it("静默窗内多次 push 合并为一次回调,id 集按首见序去重合并", () => {
++    vi.useFakeTimers();
++    const fired: string[][] = [];
++    const c = new ClipChangedCoalescer((ids) => fired.push(ids), 120);
++    c.push(["a"]);
++    c.push(["b", "a"]);
++    vi.advanceTimersByTime(CLIP_CHANGED_QUIET_MS - 1);
++    expect(fired).toEqual([]);
++    vi.advanceTimersByTime(1);
++    expect(fired).toEqual([["a", "b"]]);
++    c.dispose();
++  });
++
++  it("经典去抖语义:窗内新 push 重置静默窗(末次 push 后满窗才触发)", () => {
++    vi.useFakeTimers();
++    const fired: string[][] = [];
++    const c = new ClipChangedCoalescer((ids) => fired.push(ids), 120);
++    c.push(["a"]);
++    vi.advanceTimersByTime(100);
++    c.push(["b"]);
++    vi.advanceTimersByTime(100);
++    expect(fired).toEqual([]);
++    vi.advanceTimersByTime(20);
++    expect(fired).toEqual([["a", "b"]]);
++    c.dispose();
++  });
++
++  it("触发后新 push 开新窗(连发流分批到达)", () => {
++    vi.useFakeTimers();
++    const fired: string[][] = [];
++    const c = new ClipChangedCoalescer((ids) => fired.push(ids), 120);
++    c.push(["a"]);
++    vi.advanceTimersByTime(120);
++    c.push(["b"]);
++    vi.advanceTimersByTime(120);
++    expect(fired).toEqual([["a"], ["b"]]);
++    c.dispose();
++  });
++
++  it("dispose 收口:挂起窗取消,不再触发", () => {
++    vi.useFakeTimers();
++    const fired: string[][] = [];
++    const c = new ClipChangedCoalescer((ids) => fired.push(ids), 120);
++    c.push(["a"]);
++    c.dispose();
++    vi.advanceTimersByTime(1000);
++    expect(fired).toEqual([]);
++  });
++
++  it("空 push 不触发回调(防御面)", () => {
++    vi.useFakeTimers();
++    const fired: string[][] = [];
++    const c = new ClipChangedCoalescer((ids) => fired.push(ids), 120);
++    c.push([]);
++    vi.advanceTimersByTime(120);
++    expect(fired).toEqual([]);
++    c.dispose();
++  });
++});
+diff --git a/ui/src/lib/clipboardwire.ts b/ui/src/lib/clipboardwire.ts
+new file mode 100644
+index 0000000..69264c6
+--- /dev/null
++++ b/ui/src/lib/clipboardwire.ts
+@@ -0,0 +1,208 @@
++/// 超级剪切板 wire 面(V4-2 Task 11):daemon clipboard.* RPC 的 Tauri
++/// 命令透传包装与事件订阅,镜像 lib/daemon.ts 的包装纪律(命令名逐字、
++/// 参数与 daemon 序列化逐字对齐、事件订阅拆包)。
++///
++/// **WireEntry 类型钉死在本文件**(跨语言缝的 TS 侧锚,daemon 侧投影为
++/// api.rs clipboard_entry_json/clipboard_entry_list_json,任一侧漂移由
++/// clipboardwire.test.ts 先红):id/kind/chars/files[{name,size}]/total_size/
++/// origin_device/last_device/last_copied_ms/thumbs_n 恒在;text 仅文字条目
++/// (list 页 ≤4 KiB 字节帽字符边界截断,截断附 text_truncated:true;全文
++/// 经 getEntry);truncated_total 仅文件条目截断时(恒 ≥ 帽+1)。
++///
++/// 命令面(ipc_bridge.rs 透传):clipboard_list / clipboard_get /
++/// clipboard_thumb / clipboard_confirm / clipboard_delete / clipboard_import /
++/// clipboard_capture_get / clipboard_capture_set,另加剪切板独立窗三命令
++/// (open_clipboard_window / close_clipboard_window /
++/// take_clipboard_page_request,lib.rs `--clipboard-page` 路由标记)。
++/// 事件面:daemon://clipboard_changed(daemon event.clipboard_changed 经
++/// 桥转发,{ids} 增量)、daemon://open-clipboard(单实例回调转发,镜像
++/// daemon://open-update;热键 Alt+Shift+V → ui.exe --clipboard-page)。
++import { invoke } from "@tauri-apps/api/core";
++import { listen, type UnlistenFn } from "@tauri-apps/api/event";
++
++/// 条目文件行(daemon 投影恰 {name,size} 两键;路径不出 IPC 面)。
++export interface WireEntryFile {
++  name: string;
++  size: number;
++}
++
++/// 剪切板条目(见模块注:字段与 daemon 投影逐字对齐,text/truncated_total
++/// 按 optional 缺省——daemon 侧未截断整键缺省,前端不得依赖恒在)。
++export interface WireEntry {
++  id: string;
++  kind: "text" | "files";
++  text?: string;
++  text_truncated?: boolean;
++  chars: number;
++  files: WireEntryFile[];
++  total_size: number;
++  origin_device: string;
++  last_device: string;
++  last_copied_ms: number;
++  thumbs_n: number;
++  truncated_total?: number;
++}
++
++/// clipboard.list 分页(daemon {entries,total};total = 过滤后计数,
++/// offset 越界空窗不减 total)。
++export interface ClipListPage {
++  entries: WireEntry[];
++  total: number;
++}
++
++/// 双页:current = 每 last_device 最新卡片;history = 全量过滤面。
++export type ClipTab = "current" | "history";
++/// 类型过滤(history 页;current 页投影不作用)。
++export type ClipFilter = "all" | "text" | "files";
++
++/// list 缺省页长(daemon CLIP_LIST_LIMIT_DEFAULT 对齐;帽 200 在 daemon
++/// 侧钳制,UI 不设第二把尺)。
++export const CLIP_LIST_DEFAULT_LIMIT = 60;
++
++/// list 参数装配(纯函数,单测钉缺省填充):tab 恒显式(current/history
++/// 双页语义不同,不靠 daemon 缺省 history);filter/q/offset/limit 缺省
++/// 填 all/""/0/60。参数全量显式发送,桥面(daemon_list 同款)不再整形。
++export function clipListParams(
++  tab: ClipTab,
++  filter: ClipFilter = "all",
++  q = "",
++  offset = 0,
++  limit = CLIP_LIST_DEFAULT_LIMIT,
++): { tab: ClipTab; filter: ClipFilter; q: string; offset: number; limit: number } {
++  return { tab, filter, q, offset, limit };
++}
++
++/// `clipboard.list {tab,filter,q,offset,limit}` → {entries,total}。
++export async function listClipboard(
++  tab: ClipTab,
++  filter?: ClipFilter,
++  q?: string,
++  offset?: number,
++  limit?: number,
++): Promise<ClipListPage> {
++  return invoke<ClipListPage>("clipboard_list", clipListParams(tab, filter, q, offset, limit));
++}
++
++/// `clipboard.get {id}` → 条目全文(text 完整无 4 KiB 预览帽)。未知 id
++/// 抛业务错(code 1)。
++export async function getEntry(id: string): Promise<WireEntry> {
++  return invoke<WireEntry>("clipboard_get", { id });
++}
++
++/// `clipboard.thumb {id,index}` → {jpeg_b64}(blob 缺席/越界 = 业务错,
++/// UI 回退类型图标)。index 0 基,须 < thumbs_n。
++export async function getThumb(id: string, index: number): Promise<{ jpeg_b64: string }> {
++  return invoke<{ jpeg_b64: string }>("clipboard_thumb", { id, index });
++}
++
++/// `clipboard.confirm {id}` → {ok:true}(确定=粘贴语义:翻 last_device/
++/// last_copied_ms + 粘贴面交 clipwin——文字写系统剪切板/文件挂延迟渲染
++/// 壳;事件无条件广播,UI 刷新面必达)。
++export async function confirmEntry(id: string): Promise<{ ok: boolean }> {
++  return invoke<{ ok: boolean }>("clipboard_confirm", { id });
++}
++
++/// `clipboard.delete {id}` → {ok:true}(墓碑+广播;幂等恒 ok)。
++export async function deleteEntry(id: string): Promise<{ ok: boolean }> {
++  return invoke<{ ok: boolean }>("clipboard_delete", { id });
++}
++
++/// `clipboard.import {}` → {entry_id:null,pending:true}(本波形态:
++/// CaptureNow 入 clipwin 命令缝即返,真读取随 clipwin 接线演进)。
++export async function importClipboard(): Promise<{ entry_id: string | null; pending: boolean }> {
++  return invoke<{ entry_id: string | null; pending: boolean }>("clipboard_import", undefined);
++}
++
++/// `clipboard.capture_get {}` → {enabled}(settings 权威,默认关)。
++export async function captureGet(): Promise<{ enabled: boolean }> {
++  return invoke<{ enabled: boolean }>("clipboard_capture_get", undefined);
++}
++
++/// `clipboard.capture_set {enabled}` → {ok:true}(落 settings 持久化 +
++/// 沿命令缝通知 clipwin 挂/摘监听)。
++export async function captureSet(enabled: boolean): Promise<{ ok: boolean }> {
++  return invoke<{ ok: boolean }>("clipboard_capture_set", { enabled });
++}
++
++// ---------- 事件面 ----------
++
++/// 变更事件窗口名(daemon event.clipboard_changed 经桥转发;payload =
++/// {ids:[…]},UI 全量刷新足够)。
++export const EV_CLIPBOARD_CHANGED = "daemon://clipboard_changed";
++
++/// 剪切板窗打开路由事件窗口名(单实例回调转发,镜像 daemon://open-update)。
++export const EV_OPEN_CLIPBOARD = "daemon://open-clipboard";
++
++/// 订阅剪切板变更事件(payload {ids} 拆包直递)。高频连发场景(批量
++/// 记条/对端 push)建议配 [`ClipChangedCoalescer`] 合并后整单重拉。
++export function onClipboardChanged(
++  cb: (ids: string[]) => void,
++): Promise<UnlistenFn> {
++  return listen<{ ids: string[] }>(EV_CLIPBOARD_CHANGED, (e) => cb(e.payload.ids));
++}
++
++/// 订阅剪切板窗打开路由事件(Task 11):daemon Alt+Shift+V 热键拉起
++/// ui.exe --clipboard-page → 第二实例退出 + 单实例回调转发本事件,主窗
++/// 前端据此调 openClipboardWindow()。
++export function clipboardPageRequested(cb: () => void): Promise<UnlistenFn> {
++  return listen(EV_OPEN_CLIPBOARD, () => cb());
++}
++
++/// 取走冷启动 `--clipboard-page` 路由标记(Task 11,镜像
++/// takeOpenUpdateRequest):ui.exe 直接带参启动(无既有实例转发)时
++/// Rust 侧置位;取走即清,幂等。主窗前端挂载时拉一次,有标记即开剪切板
++/// 独立窗——与加载耗时解耦的确定式开页面。
++export async function takeClipboardPageRequest(): Promise<boolean> {
++  return invoke<boolean>("take_clipboard_page_request", undefined);
++}
++
++/// 开/置前超级剪切板独立窗(Task 11):单例复用(在场即置前),缺席
++/// 运行时创建。侧栏按钮与热键路由双入口共用。
++export async function openClipboardWindow(): Promise<void> {
++  return invoke<void>("open_clipboard_window", undefined);
++}
++
++/// 关闭超级剪切板独立窗(页面 Esc/X 收口;窗 label 定点,仅剪切板页调)。
++export async function closeClipboardWindow(): Promise<void> {
++  return invoke<void>("close_clipboard_window", undefined);
++}
++
++// ---------- 变更静默窗合并 ----------
++
++/// 静默窗长(毫秒):人手速内连发(批量删除/对端 push 连发)收敛为一轮
++/// 刷新的上界延迟——窗内新事件重置计时,末发后满窗才回调。
++export const CLIP_CHANGED_QUIET_MS = 120;
++
++/// clipboard_changed 去抖合并器(纯逻辑,单测直驱):push 进的 id 集
++/// 在静默窗内累积,末次 push 后满窗一次回调(按首见序去重合并)。经典
++/// 尾沿去抖语义:窗内新 push 重置计时。卸载走 [`dispose`](挂起窗取消,
++/// 不再触发)。
++export class ClipChangedCoalescer {
++  private readonly pending = new Set<string>();
++  private timer: ReturnType<typeof setTimeout> | null = null;
++
++  constructor(
++    private readonly fire: (ids: string[]) => void,
++    private readonly quietMs: number = CLIP_CHANGED_QUIET_MS,
++  ) {}
++
++  /// 记入一批变更 id 并重置静默窗(经典去抖:窗内新 push 推迟回调)。
++  push(ids: readonly string[]): void {
++    if (ids.length === 0) return;
++    for (const id of ids) this.pending.add(id);
++    if (this.timer != null) clearTimeout(this.timer);
++    this.timer = setTimeout(() => {
++      this.timer = null;
++      const out = [...this.pending];
++      this.pending.clear();
++      if (out.length > 0) this.fire(out);
++    }, this.quietMs);
++  }
++
++  /// 收口(组件卸载):取消挂起窗并清累积集,之后不再触发。
++  dispose(): void {
++    if (this.timer != null) clearTimeout(this.timer);
++    this.timer = null;
++    this.pending.clear();
++  }
++}
+diff --git a/ui/vite.config.ts b/ui/vite.config.ts
+index 9765b3d..217e6b9 100644
+--- a/ui/vite.config.ts
++++ b/ui/vite.config.ts
+@@ -3,26 +3,28 @@ import react from "@vitejs/plugin-react";
+ // @ts-expect-error type error without @types/node package
+ import process from "node:process";
+ const host = process.env.TAURI_DEV_HOST;
+ 
+ // https://vite.dev/config/
+ export default defineConfig(() => ({
+   plugins: [react()],
+ 
+   // 多页入口(V4-1 T20):主窗 index.html + 独立预览窗 previewer.html
+   // (⧉ 弹出,preview_popout 起 WebWindow 载之;单文件纪律对主窗 dist 面
+-  // 不变,previewer.html 只多出自身 chunk)。
++  // 不变,previewer.html 只多出自身 chunk)。V4-2 Task 11 增超级剪切板
++  // 独立窗 clipboard.html(open_clipboard_window 起 WebWindow 载之)。
+   build: {
+     rollupOptions: {
+       input: {
+         main: "index.html",
+         previewer: "previewer.html",
++        clipboard: "clipboard.html",
+       },
+     },
+   },
+ 
+   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
+   //
+   // 1. prevent Vite from obscuring rust errors
+   clearScreen: false,
+   // 2. tauri expects a fixed port, fail if that port is not available
+   server: {

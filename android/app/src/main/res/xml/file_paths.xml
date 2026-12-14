@@ -3,7 +3,10 @@
      (UpdateController 下载目录,mtdss-<ver>.apk 就位名),拉起系统安装器时
      经此授权读。V4-1 T23 起追加 cache 面:预览屏「用其他应用打开」把在场
      句柄 raw 拷 {cacheDir}/preview-open/(当次拷贝,目录自净),经 content://
-     授权系统打开器读。其余文件分享场景走 SAF,不经 FileProvider。 -->
+     授权系统打开器读。其余文件分享场景走 SAF,不经 FileProvider。
+     V4-2m T6 起追加 clip_share 面:位图卡「复制」把 thumbs[0] JPEG 落
+     {cacheDir}/clip_share/(过龄自净,ClipboardWriter.pruneStale),经
+     content:// 进 ClipData.newUri 写系统剪贴板,粘出端按 URI 读。 -->
 <paths>
     <files-path
         name="updates"
@@ -11,4 +14,7 @@
     <cache-path
         name="preview-open"
         path="preview-open/" />
+    <cache-path
+        name="clip_share"
+        path="clip_share/" />
 </paths>

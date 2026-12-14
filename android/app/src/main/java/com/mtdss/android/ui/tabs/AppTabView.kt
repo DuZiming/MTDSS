@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.mtdss.android.Graph
 import com.mtdss.android.engine.MtdssEngine
@@ -32,6 +33,8 @@ import com.mtdss.android.ipc.ConnState
 import com.mtdss.android.ipc.DirEntry
 import com.mtdss.android.ipc.DirectoryDevice
 import com.mtdss.android.ui.browse.BrowseScreen
+import com.mtdss.android.ui.clipboard.ClipboardScreen
+import com.mtdss.android.ui.common.AppIcons
 import com.mtdss.android.ui.common.CapsuleNavBar
 import com.mtdss.android.ui.common.CapsuleTabGlyph
 import com.mtdss.android.ui.common.CapsuleTabSpec
@@ -42,6 +45,10 @@ import com.mtdss.android.ui.profile.ProfileScreen
 import com.mtdss.android.ui.tasks.TasksScreen
 import com.mtdss.android.ui.theme.SynshuColors
 import com.mtdss.android.ui.theme.SynshuSemantic
+import com.mtdss.android.ui.tools.BallEnabledState
+import com.mtdss.android.ui.tools.BallPosStore
+import com.mtdss.android.ui.tools.FloatingToolBall
+import com.mtdss.android.ui.tools.ToolSpec
 
 /**
  * 四标签枚举(spec docs/superpowers/specs/2026-11-08-mtdss-v3p4-android-design.md
@@ -112,6 +119,25 @@ fun AppTabView(
     var favPickRequest by rememberSaveable(stateSaver = FavPickRequestSaver) {
         mutableStateOf<FavPickRequest?>(null)
     }
+
+    // 剪切板页开合(V4-2m T4):悬浮球菜单「剪切板」点开;壳级 saveable
+    // (旋转/进程恢复不丢开合位,沿 browseTarget 形态)。导航裁定 = 壳内
+    // overlay(非路由:AppNav 只 owns 登录门;非 Dialog:态在壳域存续)。
+    // 系统返回 = 关页不弹壳——BackHandler 在 ClipboardScreen **页内**(评审
+    // Fix1 #1:壳级注册早于 tab 屏,BrowseScreen/ProfileScreen 等后组局的
+    // 处理器会反超优先级,页开着按返回反而命中被遮屏的处理器;页内注册 =
+    // 页挂载期间恒最后组局 = 恒最优先,关页即随页卸载,零残缝)。
+    var clipOpen by rememberSaveable { mutableStateOf(false) }
+
+    // 悬浮球显隐(V4-2m T8;终审修复波 Finding 1 改单源):三面(壳
+    // FloatingToolBall / 主设置页 SettingsScreen 行 / 剪切板 ⚙ 面)共写
+    // BallEnabledState 同一快照态 + 同落 BallPosStore.ENABLED_KEY 档。壳
+    // 挂载自档回填一次(旋转/进程恢复读档不丢),此后读写皆走单源——任
+    // 一面翻转壳随重组收敛(球关不再锁死,主设置页恒可重开)。
+    val ballContext = LocalContext.current
+    val ballStore = remember { BallPosStore(ballContext) }
+    remember(ballStore) { BallEnabledState.load(ballStore) }
+    val ballEnabled = BallEnabledState.enabled.value
 
     val bootError = bootErrorText(engine)
     val reconnecting = bootError == null &&
@@ -218,6 +244,35 @@ fun AppTabView(
                 ReconnectingBanner(Modifier)
             }
         }
+        // 剪切板页(V4-2m T4):全屏壳内覆盖面,实体背景(surface)自盖 tab
+        // 面;声明在横幅之后、悬浮球之前 = z 序 tab 面 < 横幅 < 剪切板页 <
+        // 悬浮球(球恒顶层可拖,裁定保位)。T8:悬浮球显隐态/翻转回调下传
+        // ⚙ 设置面。
+        if (clipOpen) {
+            ClipboardScreen(
+                graph = graph,
+                onClose = { clipOpen = false },
+                ballEnabled = ballEnabled,
+                onBallEnabledChange = { next ->
+                    // 终审修复波 Finding 1:写显隐单源(快照 + 档同落),
+                    // 主设置页与 ⚙ 面同一写口,壳随快照翻转重组收敛。
+                    BallEnabledState.set(ballStore, next)
+                },
+            )
+        }
+        // 悬浮球工具入口(V4-2m T3):根 Box 顶层叠加(横幅之上),覆盖全
+        // tab 但 app 级(壳内,非系统层窗);enabled 档面持久(T8 设置面接
+        // 线,原壳级常 true 占位退役);菜单首枚「剪切板」(key "clipboard"
+        // 逐字 = 导航契约,T4 接剪切板页开合)
+        FloatingToolBall(
+            menu = listOf(
+                ToolSpec(key = "clipboard", glyph = AppIcons.toolClipboard, label = "剪切板"),
+            ),
+            onTool = { spec ->
+                if (spec.key == "clipboard") clipOpen = true
+            },
+            enabled = ballEnabled,
+        )
     }
 }
 

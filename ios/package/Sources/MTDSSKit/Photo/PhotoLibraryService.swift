@@ -9,9 +9,9 @@
 /// 模型纯 Foundation:
 /// - ``PhotoLibraryPermission``:iOS 照片授权四态(restricted 并入 denied
 ///   ——不可用即出指引面,不区分成因);
-/// - ``PhotoAlbum``:相册(最近项目 = `isRecents` 置顶默认档,计数 = 照片数
+/// - ``PhotoAlbum``:相册(最近项目 = `isRecents` 置顶默认档,计数 = 媒体数
 ///   ——0x06 目录项 children 的数据源);
-/// - ``PhotoAsset``:单张照片(原始文件名 + 拍摄时间 + 资源字节数——0x06
+/// - ``PhotoAsset``:单张照片/视频(原始文件名 + 拍摄时间 + 资源字节数——0x06
 ///   文件项 name/size/mtime 的数据源;photo_id 引擎面凭据 = `id`);
 /// - ``PhotoServeEntry``:0x06 条目的线上形态(编解码钉测)。
 import Foundation
@@ -28,8 +28,8 @@ public enum PhotoLibraryPermission: Equatable, Sendable {
     case limited
 }
 
-/// 相册(最近项目 = `isRecents` 恒首的默认档;count = 相册内照片数,
-/// v1 只面照片,视频不计)。
+/// 相册(最近项目 = `isRecents` 恒首的默认档;count = 相册内媒体数,
+/// R1#5b 起照片+视频)。
 public struct PhotoAlbum: Equatable, Sendable, Identifiable, Hashable {
     public let id: String
     public let name: String
@@ -45,8 +45,8 @@ public struct PhotoAlbum: Equatable, Sendable, Identifiable, Hashable {
     }
 }
 
-/// 单张照片(v1 照片 only;视频不入照片根——durationSecs 随照片根视频化
-/// 既有实现即携,机会主义在册面 V4-1 T21)。
+/// 单张照片/视频(R1#5b 起照片根含视频;durationSecs = 视频行时长,
+/// 图片 0——0x06 面时长仅 >0 在场,对端时长角标即视频判)。
 public struct PhotoAsset: Equatable, Sendable, Identifiable, Hashable {
     public let id: String
     /// 原始文件名(如 IMG_1234.HEIC;实现方取资源面原始名,缺省 nil 走回退命名)。
@@ -117,10 +117,10 @@ public protocol PhotoLibraryService: Sendable {
     /// 相册列表(最近项目恒首;其后用户相册;空 = [])。
     func albums() async throws -> [PhotoAlbum]
 
-    /// 相册内照片(照片 only,新→旧;`albumId` = nil 走最近项目缺省档)。
+    /// 相册内媒体(照片+视频,R1#5b;新→旧;`albumId` = nil 走最近项目缺省档)。
     func assets(albumId: String?) async throws -> [PhotoAsset]
 
-    /// 导出原始字节到目录(保原始 HEIC/JPG 不转码;文件名 = 发送命名规则,
+    /// 导出原始字节到目录(保原始 HEIC/JPG/MOV 不转码;文件名 = 发送命名规则,
     /// 批内撞名顺延;返回落盘文件 URL,顺序 = ids 序)。
     func exportAssets(ids: [String], to directory: URL) async throws -> [URL]
 
@@ -129,8 +129,8 @@ public protocol PhotoLibraryService: Sendable {
     /// 即关——SCM_RIGHTS 交付后应答器关本侧,引擎侧副本自主生命周期);
     /// 未卸载到本机的 iCloud 优化项抛 `.icloudNotLocal`(T25 UI「原件在
     /// iCloud,需先下载」提示语义;桥上拒开词面 = `icloud_not_local`,
-    /// 引擎侧落既有导出回退)。v1 照片根仅图片;视频臂(AVURLAsset 原流
-    /// URL)随照片根视频化挂接。
+    /// 引擎侧落既有导出回退)。图片 = fullSizeImageURL,视频 = AVURLAsset
+    /// 原流 URL(照片根视频化 R1#5b 后视频行在册即走本臂)。
     func openSeekable(photoId: String) async throws -> Int32
 
     /// 系统缩略图快径(field r26d 相册卡顿根修):photoId → ≤w 宽 JPEG

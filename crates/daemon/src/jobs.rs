@@ -733,6 +733,11 @@ struct JobMut {
     /// 时显示面被下限托住,跨轮序列单调不回落)。
     landed_base: u64,
     files_done_base: u64,
+    /// 总量下限(R4k):download 起卡只有路径无尺寸,meta.bytes_total 恒
+    /// 0(快照恒 0 → 进度条恒空的根因)。发起侧已知精确总量时(粘贴
+    /// claim 的大小表)经 [`JobCore::seed_total_floor`] 回填,快照取
+    /// max(meta, floor)——meta 不可变纪律不破(与 landed_base 同面)。
+    total_floor: u64,
     /// 策略 skip 命中数(M4b 移交债①;local_copy 驱动终局前一次性回填)。
     skipped: u64,
     /// 中继兜底标记(v2-P1c T5;兜底生效即置位,直连恒 false)。
@@ -805,6 +810,7 @@ impl JobCore {
                 last_store_write: None,
                 landed_base: 0,
                 files_done_base: 0,
+                total_floor: 0,
                 round_ok: false,
                 publish: PublishPhase::NotApplicable,
                 error: None,
@@ -834,7 +840,7 @@ impl JobCore {
             files_done: m.files_done_base.max(m.done.len() as u64),
             files_total: self.meta.files_total,
             bytes_done,
-            bytes_total: self.meta.bytes_total,
+            bytes_total: self.meta.bytes_total.max(m.total_floor),
             speed_bps: crate::ops::ema_speed(&m.samples, SPEED_WINDOW_MS),
             skipped: m.skipped,
             relay: m.relay,
@@ -1137,6 +1143,18 @@ impl JobCore {
         }
         m.landed_base = m.landed_base.max(bytes);
         m.files_done_base = m.files_done_base.max(files);
+        self.emit_locked(&m, None);
+    }
+
+    /// 总量下限回填(R4k 进度条根修):仅当回填值更大才生效(幂等向上,
+    /// 不与清单/其他回填打架)+ 即发一帧(UI 立即拿到分母)。终态不回填
+    /// (迟到种子无消费面)。
+    fn seed_total_floor(&self, bytes_total: u64) {
+        let mut m = lock_ok(&self.m);
+        if is_terminal_state(&m.state) || bytes_total <= m.total_floor {
+            return;
+        }
+        m.total_floor = bytes_total;
         self.emit_locked(&m, None);
     }
 
@@ -3053,6 +3071,15 @@ impl Jobs {
         let core = lock_ok(&self.map).get(id).map(|h| h.core.clone());
         if let Some(core) = core {
             core.seed_reinitiate_floor(bytes, files);
+        }
+    }
+
+    /// download 作业总量回填(R4k 进度条根修,粘贴 claim 面):id 缺失
+    /// (已终态退役)静默放过。
+    pub(crate) fn seed_total_floor(&self, id: &str, bytes_total: u64) {
+        let core = lock_ok(&self.map).get(id).map(|h| h.core.clone());
+        if let Some(core) = core {
+            core.seed_total_floor(bytes_total);
         }
     }
 
@@ -5116,6 +5143,9 @@ async fn upload_driver(
         // 行同名(接收端非空采纳;旧接收端忽略未知字段,互通不破)
         display_name: core.meta.name.clone(),
         policy: job.policy.clone(),
+        // R6g:建卡 meta.rel_sizes 的合计(建表后扫描面已入 meta)——
+        // 接收端匿名卡进度分母清单前托底
+        total_bytes: core.meta.rel_sizes.values().sum::<u64>(),
     };
     // 源表物化(v2-P3 T4):路径形态 collect_items 展开(阻塞走盘,
     // collect_items 逻辑零改动);bridge 形态经 SourceResolver 逐文件
@@ -5444,6 +5474,9 @@ async fn download_network_phase(state: &Arc<DaemonState>, core: Arc<JobCore>, jo
             &job.old_rels,
             // V3-1 §6:任务代表名随编排下发(建卡算好的那一个串)
             &core.meta.name,
+            // R6g:meta.bytes_total(download 起卡为 0——上传侧的 src 端
+            // stat 合计在此不可得,留 0 待源端真值;若建卡面已知则托底)
+            core.meta.bytes_total,
         )
         .await
     {
@@ -5830,6 +5863,9 @@ async fn remote_copy_driver(state: Arc<DaemonState>, core: Arc<JobCore>, job: Re
             &job.old_rels,
             // V3-1 §6:任务代表名随编排下发(建卡算好的那一个串)
             &core.meta.name,
+            // R6g:meta.bytes_total(download 起卡为 0——上传侧的 src 端
+            // stat 合计在此不可得,留 0 待源端真值;若建卡面已知则托底)
+            core.meta.bytes_total,
         )
         .await
     {
@@ -7586,6 +7622,59 @@ mod tests {
         let m = lock_ok(&core.m);
         let s = core.snap_locked(&m);
         s.bytes_done
+    }
+
+    /// R4k 进度条根修钉:download 起卡 meta.bytes_total=0(路径发起无尺
+    /// 寸),seed_total_floor 回填后快照/帧分母 = floor;终态迟到回填丢弃;
+    /// 更小的回填不回退。
+    #[tokio::test]
+    async fn seed_total_floor_lifts_snapshot_denominator() {
+        let state = test_state("tf");
+        let id = "tf:1".to_string();
+        let meta = JobMeta {
+            files_total: 2,
+            bytes_total: 0, // download 起卡真身:路径发起,总量未知
+            rel_sizes: HashMap::new(),
+            rels: Vec::new(),
+            name: "x".into(),
+            src: "s".into(),
+            dst: "d".into(),
+            src_job: String::new(),
+        };
+        let core = Arc::new(JobCore::new(
+            id.clone(),
+            "download",
+            meta,
+            state.events(),
+            state.jobs().count.clone(),
+            None,
+        ));
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        lock_ok(&state.jobs().map).insert(
+            id.clone(),
+            JobHandle {
+                core: core.clone(),
+                pause: PauseGate::new(),
+                cancel_tx,
+                task: Mutex::new(None),
+                round: Mutex::new(None),
+            },
+        );
+        core.begin_running(false);
+        let mut evs = state.events().subscribe();
+        assert_eq!(core.snap().bytes_total, 0, "回填前分母恒 0(病像)");
+        state.jobs().seed_total_floor(&id, 4096);
+        let f = evs.try_recv().expect("回填随事件帧出门(UI 立即拿分母)");
+        assert_eq!(f.method, "event.transfer", "地板帧");
+        assert_eq!(f.params["bytes_total"].as_u64(), Some(4096), "分母托起");
+        assert_eq!(core.snap().bytes_total, 4096, "快照同口径");
+        // 更小回填:不回退(清单/多源回填不打架)
+        state.jobs().seed_total_floor(&id, 100);
+        assert_eq!(core.snap().bytes_total, 4096, "只增不减");
+        // 终态迟到回填:丢弃
+        core.finish("done", None);
+        state.jobs().seed_total_floor(&id, 999_999);
+        assert_eq!(core.snap().bytes_total, 4096, "终态回填不生效");
     }
 
     #[tokio::test]

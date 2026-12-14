@@ -1,0 +1,221 @@
+# Review package: fbbb9aa..6460730
+
+## Commits
+6460730 fix(v4p2): 当前页三修——缩略图缓存上界/动量单档/滚轮监听复挂
+
+## Files changed
+ ui/src/clipboard/CurrentPage.tsx | 43 ++++++++++++++++++++++++++++------------
+ ui/src/clipboard/EntryCard.tsx   | 30 +++++++++++++++++++---------
+ 2 files changed, 51 insertions(+), 22 deletions(-)
+
+## Diff
+diff --git a/ui/src/clipboard/CurrentPage.tsx b/ui/src/clipboard/CurrentPage.tsx
+index 4105efb..59eefdf 100644
+--- a/ui/src/clipboard/CurrentPage.tsx
++++ b/ui/src/clipboard/CurrentPage.tsx
+@@ -27,23 +27,27 @@ import { confirmEntry, listClipboard, type WireEntry } from "../lib/clipboardwir
+ import { daemonDevices } from "../lib/daemon";
+ import type { DeviceInfo } from "../lib/derived";
+ import { deviceColorMap } from "../lib/favorites";
+ 
+ /// 叠卡几何:后卡露 12px 底边(spec §5),最多可视 4 层(更深的盖在层下,
+ /// 淡出防重复边),叠位区底部留 4 层储备。
+ const PEEK_STEP = 12;
+ const MAX_PEEK = 4;
+ const PEEK_RESERVE = PEEK_STEP * MAX_PEEK;
+ 
+-/// 滚轮翻一档的增量阈值(dpi/ notch 折算:一格 notch ≈100,触控板单事件
+-/// 常 1-20;累计过阈翻一档并清零,动量流自然限速)。
++/// 滚轮翻面语义(单手势单档,评审 F2):
++/// - 静默间隔 >QUIET_WHEEL_MS 无滚轮事件 = 新手势(重置累计与单翻闩);
++/// - 同手势内累计过 WHEEL_STEP 只翻一档并闩住,动量长尾(触控板一滑
++///   连发数百 px/数十事件)被闩吞掉,不再一路翻到底;
++/// - 鼠标一格 notch(事件 ≈100px、间隔通常 >静默窗)仍一格一翻。
+ const WHEEL_STEP = 24;
++const QUIET_WHEEL_MS = 160;
+ 
+ /// 窗内小 toast / 内联错误自清时长(确认成功回执短驻;错误行稍长)。
+ const TOAST_TTL_MS = 2000;
+ const ERR_TTL_MS = 4000;
+ 
+ // ---------- 样式(内联 + token) ----------
+ 
+ const rootStyle: CSSProperties = {
+   position: "relative",
+   display: "flex",
+@@ -168,28 +172,32 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
+   const [flip, setFlip] = useState(0);
+   const [confirmBusy, setConfirmBusy] = useState(false);
+   const [toast, setToast] = useState<string | null>(null);
+   const [errLine, setErrLine] = useState<string | null>(null);
+ 
+   /// 首拉判位 ref:失败时无旧数据才落错误面;有旧数据静默保旧。
+   const loadedRef = useRef(false);
+   /// wheel 处理器读卡组长度用(ref 免重绑监听器)。
+   const countRef = useRef(0);
+   const stackRef = useRef<HTMLDivElement | null>(null);
++  /// 滚轮手势态(累计增量/单翻闩/末事件时刻,performance.now 单调)。
+   const accRef = useRef(0);
++  const latchRef = useRef(false);
++  const lastWheelRef = useRef(0);
+ 
+   const cards = useMemo(() => (entries != null ? currentCards(entries) : null), [entries]);
+   /// 翻面索引渲染期钳制(卡组缩水/重拉后不悬空)。
+   const idx = cards != null && cards.length > 0 ? Math.min(flip, cards.length - 1) : 0;
+-  /// 卡组在场布尔(wheel 监听绑定的 effect 键;装载分支里 stackRef 尚空,
+-  /// 挂载即绑会扑空,须待叠卡分支上屏后绑)。
+-  const cardsPresent = cards != null;
++  /// 叠卡上屏布尔(wheel 监听绑定的 effect 键):装载/错误/**空态**分支
++  /// stack 都不在场(ref 空)——空→复填后 effect 须重跑重绑(评审 F3,
++  /// 仅判 cards != null 会漏空态回填)。
++  const stackMounted = cards != null && cards.length > 0;
+ 
+   /// 设备名/点色投影(devices 快照失败 → null,卡面回退 id/中性点)。
+   const nameById = useMemo(() => {
+     const m = new Map<string, string>();
+     for (const d of devices ?? []) m.set(d.device_id, d.name ?? d.device_id);
+     return m;
+   }, [devices]);
+   const colorById = useMemo(
+     () => (devices != null ? deviceColorMap(devices) : new Map<string, string>()),
+     [devices],
+@@ -223,42 +231,50 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
+   useEffect(() => {
+     void reload();
+   }, [reload, refreshKey]);
+ 
+   /// 卡组长度镜像(effect 同步,不在渲染期写 ref);wheel 处理器事件期读。
+   useEffect(() => {
+     countRef.current = cards?.length ?? 0;
+   }, [cards]);
+ 
+   /// 滚轮翻面(原生非 passive;React 根面 wheel 监听 passive 化,
+-  /// preventDefault 会失效——翻面绝不滚动壳页)。增量累计过阈翻一档,
+-  /// 首尾钳制;0/1 张卡不响应。仅动本地索引,零剪贴板侧效应。依赖
+-  /// cardsPresent:装载/错误分支上 stackRef 为空,叠卡上屏后才绑得上。
++  /// preventDefault 会失效——翻面绝不滚动壳页)。单手势单档(见
++  /// QUIET_WHEEL_MS 注):静默间隔开新手势,同手势累计过阈只翻一档并闩,
++  /// 动量长尾不连翻;首尾钳制;≤1 张卡不响应。仅动本地索引,零剪贴板
++  /// 侧效应。依赖 stackMounted:装载/错误/空态分支 stack 不上屏,空→
++  /// 复填(及装载→上屏)后 effect 重跑重绑(评审 F3)。
+   useEffect(() => {
+-    if (!cardsPresent) return;
++    if (!stackMounted) return;
+     const el = stackRef.current;
+     if (el == null) return;
+     const onWheel = (e: WheelEvent): void => {
+       const n = countRef.current;
+       if (n <= 1) return;
+       const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+       if (d === 0) return;
+       e.preventDefault();
++      const now = performance.now();
++      if (now - lastWheelRef.current > QUIET_WHEEL_MS) {
++        accRef.current = 0; // 静默间隔 = 新手势:重置累计与单翻闩
++        latchRef.current = false;
++      }
++      lastWheelRef.current = now;
+       accRef.current += d;
+-      if (Math.abs(accRef.current) < WHEEL_STEP) return;
+-      const dir = accRef.current > 0 ? 1 : -1;
++      if (latchRef.current || Math.abs(accRef.current) < WHEEL_STEP) return;
++      latchRef.current = true; // 本手势已翻:吞后续动量
+       accRef.current = 0;
+-      setFlip((i) => Math.min(n - 1, Math.max(0, i + dir)));
++      setFlip((i) => Math.min(n - 1, Math.max(0, i + (d > 0 ? 1 : -1))));
+     };
+     el.addEventListener("wheel", onWheel, { passive: false });
+     return () => el.removeEventListener("wheel", onWheel);
+-  }, [cardsPresent]);
++  }, [stackMounted]);
+ 
+   /// toast / 内联错误自清(短驻回执,不堆叠——单槽后到换前)。
+   useEffect(() => {
+     if (toast == null) return;
+     const h = window.setTimeout(() => setToast(null), TOAST_TTL_MS);
+     return () => window.clearTimeout(h);
+   }, [toast]);
+   useEffect(() => {
+     if (errLine == null) return;
+     const h = window.setTimeout(() => setErrLine(null), ERR_TTL_MS);
+@@ -310,20 +326,21 @@ export default function CurrentPage({ refreshKey = 0 }: { refreshKey?: number })
+           <div style={emptyStyle}>{t("clipcur.empty")}</div>
+         </div>
+       </div>
+     );
+   }
+ 
+   return (
+     <div style={rootStyle}>
+       <div style={stackStyle} ref={stackRef}>
+         {cards.map((e, j) => {
++          if (j < idx) return null; // 已翻过的新卡:全遮无交互,不进 DOM(评审 M②)
+           const isTop = j === idx;
+           const step = Math.min(Math.max(j - idx, 0), MAX_PEEK);
+           const badge = badgeOf(e.last_device);
+           return (
+             <div
+               key={e.id}
+               style={{
+                 ...cardSlotStyle,
+                 transform: `translateY(${step * PEEK_STEP}px)`,
+                 zIndex: isTop ? cards.length + 1 : cards.length - j,
+diff --git a/ui/src/clipboard/EntryCard.tsx b/ui/src/clipboard/EntryCard.tsx
+index 57534dc..a43b85f 100644
+--- a/ui/src/clipboard/EntryCard.tsx
++++ b/ui/src/clipboard/EntryCard.tsx
+@@ -27,33 +27,45 @@ const NAME_PREVIEW = 3;
+ /// tintKey → 淡染底色变量(generic/folder 无专属 --icon-tint-*,回退页缘
+ /// 色——icons.tsx TINT_FILL generic 臂同源裁定;文件条目不涉 folder)。
+ function tintVar(tint: FileTypeTintKey): string {
+   return tint === "generic" || tint === "folder"
+     ? "var(--icon-file-edge)"
+     : `var(--icon-tint-${tint})`;
+ }
+ 
+ // ---------- 缩略图懒取(会话级模块缓存) ----------
+ 
+-/// 缓存(模块级,key=`${id}:${index}`):值 = dataURL 或 null(取失败)。
+-/// 缩略图按 (id,index) 不可变(blob 引用计数在 daemon 侧),无失效面;
+-/// 并发去重同 Promise。体量:每张几 KB base64 × 条目数×≤4,会话窗自清。
++/// 缓存上界(FIFO 修剪):长驻窗面不再无界——400 键 ≈ 每张几 KB base64
++/// 共约 1-2 MB,窗口常开也不累积超此;Map 迭代序=插入序,删最旧即可。
++const THUMB_CACHE_CAP = 400;
++
++/// 缓存(模块级,key=`${id}:${index}`):值 = dataURL 的在途/已决 Promise。
++/// **同步入缓**——并发调用共享同一 Promise,天然去重;**失败即出缓**
++/// (catch 内 delete):瞬时 daemon 抖动不毒化格位,后续渲染重试,成功
++/// 才长驻(缩略图按 (id,index) 不可变,成功缓存无失效面)。
+ const thumbCache = new Map<string, Promise<string | null>>();
+ 
+ function fetchThumb(id: string, index: number): Promise<string | null> {
+   const key = `${id}:${index}`;
+-  let p = thumbCache.get(key);
+-  if (p == null) {
+-    p = getThumb(id, index)
+-      .then((r) => `data:image/jpeg;base64,${r.jpeg_b64}`)
+-      .catch(() => null);
+-    thumbCache.set(key, p);
++  const hit = thumbCache.get(key);
++  if (hit != null) return hit;
++  const p = getThumb(id, index)
++    .then((r) => `data:image/jpeg;base64,${r.jpeg_b64}`)
++    .catch(() => {
++      thumbCache.delete(key); // 失败不缓存:出格位,下次渲染重试
++      return null;
++    });
++  thumbCache.set(key, p);
++  while (thumbCache.size > THUMB_CACHE_CAP) {
++    const oldest = thumbCache.keys().next().value;
++    if (oldest == null || oldest === key) break; // 自卫:不删本请求
++    thumbCache.delete(oldest);
+   }
+   return p;
+ }
+ 
+ /// 单格缩略图装载:挂载即取(叠卡每张 ≤4 格,窗 420px 可见面小,无需
+ /// IntersectionObserver 门);迟火经 live 守卫丢弃,卸载不落态。
+ function useThumb(id: string, index: number): string | null {
+   const [url, setUrl] = useState<string | null>(null);
+   useEffect(() => {
+     let live = true;

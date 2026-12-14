@@ -67,6 +67,9 @@ struct AppTabView: View {
                 .padding(.top, 4)
             }
         }
+        // 同步写回反馈单槽(V4-2m T7,spec §4;文件指路/位图降级两词面由
+        // 决策面携带):R3#2 单槽化——本壳级挂载已收敛至应用根(MTDSSApp
+        // WindowGroup 链唯一一处 ToastModifier,消双计时器互掐)。
         // 受信终端审批弹窗(V3-1):任意屏面期间 event.approval 到达即弹——
         // 候选名/平台 + 审批码 + 同意/拒绝;「稍后」不应答(悬置会话由服务端
         // TTL 收口);应答在飞两键置灰,失败弹层内呈错误可重试。

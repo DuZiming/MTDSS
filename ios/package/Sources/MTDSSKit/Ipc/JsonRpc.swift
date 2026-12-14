@@ -93,6 +93,15 @@ public extension JSONValue {
         return try v.asDouble()
     }
 
+    /// 可空布尔投影:键缺失/JSON null → nil;存在但非布尔 → 违规。
+    /// (R3#1 transferring = 契约面首个**可选**布尔字段的读取缝,android
+    /// `asBooleanOrNull() ?: true` 同构——消费面以 `?? true` 兜旧 daemon 帧,
+    /// 缺字段 = 维持现行为,向后兼容。)
+    func optBool(_ key: String) throws -> Bool? {
+        guard let v = self[key], !v.isNull else { return nil }
+        return try v.asBool()
+    }
+
     func asDouble() throws -> Double {
         guard case .number(let raw) = self, let n = Double(raw) else {
             throw ContractViolationError("非数值: \(canonical)")

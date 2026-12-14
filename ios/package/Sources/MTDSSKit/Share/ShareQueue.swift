@@ -365,6 +365,9 @@ extension ShareQueueStore {
 public enum ShareQueueError: Error, Equatable {
     case metaMissing(id: String)
     case sizeMismatch(name: String, declared: Int64, actual: Int64)
+    /// R2#3:引用失效/空壳(手递 URL 指向的文件缺失、是目录或零字节)
+    /// ——壳拒发口径,装载臂抛出后按装载失败计数呈现。
+    case staleReference(name: String)
 }
 
 // MARK: - 消费面(主 App 回前台;send 闭包注入宿主可测)

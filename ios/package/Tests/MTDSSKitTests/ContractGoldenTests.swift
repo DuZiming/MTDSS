@@ -21,9 +21,41 @@ final class ContractGoldenTests: XCTestCase {
     /// 孤儿防护裁定行,防 golden 增枚误报)。
     /// V4-1 T4 曾裁定 preview_open/preview_close 暂列不移植、绑定随 T24/T25
     /// 入列——T24 起两枚已入 forms(平铺缩略图消费),退出行见 forms。
+    /// V4-2 裁定:超级剪切板为 PC-only 波(移动端 UI/方法随移动端波实装;
+    /// 内嵌 daemon 已被动接收/合并历史,仅不暴露客户端调用面),全部
+    /// clipboard req 形态暂列不移植——golden 仅解析校验。R1 重裁定:
+    /// confirm 改名 make_newest、copy/sync_get/sync_set 新增、import 摘除。
+    /// V4-2m iOS 波补记:capture_text 双件随安卓波(5c36e4d)入库,此处登记
+    /// 补齐(基线孤儿防护红清偿);clip* 客户端面字节锚由 ClipboardModelsTests
+    /// 伪 daemon 逐字节锁,不经 forms。
     private let notPortedForms: Set<String> = [
         "set_recv_dir",
         "roots.set",
+        "clipboard.capture_get",
+        "clipboard.capture_set",
+        "clipboard.capture_text",
+        "clipboard.copy",
+        "clipboard.copy.missing",
+        "clipboard.delete",
+        "clipboard.get",
+        "clipboard.get.files",
+        "clipboard.get.missing",
+        "clipboard.make_newest",
+        "clipboard.list",
+        "clipboard.list.current",
+        "clipboard.list.history",
+        "clipboard.list.page",
+        "clipboard.list.q",
+        "clipboard.sync_get",
+        "clipboard.sync_set",
+        "clipboard.thumb",
+        "clipboard.thumb.missing",
+        "clipboard.transfer_claim",
+        "clipboard.transfer_claim.text",
+        "clipboard.transfer_claim.missing",
+        "clipboard.transfer_start.dir_invalid",
+        "clipboard.transfer_start.text",
+        "clipboard.transfer_window_ack",
     ]
 
     /// 平台变体 golden(T6 安卓收件箱哨兵投影;iOS 收件箱 = App Documents 绝对
@@ -35,6 +67,10 @@ final class ContractGoldenTests: XCTestCase {
 
     /// 形态样本 golden(v2-P5 T5b:list resp 条目形状,children 可选面)。
     private let shapeVariants: Set<String> = ["list.resp.entries.json"]
+
+    /// 剪切板状态变体 golden(V4-2:capture_get 开启态投影;PC-only 波
+    /// 无客户端绑定,解析校验在「全量文件无遗漏」用例)。
+    private let clipboardVariants: Set<String> = ["clipboard.capture_get.enabled.json"]
 
     /// 登录步进变体 golden(V3-1:verify approval/limit 投影 + qr_status
     /// pending + kv not_found typed 错误;typed 解析在专项用例,forms 只锁
@@ -92,6 +128,8 @@ final class ContractGoldenTests: XCTestCase {
             XCTAssertEqual(p.skipped, 0)
             XCTAssertEqual(p.speedBps, 0)
             XCTAssertFalse(p.relay)
+            // R3#1:传输相位(golden 帧携带——queued 态 false = 准备窗)
+            XCTAssertFalse(p.transferring)
             XCTAssertNil(p.error)
         },
         "event.notify.json": { e in
@@ -116,6 +154,13 @@ final class ContractGoldenTests: XCTestCase {
         "event.data_changed.json": { e in
             XCTAssertEqual(e, .dataChanged(key: "favorites"), "event.data_changed 解析漂移")
         },
+        "event.clipboard_changed.json": { e in
+            XCTAssertEqual(
+                e,
+                .clipboardChanged(ids: ["80edc817b06c836c89e3536d8dc8b8d7608135c6d4d89b61166862ebab1be5e4"]),
+                "event.clipboard_changed 解析漂移"
+            )
+        },
     ]
 
     /// 客户端面全形态注册表:golden 形态名 → 类型化调用 + 结果断言
@@ -123,7 +168,7 @@ final class ContractGoldenTests: XCTestCase {
     private lazy var forms: [String: (MtdssRepository) async throws -> Void] = [
         "hello": { r in
             let v = try await r.hello()
-            XCTAssertEqual(v.version, "1.5.0")
+            XCTAssertEqual(v.version, "1.6.0")
             XCTAssertTrue(v.loggedIn)
             XCTAssertEqual(v.device?.deviceId, "10ba682c8ad13513971e8b56881aab8b")
             XCTAssertNil(v.device?.name)
@@ -324,6 +369,10 @@ final class ContractGoldenTests: XCTestCase {
             XCTAssertEqual(j3.state, "cancelled")
             XCTAssertEqual(j3.speedBps, 0)
             XCTAssertFalse(j3.relay)
+            // R3#1:传输相位(golden 帧携带;三行皆终态,false 兜底)
+            XCTAssertFalse(j1.transferring)
+            XCTAssertFalse(j2.transferring)
+            XCTAssertFalse(j3.transferring)
         },
         "transfer.pause": { r in
             try await r.transferPause(id: "3")
@@ -444,6 +493,7 @@ final class ContractGoldenTests: XCTestCase {
         }
         consumed.formUnion(platformVariants)
         consumed.formUnion(shapeVariants)
+        consumed.formUnion(clipboardVariants)
         consumed.formUnion(loginStepVariants)
         consumed.formUnion(qrApprovalVariants)
         consumed.formUnion(requestCodeVariants)
@@ -487,6 +537,34 @@ final class ContractGoldenTests: XCTestCase {
         let bare = DirEntry(name: "x", path: "/x", size: 0, mtimeMs: 0, isDir: true)
         XCTAssertNil(bare.children)
         XCTAssertEqual(BrowseFormat.subtitle(bare), "", "mtime 0 且数未知 → 纯空副文")
+    }
+
+    /// R3#1 transferring 相位可选键:缺字段 → true(旧 daemon 帧向后兼容,
+    /// 维持现行为);在场布尔逐值;非布尔 → 契约违规(optBool 严格口径不猜)。
+    func testTransferTransferringPhaseOptionalKeyDefaultsTrue() throws {
+        func base(with name: Bool) -> JSONValue {
+            var obj: [String: JSONValue] = [
+                "id": .string("1"), "kind": .string("upload"), "state": .string("running"),
+                "files_done": .int(0), "files_total": .int(1),
+                "bytes_done": .int(0), "bytes_total": .int(9),
+                "speed_bps": .int(0), "skipped": .int(0), "relay": .bool(false),
+                "error": .null,
+            ]
+            if name { obj["name"] = .string("样本.bin") }
+            return .object(obj)
+        }
+        func amended(_ base: JSONValue, _ extra: String, _ v: JSONValue) -> JSONValue {
+            guard case .object(var obj) = base else { return base }
+            obj[extra] = v
+            return .object(obj)
+        }
+        XCTAssertTrue(try TransferProgress(base(with: false)).transferring, "缺键 = true(旧帧兼容)")
+        XCTAssertTrue(try TransferJob(base(with: true)).transferring, "缺键 = true(旧帧兼容)")
+        XCTAssertFalse(try TransferProgress(amended(base(with: false), "transferring", .bool(false))).transferring)
+        XCTAssertFalse(try TransferJob(amended(base(with: true), "transferring", .bool(false))).transferring)
+        XCTAssertThrowsError(try TransferProgress(amended(base(with: false), "transferring", .string("yes")))) {
+            XCTAssertTrue($0 is ContractViolationError, "非布尔 = 违规,错误类型 \($0)")
+        }
     }
 
     /// 规范写出与 serde_json 字节口径一致(键序与转义)。

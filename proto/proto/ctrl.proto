@@ -59,7 +59,10 @@ message TransferPolicy { repeated string skip = 1; repeated string overwrite = 2
 // 会话/任务行同源显名;旧端不填(缺省空)= 接收端回退现状,互通不破。
 message OrchestrateRequest  { string job_id = 1; string to_device = 2; repeated string paths = 3;
                               string target_dir = 4; TransferPolicy policy = 5; repeated string old_rels = 6;
-                              string display_name = 7; }
+                              string display_name = 7;
+                              // R6g:发起端预扫字节合计(接收端 seed_total_floor 托进度分母;
+                              // 旧端解缺省 0 = 不托,行为不变)
+                              uint64 total_bytes_hint = 8; }
 message OrchestrateResponse { bool accepted = 1; string detail = 2; }
 message CancelJobRequest  { string job_id = 1; }
 message CancelJobResponse { bool cancelled = 1; }
@@ -149,5 +152,68 @@ message RenditionCancel { uint64 session_id = 1; }
 message DataBegin { uint64 stream_id = 1; }
 message DataChunk { uint64 stream_id = 1; bytes data = 2; }
 message DataEnd   { uint64 stream_id = 1; }
-message CtrlRequest  { uint32 version = 1; oneof body { ListRequest list = 2; StatRequest stat = 3; DeleteRequest delete = 4; MoveRequest move = 5; CopyRequest copy = 8; OrchestrateRequest orchestrate = 10; CancelJobRequest cancel_job = 11; JobQueryRequest job_query = 12; CleanupOutboxRequest cleanup_outbox = 13; FileReadRangeRequest file_read_range = 14; ThumbRequest thumb = 15; RenditionOpenRequest rendition_open = 16; RenditionSegmentRequest rendition_segment = 17; RenditionCancel rendition_cancel = 18; } }
-message CtrlResponse { uint32 version = 1; bool ok = 2; oneof body { ListResponse list = 3; StatResponse stat = 4; DeleteResponse delete = 6; MoveResponse move = 7; CopyResponse copy = 9; CtrlError error = 5; OrchestrateResponse orchestrate = 10; CancelJobResponse cancel_job = 11; JobQueryResponse job_query = 12; CleanupOutboxResponse cleanup_outbox = 13; ThumbResponse thumb = 15; RenditionOpenResponse rendition_open = 16; DataBegin data_begin = 14; DataChunk data_chunk = 17; DataEnd data_end = 18; } }
+// V4-2 超级剪切板增量(只增不改号):连接即对账的三组 ctrl 小消息——
+// digest 握手(概要指纹,一致即止)/fetch 全量/push 增量。编号 19/20/21
+// (req 侧 digest=19/fetch=20/push=21;resp 侧只占 19/21,digest_resp=19/
+// push_resp=21,20 留空)沿逐增惯例(当前最大号 18 + 1);CTRL_VERSION 不升
+// (同 M4a-3 先例)。互通纪律沿用:旧端把未知 oneof 变体解成 body=None →
+// 既有「缺 body」INTERNAL 错误回执,发起端据此跳过该对端(移动端 1.5.x
+// 与旧桌面即此路径,零干扰)。
+// fetch 响应复用流式帧序(14/17/18,同 file_read_range 先例:T1 留号
+// T2 占):条目+墓碑装 ClipboardBatch(累计编码 ≤2 MiB 一批打包,单条
+// 自身越界仍自成一批),fetch 流的 DataChunk 拼接字节 = [u32 LE len]
+// [ClipboardBatch] 帧序列;发起端重组至 DataEnd 后按长度前缀切批解码;
+// 泵可按 STREAM_CHUNK_CAP 拆帧,拆帧不破批(故响应侧 20 恒无独立号)。
+// (T5 评审 Ruling 改约:原「每 DataChunk.data = 恰一个 ClipboardBatch」
+// 与 transport 泵拆帧纪律相抵,单条 >256KiB 条目无法上线——现 bytes
+// 保持不透明,长度前缀帧序归发起端重组面。)
+// 条目语义(元数据小条目同步,真件字节永不随同步走):last_copied_ms/
+// origin_ms = Unix 毫秒;thumbs = 线上真实 JPEG 字节(≤4 张,≤64KB/张;
+// 本地 blob 引用(ThumbRef.file)是各设备本地存储事,绝不跨线,接收端
+// 落自家 {home}/clipboard-thumbs/ 后本地引用);mtime 同上方三组共用语义
+// (缺省 0 = 不可得)。
+message ClipboardDigest { }
+message ClipboardDigestResp {
+  uint32 count = 1;               // 条目数(历史帽 1000,uint32 足够)
+  uint64 fold = 2;                // FNV-1a 折叠指纹(对 (id,last_copied_ms) + 墓碑)
+  uint64 max_last_copied_ms = 3;  // 最新复制时刻(增量游标原料)
+}
+message ClipboardFetch { }
+message ClipboardBatch {
+  repeated ClipboardEntry entries = 1;
+  repeated ClipboardTombstone tombstones = 2;
+}
+message ClipboardPush {
+  repeated ClipboardEntry entries = 1;
+  repeated ClipboardTombstone tombstones = 2;
+}
+message ClipboardPushResp { uint32 applied = 1; }  // 实际应用(条目+墓碑)数
+message ClipboardEntry {
+  string id = 1;                  // 文字=sha256(文本)/文件=sha256(device+有序 path+size+mtime)
+  bool is_files = 2;
+  string text = 3;                // 文字条目全文(≤1 MiB);文件条目恒空
+  uint32 chars = 4;               // 文字字符数(UI 预览行原料)
+  repeated ClipboardFile files = 5;   // 文件条目(≤64 文件)
+  repeated bytes thumbs = 6;      // 真实 JPEG 字节(≤4 张,≤64KB/张;R5 位图条目渲染面例外 1280px/≤384KB;文字条目恒空)
+  uint64 total_size = 7;          // 文件字节合计(UI 汇总行)
+  string origin_device = 8;       // 拉取目标=origin_device(不可变)
+  string last_device = 9;         // 置顶只翻此字段
+  uint64 last_copied_ms = 10;     // max-wins 合并键
+  uint64 origin_ms = 11;
+  uint32 truncated_total = 12;    // 截断可见面:文件捕获 >64 被截断时的真实总数(≥65);0 = 未截断(prost 无标量 presence,「缺省=0」同 mtime 口径)
+  bool is_image = 13;             // R5 位图条目(截图/画图拷图;CF_DIB 捕获)。加法字段:旧端 prost 跳过未知域=忽略,零破坏
+  bytes image_dib = 14;           // 位图条目的原始 DIB 字节(写回 CF_DIB 零转换;≤24 MiB 帽)。渲染缩略图走既有 thumbs(JPEG)通道
+}
+message ClipboardFile {
+  string path = 1;   // origin 设备上的绝对路径(拉取原料)
+  string name = 2;   // 显示名
+  uint64 size = 3;
+  int64 mtime = 4;   // Unix 毫秒;缺省 0 = 不可得(同上方三组共用语义)
+}
+message ClipboardTombstone {
+  string id = 1;           // 被删条目 id
+  uint64 deleted_ms = 2;   // vs 条目 last_copied_ms:晚=删胜,早=条目胜(复活)
+  string deleted_by = 3;   // 发起删除的设备(审计/防自删回环)
+}
+message CtrlRequest  { uint32 version = 1; oneof body { ListRequest list = 2; StatRequest stat = 3; DeleteRequest delete = 4; MoveRequest move = 5; CopyRequest copy = 8; OrchestrateRequest orchestrate = 10; CancelJobRequest cancel_job = 11; JobQueryRequest job_query = 12; CleanupOutboxRequest cleanup_outbox = 13; FileReadRangeRequest file_read_range = 14; ThumbRequest thumb = 15; RenditionOpenRequest rendition_open = 16; RenditionSegmentRequest rendition_segment = 17; RenditionCancel rendition_cancel = 18; ClipboardDigest clipboard_digest = 19; ClipboardFetch clipboard_fetch = 20; ClipboardPush clipboard_push = 21; } }
+message CtrlResponse { uint32 version = 1; bool ok = 2; oneof body { ListResponse list = 3; StatResponse stat = 4; DeleteResponse delete = 6; MoveResponse move = 7; CopyResponse copy = 9; CtrlError error = 5; OrchestrateResponse orchestrate = 10; CancelJobResponse cancel_job = 11; JobQueryResponse job_query = 12; CleanupOutboxResponse cleanup_outbox = 13; ThumbResponse thumb = 15; RenditionOpenResponse rendition_open = 16; DataBegin data_begin = 14; DataChunk data_chunk = 17; DataEnd data_end = 18; ClipboardDigestResp clipboard_digest_resp = 19; ClipboardPushResp clipboard_push_resp = 21; } }

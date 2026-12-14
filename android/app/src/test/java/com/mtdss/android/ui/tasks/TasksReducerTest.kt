@@ -31,10 +31,12 @@ class TasksReducerTest {
         bytesTotal: Long = 4096,
         relay: Boolean = false,
         skipped: Long = 0,
+        transferring: Boolean = true,
     ) = TransferJob(
         id = id, kind = kind, name = name, state = state,
         filesDone = 0, filesTotal = filesTotal, bytesDone = 0, bytesTotal = bytesTotal,
-        speedBps = 0, skipped = skipped, relay = relay, src = src, dst = dst, error = error,
+        speedBps = 0, skipped = skipped, relay = relay, transferring = transferring,
+        src = src, dst = dst, error = error,
     )
 
     private fun evt(
@@ -46,10 +48,11 @@ class TasksReducerTest {
         speedBps: Long = 0,
         relay: Boolean = false,
         error: String? = null,
+        transferring: Boolean = true,
     ) = TransferProgress(
         id = id, kind = kind, state = state,
         filesDone = 1, filesTotal = 1, bytesDone = bytesDone, bytesTotal = bytesTotal,
-        speedBps = speedBps, skipped = 0, relay = relay, error = error,
+        speedBps = speedBps, skipped = 0, relay = relay, transferring = transferring, error = error,
     )
 
     // ── seed:全量重置 ──────────────────────────────────────────────────────
@@ -133,6 +136,29 @@ class TasksReducerTest {
         val out = TasksReducer.applyEvent(rows, evt("1", state = "failed", error = "信令未在线"))
         assertEquals("failed", out[0].state)
         assertEquals("信令未在线", out[0].error)
+    }
+
+    // ── R3#1 传输相位(准备中)─────────────────────────────────────────────
+
+    @Test
+    fun `事件增量传递 transferring 相位`() {
+        // 准备窗(false)→ 首字节到达(true)→ 行相位随帧翻转
+        var out = TasksReducer.applyEvent(listOf(job("1")), evt("1", transferring = false))
+        assertEquals(false, out[0].transferring)
+        out = TasksReducer.applyEvent(out, evt("1", transferring = true, bytesDone = 100))
+        assertEquals(true, out[0].transferring)
+    }
+
+    @Test
+    fun `running 进度词——准备中相位与速率分叉`() {
+        // 准备窗(首字节未达)→「准备中」(直治「进度条不动像死条」观感);
+        // 在途 → 速率词(现行为);缺字段默认 true 同在途面
+        assertEquals("准备中", TasksReducer.runningProgressText(job("1", transferring = false)))
+        assertEquals("0 B/s", TasksReducer.runningProgressText(job("1")))
+        assertEquals(
+            "1.5 MB/s",
+            TasksReducer.runningProgressText(TasksReducer.applyEvent(emptyList(), evt("1", speedBps = 1572864))[0]),
+        )
     }
 
     // ── 操作可用性矩阵 ──────────────────────────────────────────────────────
