@@ -55,6 +55,14 @@
 //! unsafe FFI 全部收口在本文件 `cfg(windows)` 的 `imp` 模块内;对外只有
 //! [`resolve_drop_at_cursor`] / [`parse_address_bar`] / [`drop_resolve_at_cursor`]
 //! 三个安全入口。非 Windows 平台整套为空实现(恒 Unresolvable),保编译。
+//!
+//! # unix 臂 dead_code 收口(V4-3 T2 CI 门)
+//! Windows 专用解析面(FFI imp + 下方纯函数族 + DropTarget 的
+//! Desktop/ExplorerDir 变体)在 unix 上的消费方只有 `cfg(windows)` imp
+//! 与 `cfg(test)` 单测——非测试编译恒 dead_code。按「整套空实现保编译」
+//! 的模块语义收口为模块级 allow;T8-T11 换真身(跨平台 RPC 化)时撤。
+
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
