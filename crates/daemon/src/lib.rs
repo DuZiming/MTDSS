@@ -99,6 +99,13 @@ pub mod update;
 pub mod tray;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod uilaunch;
+// unix 开机自启(V4-3 T4):XDG .desktop(Linux,AppImage 抽取稳定路径
+// + 版本戳)+ LaunchAgent(macOS)+ 失效清扫。写动作仅 unix 桌面构建且
+// 测试构建剔除(副作用不进测试进程);windows 编入只为纯函数面——集成
+// 测试 tests/autostart_unix.rs 跨平台消费,pub 外可达故无 dead_code;
+// mobile 剔除(移动端无自启面)。
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod autostart_unix;
 // 剪切板消息窗(V4-2 T9,仅 Windows):WM_CLIPBOARDUPDATE 自动捕获(
 // seq 去重 + 自写防回声)+ Alt+Shift+V 热键拉剪切板页 + CF_HDROP 延迟
 // 渲染壳(WM_RENDERFORMAT,Task 10 挂真渲染体)。命令缝消费面:
@@ -461,11 +468,14 @@ impl Daemon {
         // 只在测试机存在(直发未上架无存量用户)——不做迁移(spec §2 非
         // 目标),装新版自然清;尽力而为,失败不拦启动。
         crate::inbox_dest::sweep_legacy_records(home);
-        // V3-2 自启值更名迁移:Run 值名 MTDSS→Synshu,启动即清扫旧名残留
-        // (best-effort,失败不拦启动;见 api::sweep_legacy_autostart_registry)。
-        // 测试构建门掉(final review minor 8):无快照恢复纪律的注册表副作用
-        // 不进测试进程——开发机上跑测试不得真删其自启值。(2026-11-05 排查注:
-        // 本机 e2e 偶红与 sweep 无关——base 提交同机同态复现同败,环境性。)
+        // V3-2 自启值更名迁移(Windows:Run 值名 MTDSS→Synshu,清扫旧名
+        // 残留)+ V4-3 T4 unix 臂:自启条目失效清扫(AppImage 被移动/卸载
+        // → 删条目+warn)+ 换版重抽稳定路径。两者均 best-effort,失败不拦
+        // 启动(见 api::sweep_legacy_autostart_registry)。测试构建门掉
+        // (final review minor 8):无快照恢复纪律的系统面副作用不进测试
+        // 进程——开发机上跑测试不得真删其自启值/自启条目。(2026-11-05
+        // 排查注:本机 e2e 偶红与 sweep 无关——base 提交同机同态复现同败,
+        // 环境性。)
         #[cfg(not(test))]
         crate::api::sweep_legacy_autostart_registry();
         // toast AUMID 注册(R4i 通知卡归属面):幂等写 HKCU

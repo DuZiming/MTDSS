@@ -12,8 +12,9 @@
 //! ——失败/中断任务翻新重发;v2-P2 Task 7 增 clear——按记录类型清残留,
 //! 在线回执/离线失败保留;作业异步驱动,不经 send 互
 //! 斥——并发合法,进度/状态经 `event.transfer` 广播);
-//! `autostart.*` 为设置面(Task 9:Windows 落 HKCU Run 注册表,非 Windows
-//! 仅随 settings 持久化);`login.*` 的 V3-1 状态机面:verify 新形态
+//! `autostart.*` 为设置面(Task 9:Windows 落 HKCU Run 注册表;unix 桌面
+//! V4-3 T4 起= XDG .desktop/LaunchAgent,见 autostart_unix;mobile 仅随
+//! settings 持久化);`login.*` 的 V3-1 状态机面:verify 新形态
 //! (status 判别:ok/approval/limit)、续接 op(submit_code/status/evict/
 //! cancel)、扫码面(qr_begin/qr_status)、受信终端应答(approval.respond)
 //! 与账号数据 KV 透传(kv.get/put;404 typed not_found)——jwt/refresh 恒
@@ -1956,8 +1957,9 @@ fn autostart_get(state: &DaemonState) -> Value {
     json!({ "enabled": state.autostart() })
 }
 
-/// `autostart.set {enabled}` → `{}`。先落注册表(Windows;失败即整体
-/// 回退,设置不动),再更新 settings 并持久化。托盘「开机自启」勾选走
+/// `autostart.set {enabled}` → `{}`。先落系统面(Windows=HKCU Run 注册
+/// 表;unix=XDG .desktop/LaunchAgent,autostart_unix;失败即整体回退,
+/// 设置不动),再更新 settings 并持久化。托盘「开机自启」勾选走
 /// 同一 state.set_autostart 路径,语义完全一致。
 async fn autostart_set(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let enabled = need_bool(&params, "enabled")?;
@@ -2936,9 +2938,18 @@ pub(crate) fn registry_set_autostart(enabled: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 非 Windows:M3a 开机自启无注册表面(Linux/macOS 自启机制不在本里程碑),
-/// 仅随 settings.json 持久化;RPC 语义保持一致(set/get 仍闭环)。
-#[cfg(not(windows))]
+/// 非 Windows·unix 桌面:真身(V4-3 T4)——Linux=XDG .desktop(AppImage
+/// 抽取 `~/.local/opt/synshu/mtdssd` 稳定路径+版本戳),macOS=LaunchAgent
+/// plist;真身与纯函数见 [`crate::autostart_unix`]。测试构建内写动作
+/// 剔除、恒 no-op(副作用不进测试进程),RPC settings 面照常闭环。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn registry_set_autostart(enabled: bool) -> anyhow::Result<()> {
+    crate::autostart_unix::registry_set_autostart_unix(enabled)
+}
+
+/// 非 Windows·mobile(android/ios):无自启系统面,仅随 settings.json
+/// 持久化;RPC 语义保持一致(set/get 仍闭环)。
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) fn registry_set_autostart(_enabled: bool) -> anyhow::Result<()> {
     Ok(())
 }
@@ -2985,8 +2996,21 @@ pub(crate) fn sweep_legacy_autostart_registry() {
     }
 }
 
-/// 非 Windows:无注册表面,清扫为空操作(测试构建同样不调用,豁免同上)。
-#[cfg(not(windows))]
+/// 非 Windows:unix 桌面(V4-3 T4)= 启动期自启条目失效清扫+版本刷新
+/// (AppImage 挂载点跨会话失效/应用被移动 → 删条目+warn;真身
+/// autostart_unix::sweep_and_refresh_at_startup,同样 best-effort 不拦
+/// 启动);mobile 无面。测试构建同为空操作(调用点 lib.rs cfg(not(test))
+/// 门,豁免同上)。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn sweep_legacy_autostart_registry() {
+    #[cfg(not(test))]
+    crate::autostart_unix::sweep_and_refresh_at_startup();
+}
+
+/// 非 Windows·mobile:无自启系统面,清扫为空操作(测试构建同样不调用,
+/// 豁免同上)。
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn sweep_legacy_autostart_registry() {}
 
