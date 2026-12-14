@@ -59,10 +59,9 @@ rustls.workspace = true
 # ws feature 沿 workspace 定义,在线循环测试自建服务器同依赖)
 axum.workspace = true
 
-# Windows 专属:系统托盘(Task 9)与开机自启注册表。cfg(windows) 门控,
-# Linux/macOS 构建不进入依赖图(cargo tree --target 可验证)。
+# Windows 专属:开机自启注册表与缩略图/剪切板/热键/更新的系统面。
+# cfg(windows) 门控,Linux/macOS 构建不进入依赖图(cargo tree --target 可验证)。
 [target.'cfg(windows)'.dependencies]
-tray-icon.workspace = true
 winreg.workspace = true
 # 缩略图编码(V4-1 T7,thumb_win 后端;heic 转码面同用):纯 Rust JPEG
 # 编码,零 C 依赖。原为 heic 特性可选依赖,T7 起升 Windows 无条件
@@ -89,8 +88,6 @@ windows = { version = "0.62", features = [
 # 「Windows 依赖图零增」注的范畴是缩略图**生成**(Shell COM 不动);capture
 # 的字节面预算需要进程内 JPEG 重编,纯 Rust 零 C 依赖。
 image = { version = "0.25", default-features = false, features = ["jpeg", "bmp"] }
-# 托盘图标资产解码(V3-2):双弧 S 单色 PNG(brand/exported 四态)
-png.workspace = true
 # 文档目录解析(V3-2):收件箱默认落点 文档\MTDSS
 dirs.workspace = true
 # 托盘线程的 win32 消息泵(与 tray-icon 内部实现同源,版本对齐其依赖)
@@ -117,6 +114,44 @@ windows-sys = { version = "0.59", features = [
     # 热键面(V4-2 T9):RegisterHotKey/UnregisterHotKey 与
     # MOD_ALT/MOD_SHIFT/MOD_NOREPEAT(WM_HOTKEY 常量在 WindowsAndMessaging)
     "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+# 桌面托盘(Windows + Linux + macOS;V4-3 T3 扩 unix):tray-icon 统一
+# muda 菜单面,三平台同一装配语义(菜单构建/事件处置单一真源,见
+# tray.rs TrayMenu)。Windows=win32 泵;Linux=SNI(libappindicator →
+# libayatana-appindicator3 经 libloading **运行时 dlopen**,无链接期 C
+# 依赖;缺库/无桌面会话在托盘线程内 catch 降级,warn 不失败);macOS=
+# NSStatusItem(纯 Rust objc2 绑定,零 C 依赖;T0 尖刺 M1 实证走主线)。
+# android/ios 不进依赖图(移动端无托盘面,设计 §4.1)。
+# CI 编译面:ubuntu 各 job(test/nat-matrix/ui)需 libgtk-3-dev(gtk-sys
+# 的 pkg-config 构建探针;运行时仍是 dlopen 不链接);macos runner 零系统
+# 依赖。
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+tray-icon.workspace = true
+# 托盘图标资产解码(V3-2):双弧 S 单色 PNG(brand/exported 四态)
+png.workspace = true
+
+# Linux 托盘泵(V4-3 T3):gtk 主循环的非阻塞迭代驱动(gtk::init +
+# main_iteration_do 两调用;SNI 菜单事件经面板→DBus 在迭代内分发)。
+# 0.18 与 tray-icon 的 libappindicator 传递依赖同版,零新增下载;与
+# libayatana 运行时 dlopen 叠加后,Linux 侧零链接期 C 依赖、仅余 dev
+# 头文件面(pkg-config 探针)。
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+# macOS 托盘宿主(V4-3 T3;T0 模式):主线程 NSApp runloop 的手驱泵
+# (NSRunLoop runMode:beforeDate 截短 + AppKit Accessory 政策;托盘本体
+# 仍走 tray-icon,objc2 直依仅为泵环)。0.6/0.3 与 tray-icon 传递依赖
+# 同版(特性并集),零新增下载;纯 Rust 绑定,零系统依赖。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSDate",
+    "NSRunLoop",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSApplication",
+    "NSRunningApplication",
 ] }
 
 # 托盘/自启测试直读 HKCU Run 键(集成测试是独立 crate,须自带 dev-dep)

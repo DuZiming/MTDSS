@@ -92,8 +92,9 @@ mod warm;
 #[cfg(windows)]
 pub mod update;
 // 托盘与 ui 唤起:桌面专属模块(设计 §4.1 cfg 门;P5 iOS 门禁收敛,
-// mobile 目标整体编译剔除),android/ios 目标整体编译剔除;模块内
-// Windows 专属件另受 cfg(windows) 门,Linux 桌面行为不变。
+// mobile 目标整体编译剔除),android/ios 目标整体编译剔除;模块内平台
+// 专属件另受逐平台 cfg 门(V4-3 T3 起:Windows win32 泵 / Linux SNI /
+// macOS NSStatusItem 三装配,共用纯函数与菜单真源)。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod tray;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -666,16 +667,19 @@ impl Daemon {
         // 守卫读的就是该标记)。
         #[cfg(windows)]
         crate::update::consume_boot_markers(home, &boot_current);
-        // 托盘(Task 9):Windows 且未关时,监听就绪后起专属线程(失败不拦
-        // 启动,降级无托盘并留痕);「退出」请求经 watch 交回调用方。非
-        // Windows / --no-tray 下 quit_tx 无接收方,quit_rx 置 None。
-        // Windows 侧按 opts.tray 条件赋值才需要 mut;非 Windows 编译单元里
-        // cfg 块不存在,绑定永不写入——unix 下静默 unused-mut(否则 clippy
-        // -D warnings 红,Windows 本机编译不可见)。mobile:tray 模块整体
-        // 剔除(设计 §4.1 cfg 门,P5 iOS 收敛同款),绑定不存在,has_tray
-        // 恒 false。
+        // 托盘(Task 9 → V4-3 T3 桌面三平台):桌面平台且未关时,监听
+        // 就绪后起托盘(失败不拦启动,降级无托盘并留痕);「退出」请求经
+        // watch 交回调用方。Linux headless/SNI 缺席在托盘线程内 catch 降
+        // 级(warn);macOS 托盘宿主在进程主线程(spawn_tray 投递装配请求
+        // 给 macos_tray_main,宿主缺席 = 测试/嵌入形态,Err 降级)。
+        // --no-tray / mobile 下 quit_tx 无接收方,quit_rx 置 None。
+        // 桌面三平台按 opts.tray 条件赋值才需要 mut;其余编译单元里 cfg
+        // 块不存在,绑定永不写入——unix 其他目标下静默 unused-mut(否则
+        // clippy -D warnings 红,Windows 本机编译不可见)。mobile:tray 模
+        // 块整体剔除(设计 §4.1 cfg 门,P5 iOS 收敛同款),绑定不存在,
+        // has_tray 恒 false。
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        #[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(unused_mut))]
         let mut tray_handle: Option<tray::TrayHandle> = None;
         #[cfg(windows)]
         if opts.tray {
@@ -694,12 +698,25 @@ impl Daemon {
             // 作用,上方 #[cfg(not(test))] 注册表清扫同款顾虑);生产
             // --no-tray 即 headless 形态,交互面(托盘/热键/捕获窗)一并
             // 缺席,捕获默认关(settings §1#12),api 七臂命令缓冲/满弃
-            // 无害空转(T7 cmd 注)。
+            // 无害空转(T7 cmd 注)。clipwin 启动门仍 Windows(V4-3 T3
+            // 裁定:unix 剪切板集成走 T8/T10 专用面,不经此窗)。
             if !clipwin::start(state.clone()) {
                 tracing::debug!("clipwin 接收端已被领走,跳过重复启动");
             }
         }
-        #[cfg(not(windows))]
+        // Linux/macOS(V4-3 T3):同一 spawn_tray 签名。Linux SNI 缺席
+        // (libayatana 缺库/headless)在托盘线程内降级;macOS 请求投递给
+        // 主线程宿主(mtdssd 形态才在),失败即无托盘模式继续。
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if opts.tray {
+            match tray::spawn_tray(state.clone(), quit_tx) {
+                Ok(handle) => tray_handle = Some(handle),
+                Err(err) => {
+                    tracing::warn!(error = format!("{err:#}"), "托盘启动失败,以无托盘模式继续");
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = quit_tx;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let has_tray = tray_handle.is_some();

@@ -29,6 +29,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # V4-3 T3:daemon 托盘 unix 装配(Linux SNI 经 tray-icon→gtk-sys,
+      # 构建期 pkg-config 探针需 gtk3 dev 头文件;运行时 libayatana 仍是
+      # dlopen,不链接——见 crates/daemon/Cargo.toml 桌面托盘段注)。
+      - name: Install Linux system deps (gtk3 dev for daemon tray)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev
+
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -49,6 +58,12 @@ jobs:
         with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
 
       - uses: Swatinem/rust-cache@v2
+
+      # V4-3 T3:同 test job——daemon 托盘 Linux SNI 的 gtk-sys 构建探针。
+      - name: Install Linux system deps (gtk3 dev for daemon tray)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev
 
       # mtdss-daemon 产出 mtdssd 二进制:矩阵两侧各驱动常驻 daemon,
       # 并覆盖 CLI connect_or_spawn 自动拉起门禁用例。
@@ -76,12 +91,13 @@ jobs:
 
       # ubuntu 臂系统依赖:webkit2gtk-4.1(tauri v2 linux webview,连带
       # gtk3/soup3/javascriptcore 的 pkg-config 面)、ayatana appindicator
-      # (托盘编译面)、xdo、ssl、编译工具链。
+      # (托盘编译面)、xdo、ssl、编译工具链。libgtk-3-dev 显式列出(V4-3
+      # T3:daemon 托盘 Linux SNI 的 gtk-sys 构建探针,不赌 webkit 的传递)。
       - name: Install Linux system deps (webkit2gtk/appindicator/xdo/ssl)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libssl-dev build-essential
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libgtk-3-dev libxdo-dev libssl-dev build-essential
 
       - uses: actions/setup-node@v4
         with:

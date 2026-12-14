@@ -318,6 +318,144 @@ fn update_in_progress_blocks_ui_launch() {
     assert!(!launch_allowed(tmp.path()), "更新进行中必须拒绝唤起");
 }
 
+// ---------- unix 装配纯函数(V4-3 T3:资产选择 + uilaunch bundle 定位) ----------
+
+/// unix 托盘资产选择(spec §5/§14;注入 target 面双平台分支全测,测试
+/// 进程实际 target 无关):Linux SNI 恒白系(顶栏恒深不探测,template
+/// 无此面=false),macOS NSStatusItem template 单色首选(白资产 +
+/// is_template,系统按菜单栏深浅自适应渲染)。两平台 taskbar_light 都
+/// 必须为 false——Linux 误探测(light=true)会选深靛资产,深色顶栏上
+/// 隐身(与 Windows 四态测试同款防互换口径)。
+#[test]
+fn unix_tray_asset_style_matches_spec() {
+    use mtdss_daemon::tray::unix_tray_asset_style;
+
+    let linux = unix_tray_asset_style(false);
+    assert!(!linux.template, "Linux SNI 走普通图标,无 template 面");
+    assert!(!linux.taskbar_light, "Linux 顶栏恒深,恒选白系资产(不探测)");
+
+    let macos = unix_tray_asset_style(true);
+    assert!(macos.template, "macOS 必须首选 template 单色图标");
+    assert!(!macos.taskbar_light, "macOS template 用白资产(alpha 定形)");
+
+    // light=false 输入 → 白系资产(V3-2 双弧 S 白色 on/dim 两态,与
+    // Windows「深色任务栏」通道同一资产家族——资产字节逐一同源钉死)。
+    assert_eq!(
+        tray_icon_png(true, linux.taskbar_light),
+        include_bytes!("../../../brand/exported/tray-light-on-32.png") as &[u8],
+        "unix light=false 必须取白色 on 资产"
+    );
+    assert_eq!(
+        tray_icon_png(false, linux.taskbar_light),
+        include_bytes!("../../../brand/exported/tray-light-dim-32.png") as &[u8],
+        "unix light=false 必须取白色 dim 资产"
+    );
+}
+
+// uilaunch unix bundle 布局定位(T1 实测布局的反向;find_ui_bin_impl 的
+// 同目录命中不覆盖 bundle 内 mtdssd——它不在 ui 同目录,而在相邻目录)。
+// 注入 target 面(is_macos)与 exe 路径,双平台分支全测(测试进程实际
+// target 无关);存在性验证口径与同目录命中一致(候选必须是真文件)。
+use mtdss_daemon::uilaunch::unix_layout_ui_bin_for;
+
+/// Linux AppImage 挂载点布局:/tmp/.mount_Xxx/usr/lib/Synshu/mtdssd →
+/// /tmp/.mount_Xxx/usr/bin/Synshu(deb/rpm 安装前缀同构:usr/lib|usr/bin)。
+#[test]
+fn unix_layout_ui_bin_appimage_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mtdssd = tmp.path().join("tmp/.mount_Xyz9k/usr/lib/Synshu/mtdssd");
+    std::fs::create_dir_all(mtdssd.parent().unwrap()).unwrap();
+    std::fs::write(&mtdssd, b"fake daemon").unwrap();
+    let ui = tmp.path().join("tmp/.mount_Xyz9k/usr/bin/Synshu");
+    std::fs::create_dir_all(ui.parent().unwrap()).unwrap();
+    std::fs::write(&ui, b"fake ui").unwrap();
+    let r = unix_layout_ui_bin_for(false, &mtdssd);
+    assert_eq!(
+        r.as_deref(),
+        Some(ui.as_path()),
+        "AppImage 挂载布局必须解析到 usr/bin/Synshu"
+    );
+}
+
+/// Linux 非挂载前缀布局(用户级安装):~/apps/lib/Synshu/mtdssd →
+/// ~/apps/bin/Synshu(结构判定与挂载点无关,同一条 lib/Synshu 规则)。
+#[test]
+fn unix_layout_ui_bin_plain_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mtdssd = tmp.path().join("apps/lib/Synshu/mtdssd");
+    std::fs::create_dir_all(mtdssd.parent().unwrap()).unwrap();
+    std::fs::write(&mtdssd, b"fake daemon").unwrap();
+    let ui = tmp.path().join("apps/bin/Synshu");
+    std::fs::create_dir_all(ui.parent().unwrap()).unwrap();
+    std::fs::write(&ui, b"fake ui").unwrap();
+    let r = unix_layout_ui_bin_for(false, &mtdssd);
+    assert_eq!(r.as_deref(), Some(ui.as_path()), "前缀布局必须解析到 bin/Synshu");
+}
+
+/// macOS .app 布局:Synshu.app/Contents/Resources/mtdssd →
+/// Synshu.app/Contents/MacOS/Synshu(Contents 守卫与 T1 的
+/// bundled_daemon_candidate 同款)。
+#[test]
+fn unix_layout_ui_bin_app_bundle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mtdssd = tmp.path().join("Synshu.app/Contents/Resources/mtdssd");
+    std::fs::create_dir_all(mtdssd.parent().unwrap()).unwrap();
+    std::fs::write(&mtdssd, b"fake daemon").unwrap();
+    let ui = tmp.path().join("Synshu.app/Contents/MacOS/Synshu");
+    std::fs::create_dir_all(ui.parent().unwrap()).unwrap();
+    std::fs::write(&ui, b"fake ui").unwrap();
+    let r = unix_layout_ui_bin_for(true, &mtdssd);
+    assert_eq!(
+        r.as_deref(),
+        Some(ui.as_path()),
+        ".app 布局必须解析到 Contents/MacOS/Synshu"
+    );
+}
+
+/// dev 形态(target/debug/mtdssd)两分支都必须不命中——bundle 结构不
+/// 成立,定位交还既有兜底(debug 构建的 CARGO_MANIFEST_DIR 逐级找)。
+#[test]
+fn unix_layout_ui_bin_dev_layout_misses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mtdssd = tmp.path().join("target/debug/mtdssd");
+    std::fs::create_dir_all(mtdssd.parent().unwrap()).unwrap();
+    std::fs::write(&mtdssd, b"fake daemon").unwrap();
+    assert_eq!(
+        unix_layout_ui_bin_for(false, &mtdssd),
+        None,
+        "dev 布局在 Linux 分支不得命中"
+    );
+    assert_eq!(
+        unix_layout_ui_bin_for(true, &mtdssd),
+        None,
+        "dev 布局在 macOS 分支不得命中"
+    );
+}
+
+/// ui 缺席(目录结构成立但目标文件没造)→ None:布局候选是真文件探测,
+/// 不造不存在路径(与同目录命中同一口径;缺席交还后续兜底/最终 warn)。
+#[test]
+fn unix_layout_ui_bin_missing_ui_returns_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mtdssd = tmp.path().join("tmp/.mount_Xyz/usr/lib/Synshu/mtdssd");
+    std::fs::create_dir_all(mtdssd.parent().unwrap()).unwrap();
+    std::fs::write(&mtdssd, b"fake daemon").unwrap();
+    // usr/bin 目录都不存在:绝无命中面
+    assert_eq!(
+        unix_layout_ui_bin_for(false, &mtdssd),
+        None,
+        "ui 缺席必须返回 None"
+    );
+    let mtdssd_mac = tmp.path().join("Synshu.app/Contents/Resources/mtdssd");
+    std::fs::create_dir_all(mtdssd_mac.parent().unwrap()).unwrap();
+    std::fs::write(&mtdssd_mac, b"fake daemon").unwrap();
+    assert_eq!(
+        unix_layout_ui_bin_for(true, &mtdssd_mac),
+        None,
+        ".app 内 ui 缺席必须返回 None"
+    );
+}
+
 // ---------- 开机自启:RPC 往返(跨平台;非 Windows 无注册表) ----------
 
 /// 本机能否写 HKCU Run(Windows;进程内一次性探测,结果全测试共享)。
