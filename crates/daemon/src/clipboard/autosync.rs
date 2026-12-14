@@ -232,14 +232,11 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = Arc::new(
             DaemonState::load(
                 home.path(),
@@ -340,14 +337,11 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = Arc::new(
             DaemonState::load(
                 home.path(),

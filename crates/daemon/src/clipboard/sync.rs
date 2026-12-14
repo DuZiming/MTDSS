@@ -575,14 +575,11 @@ mod tests {
     /// 测试态(独立临时 home;capture.rs tests 同款装配面)。
     fn test_state(home: &Path) -> Arc<DaemonState> {
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         Arc::new(
             DaemonState::load(
                 home,

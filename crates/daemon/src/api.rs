@@ -24,7 +24,8 @@
 //! IPC);`update.prefs.get/set` 读写更新器偏好(检查/
 //! 安装开关,M4b Task 10;关检查连带关安装,矛盾组合 -32602);
 //! `update.check/state/apply` 为更新核心面(M4b Task 11:强制检查/状态
-//! 快照/下载至 ready;M4 仅 Windows——非 Windows 全臂 UNSUPPORTED_PLATFORM);
+//! 快照/下载至 ready;V4-3 T5 扩桌面三平台——Windows 安装臂 + unix
+//! check-only,移动端全臂 UNSUPPORTED_PLATFORM);
 //! `roots.set` 为授权根热注册(V3-4 §4.1:spec 集整单换入即时生效,空集
 //! = 恢复直通;非法根服务端丢弃留痕不报错;隐藏根 visible=false 可授权而
 //! 不可见——对端根列表只出 visible 条目);`preview_open`/`preview_close`
@@ -2846,12 +2847,13 @@ fn clipboard_transfer_window_ack(state: &Arc<DaemonState>, params: Value) -> Val
     json!({ "ok": true })
 }
 
-// ---------- 更新面(update.*;Task 11,M4 仅 Windows) ----------
+// ---------- 更新面(update.*;Task 11 M4 Windows 起家,V4-3 T5 桌面三平台) ----------
 
-/// 非 Windows 垫片:M4 更新仅 Windows,update.* 全臂以类型化错误回绝
+/// 移动端垫片(android/ios 编译单元):更新面不进移动端(update 模块整体
+/// 剔除,spec §8 桌面三平台),update.* 全臂以类型化错误回绝
 /// (`data.kind=UNSUPPORTED_PLATFORM`,code 1)——操作端据此隐藏更新入口,
-/// 而不是收到未知方法;非 Windows 构建不进 update 模块依赖图。
-#[cfg(not(windows))]
+/// 而不是收到未知方法。桌面三平台真身(check-only/安装臂见 update.rs)。
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn update_unsupported() -> RpcError {
     RpcError::with_data(
         ERR_BUSINESS,
@@ -2860,41 +2862,44 @@ fn update_unsupported() -> RpcError {
     )
 }
 
-/// `update.check {}` → 强制检查(`{base}/manifest.json`)→ 状态 JSON。
-#[cfg(windows)]
+/// `update.check {}` → 强制检查(`{base}/manifest.json`)→ 状态 JSON
+/// (桌面三平台公共核;unix = check-only 同一 check 面)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn update_check(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
     state.update().check(true).await
 }
 
-/// 非 Windows 垫片。
-#[cfg(not(windows))]
+/// 移动端垫片。
+#[cfg(any(target_os = "android", target_os = "ios"))]
 async fn update_check(_state: &Arc<DaemonState>) -> Result<Value, RpcError> {
     Err(update_unsupported())
 }
 
 /// `update.state {}` → 状态 JSON(idle/available/downloading/ready/
 /// pending_install/…/failed;事件同形)。
-#[cfg(windows)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn update_state(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
     Ok(state.update().state())
 }
 
-/// 非 Windows 垫片。
-#[cfg(not(windows))]
+/// 移动端垫片。
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn update_state(_state: &Arc<DaemonState>) -> Result<Value, RpcError> {
     Err(update_unsupported())
 }
 
 /// `update.apply {version?}` → 状态 JSON(ready)。version 缺省 = 已检得
-/// 的清单缓存;显式 version 走 `/win/{v}/manifest.json` 钉扎(M4 无防回滚)。
-#[cfg(windows)]
+/// 的清单缓存;显式 version 走钉扎 URL(M4 无防回滚)。Windows = 全量
+/// 安装臂;unix = check-only 拒绝(Err 词面引导「请到下载页手动更新」,
+/// V4-3 B 档)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn update_apply(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let version = opt_str(&params, "version");
     state.update().apply(version, state).await
 }
 
-/// 非 Windows 垫片。
-#[cfg(not(windows))]
+/// 移动端垫片。
+#[cfg(any(target_os = "android", target_os = "ios"))]
 async fn update_apply(_state: &Arc<DaemonState>, _params: Value) -> Result<Value, RpcError> {
     Err(update_unsupported())
 }

@@ -4,8 +4,10 @@
 //! - `keygen`:生成 ed25519 密钥对,hex 落盘 update-pub.hex / update-priv.hex
 //!   (已存在则拒,绝不静默覆盖);两枚 key 均随 stdout 打印。
 //! - `manifest`:由本地资产文件生成未签名清单(signature 为空串;sha256+size
-//!   实算,asset url = `{url-base}/win/<ver>/<文件名>`,pubdate = now UTC)。
-//!   version 非严格三段 X.Y.Z 直接拒(`version_cmp` 为 None 不收)。
+//!   实算,asset url = `{url-base}/{url-segment}/<ver>/<文件名>`,pubdate =
+//!   now UTC;url-segment 缺省 `win` = Windows 既有布局,V4-3 T5 起可换
+//!   `linux`/`macos` 对应 unix 更新源段)。version 非严格三段 X.Y.Z 直接拒
+//!   (`version_cmp` 为 None 不收)。
 //! - `sign`:读私钥 hex,对 canonical 域签名,写已签 JSON。
 //! - `verify`:读公钥 hex 验签;退出码 0 = 有效,1 = 无效/错误。
 //!
@@ -52,6 +54,9 @@ enum Cmd {
         /// 平台键
         #[arg(long, default_value = "windows-x86_64")]
         platform: String,
+        /// URL 段(更新源目录名;缺省 win 兼容现状,unix 源用 linux/macos)
+        #[arg(long, default_value = "win")]
+        url_segment: String,
         /// 输出 JSON 路径
         #[arg(long)]
         out: PathBuf,
@@ -99,9 +104,18 @@ fn dispatch(cmd: Cmd) -> Result<std::process::ExitCode> {
             url_base,
             file,
             platform,
+            url_segment,
             out,
-        } => manifest(&version, &notes_file, &url_base, &file, &platform, &out)
-            .map(|_| std::process::ExitCode::SUCCESS),
+        } => manifest(
+            &version,
+            &notes_file,
+            &url_base,
+            &url_segment,
+            &file,
+            &platform,
+            &out,
+        )
+        .map(|_| std::process::ExitCode::SUCCESS),
         Cmd::Sign {
             manifest,
             key,
@@ -168,6 +182,7 @@ fn manifest(
     version: &str,
     notes_file: &Path,
     url_base: &str,
+    url_segment: &str,
     file: &Path,
     platform: &str,
     out: &Path,
@@ -186,7 +201,12 @@ fn manifest(
         .file_name()
         .with_context(|| format!("--file {} has no file name", file.display()))?
         .to_string_lossy();
-    let url = format!("{}/win/{version}/{name}", url_base.trim_end_matches('/'));
+    // URL 段参数化(V4-3 T5,修 /win/ 硬编码):{base}/{seg}/{ver}/{name}
+    let url = format!(
+        "{}/{}/{version}/{name}",
+        url_base.trim_end_matches('/'),
+        url_segment.trim_matches('/')
+    );
 
     let mut platforms = BTreeMap::new();
     platforms.insert(

@@ -148,9 +148,52 @@ describe("updateStateFromEvents(事件收敛 reducer)", () => {
       notes: null,
       progress: 1,
       error: null,
+      download_page: null,
+      url: null,
     });
     const neg = updateStateFromEvents(null, { state: "downloading", current: "1.0.0", progress: -1 });
     expect(neg.progress).toBe(0);
+  });
+});
+
+describe("download_page/url(平台锚点与资产 url;V4-3 T5)", () => {
+  it("adopts_download_page_and_url_from_frame_and_normalizes_missing_to_null", () => {
+    // daemon 推导的下载页锚点 + 平台资产 url 随帧采纳(前端零嗅探);
+    // 缺省(旧 daemon/无缓存)归一 null。
+    const s = updateStateFromEvents(
+      null,
+      ev({
+        state: "available",
+        latest: "1.7.0",
+        download_page: "https://www.mtdss.top/dl/#linux",
+        url: "https://dl.example.invalid/dl/synshu/linux/1.7.0/Synshu.tar.gz",
+      }),
+    );
+    expect(s!.download_page).toBe("https://www.mtdss.top/dl/#linux");
+    expect(s!.url).toBe("https://dl.example.invalid/dl/synshu/linux/1.7.0/Synshu.tar.gz");
+
+    const bare = updateStateFromEvents(null, ev({ state: "idle" }));
+    expect(bare!.download_page).toBeNull();
+    expect(bare!.url).toBeNull();
+  });
+
+  it("idempotent_same_fields_and_adopts_field_change", () => {
+    // 幂等含新字段:同值帧(含 download_page/url)原引用返回;锚点变化
+    // 是新帧,采纳并重渲染。
+    const frame = ev({
+      state: "available",
+      latest: "1.7.0",
+      download_page: "https://www.mtdss.top/dl/#linux",
+    });
+    const first = updateStateFromEvents(null, frame);
+    expect(updateStateFromEvents(first, { ...frame })).toBe(first);
+
+    const changed = updateStateFromEvents(first, {
+      ...frame,
+      download_page: "https://www.mtdss.top/dl/#macos",
+    });
+    expect(changed).not.toBe(first);
+    expect(changed!.download_page).toBe("https://www.mtdss.top/dl/#macos");
   });
 });
 
@@ -175,6 +218,8 @@ describe("canInstall(安装按钮门控)", () => {
       notes: null,
       progress: null,
       error: null,
+      download_page: null,
+      url: null,
     };
     expect(canInstall(snap)).toBe(true);
   });

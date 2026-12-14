@@ -6,8 +6,10 @@
 ///
 /// 数据面契约(与 daemon update.rs `state_json` 逐字对齐,事件帧与
 /// `update.state` RPC 返回同形):
-/// - `event.update` 帧 = {state, current, latest?, notes?, progress?, error?};
-///   状态翻转即发,进度帧沿 jobs 口径 ≥400ms 节流(首条即发)。
+/// - `event.update` 帧 = {state, current, latest?, notes?, progress?,
+///   error?, download_page?, url?};状态翻转即发,进度帧沿 jobs 口径
+///   ≥400ms 节流(首条即发)。`download_page`/`url` 为 V4-3 T5 B 档增面
+///   (平台下载页锚点 + 平台资产 URL,daemon 推导,前端零嗅探)。
 /// - state:idle | available | downloading | ready | pending_install |
 ///   applying | installing | failed。`applying` 是 spec D11 的安装序列
 ///   事件名(实现现发 installing,CLI 契约两者同判)——UI 按同义词处理。
@@ -48,6 +50,11 @@ export interface UpdateEvent {
   /// 0.0–1.0;仅 downloading 的节流进度帧携带,翻转帧恒省略/null。
   progress?: number | null;
   error?: string | null;
+  /// 平台下载页锚点(daemon 推导,恒在;V4-3 T5 B 档:前端零嗅探,
+  /// 「前往下载页」按钮单一消费面)。
+  download_page?: string | null;
+  /// 当前平台资产 URL(available 态清单缓存在场即有值;unix B 档跳转面)。
+  url?: string | null;
 }
 
 /// reducer 输出快照:可选字段全部归一为 null(组件侧免逐字段判 undefined)。
@@ -58,6 +65,8 @@ export interface UpdateSnapshot {
   notes: string | null;
   progress: number | null;
   error: string | null;
+  download_page: string | null;
+  url: string | null;
 }
 
 /// 线上帧 → 归一快照:缺省字段补 null,progress 夹回 [0,1](防御:非有限
@@ -74,6 +83,8 @@ function normalize(ev: UpdateEvent): UpdateSnapshot {
     notes: ev.notes ?? null,
     progress: p,
     error: ev.error ?? null,
+    download_page: ev.download_page ?? null,
+    url: ev.url ?? null,
   };
 }
 
@@ -108,7 +119,9 @@ export function updateStateFromEvents(
     prev.latest === next.latest &&
     prev.notes === next.notes &&
     prev.progress === next.progress &&
-    prev.error === next.error
+    prev.error === next.error &&
+    prev.download_page === next.download_page &&
+    prev.url === next.url
   ) {
     return prev; // 幂等:同帧重复
   }

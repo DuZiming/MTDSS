@@ -89,7 +89,10 @@ mod taskstore;
 // 预热器(V3-5 Stage A,spec §3.1(2)):登录/回前台批量暖连,presence 补打,
 // 断连退避重打 + 冷却;单侧主动由公钥字节序破缺(小者主动)。
 mod warm;
-#[cfg(windows)]
+// 更新核心(V4-3 T5 拆三平台公共核 + 平台臂):桌面三平台编入
+// (Windows 安装臂 + unix check-only,spec §8);mobile 剔除(update.*
+// RPC 在 api 层回 UNSUPPORTED_PLATFORM 薄垫片)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod update;
 // 托盘与 ui 唤起:桌面专属模块(设计 §4.1 cfg 门;P5 iOS 门禁收敛,
 // mobile 目标整体编译剔除),android/ios 目标整体编译剔除;模块内平台
@@ -131,12 +134,13 @@ use crate::state::DaemonState;
 #[doc(hidden)]
 pub const ANDROID_SET_RECV_DIR_ERR: &str = "安卓端收件箱固定";
 
-/// 更新配置的跨平台别名(Task 11):Windows = 真配置;其余 = 单元占位
-/// (M4 更新仅 Windows——update.rs 整体 `#![cfg(windows)]` 门住,update.*
-/// RPC 在 api 层回 UNSUPPORTED_PLATFORM,占位不被调用)。
-#[cfg(windows)]
+/// 更新配置的跨平台别名(Task 11;V4-3 T5 扩桌面三平台):桌面三平台 =
+/// 真配置(Windows 安装臂 + unix check-only 同一公共核);mobile = 单元
+/// 占位(update 模块整体剔除,update.* RPC 在 api 层回 UNSUPPORTED_
+/// PLATFORM,占位不被调用)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 type UpdateCfg = crate::update::UpdateConfig;
-#[cfg(not(windows))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 type UpdateCfg = ();
 
 /// 守护进程事件广播容量(慢消费者由 ipc 层按连接断开,不拖垮他人)。
@@ -362,9 +366,11 @@ pub struct Daemon {
     /// [`Self::shutdown`] 即刻回收——App 侧转码资源随 daemon 退场释放;
     /// 桌面 v1 后端缺席 = 空表空转)。
     rendition_sweeper: JoinHandle<()>,
-    /// 更新后台任务句柄(Task 11;shutdown 时中止;启动即首查 + 24h 定时 +
-    /// pending_install 的作业终态/定时重试;仅 Windows)。
-    #[cfg(windows)]
+    /// 更新后台任务句柄(Task 11;V4-3 T5 扩桌面三平台:Windows 全量安装
+    /// 臂 / unix check-only 定时自动检查;shutdown 时中止;启动即首查 +
+    /// 24h 定时 + Windows 侧 pending_install 的作业终态/定时重试;mobile
+    /// 剔除)。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     update_task: JoinHandle<()>,
     /// 常驻接收任务句柄(shutdown 先发协作信号,宽限后 abort 兜底)。
     recv_task: JoinHandle<()>,
@@ -399,21 +405,23 @@ impl Daemon {
     /// 直接上线/开轮。更新服务(Task 11)以生产配置(env 推导)装配;
     /// 测试注入走 [`Daemon::start_with_update`]。
     pub async fn start(home: &Path, opts: DaemonOpts) -> Result<Daemon> {
-        #[cfg(windows)]
+        // 桌面三平台 = 生产配置(env 推导);mobile = 单元占位(update 面
+        // 整体剔除)。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_cfg = crate::update::UpdateConfig::production();
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let update_cfg = ();
         Self::start_inner(home, opts, update_cfg, false, false).await
     }
 
-    /// 显式携带更新配置启动(Task 11 测试注入面,零 env 依赖;仅 Windows
-    /// ——M4 更新仅 Windows)。生产入口 [`Daemon::start`] 以
-    /// `UpdateConfig::production()`(env 推导)走同一装配。
-    #[cfg(windows)]
+    /// 显式携带更新配置启动(Task 11 测试注入面,零 env 依赖;V4-3 T5 起
+    /// 桌面三平台可用——unix B 档 e2e `update_btier_e2e.rs` 消费)。生产
+    /// 入口 [`Daemon::start`] 以 `UpdateConfig::production()`(env 推导)
+    /// 走同一装配;mobile 无 update 面(占位签名保持统一)。
     pub async fn start_with_update(
         home: &Path,
         opts: DaemonOpts,
-        update_cfg: crate::update::UpdateConfig,
+        update_cfg: UpdateCfg,
     ) -> Result<Daemon> {
         Self::start_inner(home, opts, update_cfg, false, false).await
     }
@@ -424,9 +432,9 @@ impl Daemon {
     /// 回环直连必通,不注错测不到中继路径)。
     #[doc(hidden)]
     pub async fn start_with_force_relay(home: &Path, opts: DaemonOpts) -> Result<Daemon> {
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_cfg = crate::update::UpdateConfig::production();
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let update_cfg = ();
         Self::start_inner(home, opts, update_cfg, true, false).await
     }
@@ -439,22 +447,21 @@ impl Daemon {
     /// `MTDSS_TEST_DISABLE_WARM_XFER=1`(apply_test_env 注入路径)。
     #[doc(hidden)]
     pub async fn start_with_warm_xfer_disabled(home: &Path, opts: DaemonOpts) -> Result<Daemon> {
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_cfg = crate::update::UpdateConfig::production();
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let update_cfg = ();
         Self::start_inner(home, opts, update_cfg, false, true).await
     }
 
-    /// start 的共用装配体(update_cfg:Windows = 注入/生产配置,其余 =
+    /// start 的共用装配体(update_cfg:桌面三平台 = 注入/生产配置,mobile =
     /// 单元占位,见 [`UpdateCfg`];force_relay:双侧编排选项的中继强制注
     /// 错;disable_warm_xfer:send 侧编排选项的暖复用禁用,生产恒 false)。
-    // 参数 update_cfg/force_relay 仅 Windows 侧或测试注入路径消费(下方
-    // cfg(windows) 块与 force_relay 覆写);非 Windows 编译单元里 update_cfg
-    // 的 cfg 块不存在,绑定永不被读——unix 下静默 unused-variables(否则
-    // clippy -D warnings 红,Windows 本机编译不可见;同款口径见下方
-    // allow(unused_mut))。
-    #[cfg_attr(not(windows), allow(unused_variables))]
+    // 参数 force_relay/disable_warm_xfer 仅测试注入路径消费(下方 force_
+    // relay 覆写);mobile 编译单元里 update_cfg 的消费块不存在,绑定永不
+    // 被读——mobile 下静默 unused-variables(否则 clippy -D warnings 红,
+    // 桌面本机编译不可见;同款口径见下方 allow(unused_mut))。
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_variables))]
     async fn start_inner(
         home: &Path,
         opts: DaemonOpts,
@@ -501,18 +508,21 @@ impl Daemon {
         // 安装器已 spawn)共用一条源;main 在任一翻转即走 `Daemon::shutdown`
         // 全套收尾(event.quit 广播、任务收尾、锁删除)。
         let (quit_tx, quit_rx) = watch::channel(false);
-        // 更新服务(Task 11/12):配置注入(测试)或生产 env 推导;携带
-        // 退出请求发送端(Installing 收尾用);非 Windows 为单元占位,不进
+        // 更新服务(Task 11/12;V4-3 T5 扩桌面三平台):配置注入(测试)
+        // 或生产 env 推导;携带退出请求发送端(Windows Installing 收尾用;
+        // unix check-only 不退场,构造器内即弃)。mobile 为单元占位,不进
         // update 模块依赖图。
+        // boot_current(Windows 安装臂):开机标记消费的「当前版本」基准
+        // (update_cfg 在下方 move 进 UpdateService,先拷出)。
         #[cfg(windows)]
         let boot_current = update_cfg.current.clone();
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_svc = std::sync::Arc::new(crate::update::UpdateService::new(
             update_cfg,
             events.clone(),
             quit_tx.clone(),
         ));
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let update_svc = ();
         let state = Arc::new(DaemonState::load(
             home,
@@ -570,10 +580,11 @@ impl Daemon {
         // 预热器(V3-5 T5,spec §3.1(2)):登录/回前台后对全部在线小 pk 侧
         // 设备常驻预热(direct-only 打洞 + 断连退避重打);未登录自挂起。
         let warm_task = tokio::spawn(warm::warmer_loop(state.clone()));
-        // 更新后台任务(Task 11,仅 Windows):启动即首查 + 24h 定时
-        // (auto_check 门 + auto_install 档 + 通知档),pending_install 的
-        // 作业终态/定时重试。未配置(无公钥)静默不查。
-        #[cfg(windows)]
+        // 更新后台任务(Task 11,V4-3 T5 扩桌面三平台):启动即首查 + 24h
+        // 定时(auto_check 门 + Windows auto_install 档 / unix 通知档 +
+        // Windows pending_install 的作业终态/定时重试)。未配置(无公钥)
+        // 静默不查。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_task = {
             let svc = state.update();
             tokio::spawn(svc.run(state.clone()))
@@ -658,7 +669,7 @@ impl Daemon {
                 online_task.abort();
                 ctrl_task.abort();
                 warm_task.abort();
-                #[cfg(windows)]
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 update_task.abort();
                 #[cfg(unix)]
                 fdpass_task.abort();
@@ -740,7 +751,7 @@ impl Daemon {
             ctrl_task,
             warm_task,
             rendition_sweeper,
-            #[cfg(windows)]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             update_task,
             recv_task,
             #[cfg(unix)]
@@ -1450,9 +1461,10 @@ impl Daemon {
                 tracing::warn!(%err, "预热器任务收尾异常");
             }
         }
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            // 更新后台任务(Task 11):中止语义同上;panic 异常收尾留痕。
+            // 更新后台任务(Task 11;V4-3 T5 扩桌面三平台):中止语义同上;
+            // panic 异常收尾留痕。
             self.update_task.abort();
             if let Err(err) = self.update_task.await {
                 if !err.is_cancelled() {

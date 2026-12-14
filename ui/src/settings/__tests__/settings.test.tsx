@@ -163,4 +163,27 @@ describe("设置对话框", () => {
     expect(html).toContain("检查更新");
     expect(html).toContain("1.3.0");
   });
+
+  /// V4-3 T5:发现新版本提示(B 档:daemon available 快照投影
+  /// updateLatest 注入;无更新/读取中不渲染提示,检查更新入口照旧)。
+  it("shows new-version hint only when update available", () => {
+    const props = {
+      open: true,
+      settings: V34_DEFAULTS,
+      version: "1.6.0",
+      busy: false,
+      onPatch: () => {},
+      onOpenUpdate: () => {},
+      onClose: () => {},
+    };
+    const withHint = renderToStaticMarkup(
+      createElement(SettingsDialog, { ...props, updateLatest: "1.7.0" }),
+    );
+    expect(withHint).toContain("发现新版本 1.7.0");
+    expect(withHint).toContain("检查更新");
+
+    const without = renderToStaticMarkup(createElement(SettingsDialog, props));
+    expect(without).toContain("检查更新");
+    expect(without).not.toContain("发现新版本");
+  });
 });

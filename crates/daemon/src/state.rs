@@ -58,12 +58,13 @@ pub(crate) struct PendingLogin {
     pub(crate) expires_at: Option<i64>,
 }
 
-/// 更新服务句柄的跨平台别名(Task 11):Windows = 真服务(Arc<UpdateService>);
-/// 其余平台 = 单元占位(M4 更新仅 Windows——update.rs 整体 `#![cfg(windows)]`
-/// 门住,update.* RPC 在 api 层回 UNSUPPORTED_PLATFORM,占位永不被调用)。
-#[cfg(windows)]
+/// 更新服务句柄的跨平台别名(Task 11;V4-3 T5 扩桌面三平台):桌面 =
+/// 真服务(Arc<UpdateService>,Windows 安装臂 + unix check-only 同一公共
+/// 核);mobile = 单元占位(update 模块整体剔除,update.* RPC 在 api 层回
+/// UNSUPPORTED_PLATFORM,占位永不被调用)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) type UpdateSvc = std::sync::Arc<crate::update::UpdateService>;
-#[cfg(not(windows))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) type UpdateSvc = ();
 
 /// 守护进程共享状态:IPC 分派层经 `Arc<DaemonState>` 访问。
@@ -556,8 +557,16 @@ impl DaemonState {
 
     /// 设置更新自动安装:仅持久化。耦合方向单向(关检查 ⇒ 关安装),开启
     /// 安装不反向拉起检查——UI 只在检查开启时暴露该开关,RPC 面的矛盾组合
-    /// 由 api 层先拒(update.prefs.set)。
+    /// 由 api 层先拒(update.prefs.set)。unix check-only(V4-3 B 档,
+    /// spec §8:无应用内安装面)= 幂等 no-op + warn(不落盘不生效,RPC
+    /// 不 Err——设置面单一消费面;托盘 unix 菜单本就无此项)。
     pub(crate) fn set_update_install(&self, enabled: bool) -> Result<()> {
+        // 运行时门(cfg! 不触发 unreachable_code;mobile 编译单元整块剔除)
+        #[cfg(unix)]
+        if !cfg!(any(target_os = "android", target_os = "ios")) {
+            tracing::warn!(enabled, "unix 平台无应用内安装面,auto_install 偏好按 no-op 忽略");
+            return Ok(());
+        }
         let mut settings = self.settings.lock().unwrap();
         settings.update_auto_install = enabled;
         settings.save(&self.home)?;
@@ -800,9 +809,10 @@ impl DaemonState {
         self.clipboard_old_peer_fault.store(on, Ordering::SeqCst);
     }
 
-    /// 更新服务句柄(Task 11;仅 Windows 有真实现——后台循环经它 run,
-    /// api 层 update.* 臂经它 check/state/apply;非 Windows 无调用方)。
-    #[cfg(windows)]
+    /// 更新服务句柄(Task 11;V4-3 T5 扩桌面三平台——后台循环经它 run,
+    /// api 层 update.* 臂与托盘「检查更新」经它 check/state/apply;mobile
+    /// 无调用方)。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(crate) fn update(&self) -> std::sync::Arc<crate::update::UpdateService> {
         self.update.clone()
     }

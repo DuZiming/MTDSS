@@ -776,14 +776,11 @@ mod tests {
     fn test_state_with_home() -> (StdArc<crate::state::DaemonState>, tempfile::TempDir) {
         let home = tempfile::tempdir().unwrap();
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = StdArc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = StdArc::new(
             crate::state::DaemonState::load(
                 home.path(),

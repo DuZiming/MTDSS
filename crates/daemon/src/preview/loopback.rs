@@ -1834,14 +1834,11 @@ mod tests {
     ) {
         let home = tempfile::tempdir().expect("临时 home");
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = std::sync::Arc::new(
             crate::state::DaemonState::load(
                 home.path(),
@@ -3038,14 +3035,11 @@ mod tests {
     ) {
         let home = tempfile::tempdir().expect("临时 home");
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = std::sync::Arc::new(
             crate::state::DaemonState::load(
                 home.path(),

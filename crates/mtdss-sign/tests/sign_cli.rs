@@ -211,6 +211,102 @@ fn manifest_rejects_non_three_segment_version() {
 }
 
 #[test]
+fn manifest_url_segment_parameterized() {
+    // V4-3 T5:--url-segment 参数化(修 /win/ 硬编码)——linux 段 →
+    // `/{base}/linux/{ver}/{name}`(unix 更新源布局,VPS 增
+    // `/dl/synshu/{linux,macos}/<ver>/`);platform 键与之配套换。
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let asset = dir.join("Synshu.tar.gz");
+    std::fs::write(&asset, PAYLOAD).unwrap();
+    let notes = dir.join("notes.md");
+    std::fs::write(&notes, "n").unwrap();
+    let unsigned = dir.join("unsigned-linux.json");
+    let out = run(&[
+        "manifest",
+        "--version",
+        VERSION,
+        "--notes-file",
+        notes.to_str().unwrap(),
+        "--url-base",
+        "https://dl.example.invalid/dl/synshu",
+        "--url-segment",
+        "linux",
+        "--file",
+        asset.to_str().unwrap(),
+        "--platform",
+        "linux-x86_64",
+        "--out",
+        unsigned.to_str().unwrap(),
+    ]);
+    assert_exit0(&out, "manifest --url-segment linux");
+    let unsigned_json: serde_json::Value = serde_json::from_str(&read(&unsigned)).unwrap();
+    assert_eq!(
+        unsigned_json["platforms"]["linux-x86_64"]["url"],
+        "https://dl.example.invalid/dl/synshu/linux/1.2.3/Synshu.tar.gz",
+        "asset url = {{url-base}}/{{url-segment}}/{{ver}}/{{file name}}"
+    );
+
+    // macos 段同形(三平台段常量 win/linux/macos 的另一臂)。
+    let unsigned_mac = dir.join("unsigned-macos.json");
+    let out = run(&[
+        "manifest",
+        "--version",
+        VERSION,
+        "--notes-file",
+        notes.to_str().unwrap(),
+        "--url-base",
+        "https://dl.example.invalid/dl/synshu",
+        "--url-segment",
+        "macos",
+        "--file",
+        asset.to_str().unwrap(),
+        "--platform",
+        "macos-aarch64",
+        "--out",
+        unsigned_mac.to_str().unwrap(),
+    ]);
+    assert_exit0(&out, "manifest --url-segment macos");
+    let mac_json: serde_json::Value = serde_json::from_str(&read(&unsigned_mac)).unwrap();
+    assert_eq!(
+        mac_json["platforms"]["macos-aarch64"]["url"],
+        "https://dl.example.invalid/dl/synshu/macos/1.2.3/Synshu.tar.gz",
+    );
+}
+
+#[test]
+fn manifest_default_url_segment_is_win() {
+    // 缺省段 = win(兼容现状:既有命令模板与 VPS /dl/win/ 布局零变化)。
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let asset = dir.join("setup.exe");
+    std::fs::write(&asset, PAYLOAD).unwrap();
+    let notes = dir.join("notes.md");
+    std::fs::write(&notes, "n").unwrap();
+    let unsigned = dir.join("unsigned.json");
+    let out = run(&[
+        "manifest",
+        "--version",
+        VERSION,
+        "--notes-file",
+        notes.to_str().unwrap(),
+        "--url-base",
+        "https://dl.example.invalid/dl",
+        "--file",
+        asset.to_str().unwrap(),
+        "--out",
+        unsigned.to_str().unwrap(),
+    ]);
+    assert_exit0(&out, "manifest without --url-segment");
+    let unsigned_json: serde_json::Value = serde_json::from_str(&read(&unsigned)).unwrap();
+    assert_eq!(
+        unsigned_json["platforms"]["windows-x86_64"]["url"],
+        "https://dl.example.invalid/dl/win/1.2.3/setup.exe",
+        "缺省 url 段必须维持 /win/(现状兼容)"
+    );
+}
+
+#[test]
 fn keygen_refuses_existing_key_files() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

@@ -409,14 +409,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         seed_session(home.path());
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         Arc::new(
             DaemonState::load(
                 home.path(),
@@ -440,14 +437,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         seed_session(home.path());
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = Arc::new(
             DaemonState::load(
                 home.path(),
@@ -797,14 +791,11 @@ mod tests {
                 ca: None,
             };
             session.save(_home.path()).unwrap();
-            #[cfg(windows)]
             let update = std::sync::Arc::new(crate::update::UpdateService::new(
                 crate::update::UpdateConfig::default(),
                 events.clone(),
                 tokio::sync::watch::channel(false).0,
             ));
-            #[cfg(not(windows))]
-            let update = ();
             Arc::new(
                 DaemonState::load(
                     _home.path(),
@@ -1086,14 +1077,11 @@ mod tests {
                 ca: None,
             };
             session.save(_home.path()).unwrap();
-            #[cfg(windows)]
             let update = std::sync::Arc::new(crate::update::UpdateService::new(
                 crate::update::UpdateConfig::default(),
                 events.clone(),
                 tokio::sync::watch::channel(false).0,
             ));
-            #[cfg(not(windows))]
-            let update = ();
             Arc::new(
                 DaemonState::load(
                     _home.path(),

@@ -6121,14 +6121,11 @@ mod tests {
         let (events, _) = tokio::sync::broadcast::channel(16);
         // 更新服务(Task 11):缺省失败安全配置(.invalid/无钥)——jobs
         // 测试不触更新面,占位即可;非 Windows 为单元占位。
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = DaemonState::load(
             home,
             home.join("inbox"),
@@ -9166,14 +9163,11 @@ mod roots_guard_tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join("inbox")).unwrap();
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = DaemonState::load(
             home.path(),
             home.path().join("inbox"),

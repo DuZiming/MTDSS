@@ -384,7 +384,9 @@
     "installVersion": "安装该版本",
     "toastTitle": "发现新版本 {{version}}",
     "toastBody": "可前往更新页查看详情并安装",
-    "toastAction": "查看"
+    "toastAction": "查看",
+    "availableHint": "发现新版本 {{version}}",
+    "downloadPage": "前往下载页"
   },
   "favorites": {
     "newTitle": "新建快捷目录",

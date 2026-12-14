@@ -3622,6 +3622,7 @@ export default function App() {
         settings={settings}
         version={hello?.version ?? ""}
         busy={settingsBusy}
+        updateLatest={updateSnap?.state === "available" ? updateSnap.latest : null}
         onPatch={handleSettingsPatch}
         onOpenUpdate={() => {
           setSettingsOpen(false);

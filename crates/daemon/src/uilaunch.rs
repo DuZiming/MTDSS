@@ -39,6 +39,9 @@ fn ui_bin_name() -> &'static str {
 }
 
 /// debug 兜底检索的 cargo 原生产物名(tauri dev / cargo build 不改名)。
+/// 仅 debug 构建消费(下方 debug_assertions 兜底块)——release 编译剔除
+/// (V4-3 T3 遗留的 mac release dead_code warning,T5 顺手收口)。
+#[cfg(debug_assertions)]
 fn ui_dev_bin_name() -> &'static str {
     if cfg!(windows) {
         "ui.exe"

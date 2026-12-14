@@ -48,10 +48,10 @@
 //!   setter 无通知面;同回滚模式)、
 //!   「检查更新…」(Task 14:强制检查,三分支——有新版 → 通知
 //!   「发现新版本 X」+ 拉起更新窗;无更新 → 「已是最新版本」;失败 →
-//!   「检查更新失败」。Windows 检查是 async,托盘线程以专属
-//!   current-thread 运行时同步阻塞桥接,期间菜单事件在通道排队,泵恢复
-//!   后照常消化。**unix 在 T5(B 档 check-only)落地前恒走失败分支占位**
-//!   ——与 update 服务缺席的现状一致,T5 后自然接通)、
+//!   「检查更新失败」。检查是 async,托盘线程以专属 current-thread 运行时
+//!   同步阻塞桥接,期间菜单事件在通道排队,泵恢复后照常消化。**V4-3 T5
+//!   起 unix check-only 真身接通**(同一三分支;B 档无安装面,spec §8),
+//!   三平台桌面同一 dispatch)、
 //!   「退出」(优雅:经 watch 通知 main 选择分支,main 走完整
 //!   `daemon.shutdown`,启动锁文件照删;shutdown 入口广播 `event.quit`,
 //!   已连 UI 主窗随之收口——fix-wave Defect D,孤儿窗不再对着死端点)。
@@ -375,10 +375,9 @@ impl TrayMenu {
         ))
     }
 
-    /// 菜单事件处置(共用本体):逐 id 匹配 → 动作。`update_rt` 仅
-    /// Windows 消费(检查更新的同步桥运行时;unix 无更新服务,恒 None
-    /// 入参,编译单元里不读——静默 unused 同款口径见 lib.rs start_inner)。
-    #[cfg_attr(not(windows), allow(unused_variables))]
+    /// 菜单事件处置(共用本体):逐 id 匹配 → 动作。`update_rt` = 「检查
+    /// 更新…」的同步桥运行时(三平台桌面同款入参,见 Windows/Linux/macOS
+    /// 泵环的构建点;None = 运行时构建失败的降级形态,走保底失败分支)。
     fn dispatch_menu_event(
         &self,
         event: &tray_icon::menu::MenuEvent,
@@ -487,12 +486,13 @@ impl TrayMenu {
             return;
         }
         if event.id == *self.check_update_item.id() {
-            #[cfg(windows)]
+            // 强制检查(三平台桌面同款;V4-3 T5 起 unix check-only 真身
+            // 接通,撤 T5 前恒失败占位):同步阻塞至多清单超时;结果三分支
+            // → 通知(失败细节只进日志)+ 有新版拉起更新窗(open_update_
+            // window 自带更新进行中守卫)。unix check-only 面同一 check:
+            // 有新版 → 通知+更新窗;无更新 → 「已是最新」;失败 → 「检查
+            // 更新失败」。
             if let Some(rt) = update_rt {
-                // 强制检查(state.update() 句柄派生,沿 login/logout 直调
-                // 形态):同步阻塞至多清单超时;结果三分支 → 通知(失败细节
-                // 只进日志)+ 有新版拉起更新窗(open_update_window 自带
-                // 更新进行中守卫)
                 let svc = state.update();
                 let outcome = match rt.block_on(svc.check(true)) {
                     Ok(v) => update_check_outcome(&v),
@@ -512,9 +512,8 @@ impl TrayMenu {
                 }
                 return;
             }
-            // unix(T5 前)占位:更新服务(check-only B 档)尚未落地,
-            // 点击恒走「检查更新失败」分支——与 update 服务缺席的现状
-            // 一致;T5 落地后此处换真身,菜单面自然接通。
+            // update_rt 缺席 = 运行时构建失败的降级形态(构建 Err 已在装配
+            // 侧留痕):保底失败分支,菜单不空转。
             let (title, body) = update_check_notify(&UpdateCheckOutcome::Failed);
             crate::notify::notify_one(&title, &body);
             return;
@@ -830,6 +829,15 @@ fn tray_thread_linux(
     let mut count_rx = state.jobs_count_rx();
     let _ = count_rx.borrow_and_update();
 
+    // 「检查更新…」的 async 桥(V4-3 T5:unix check-only 真身接通,同
+    // Windows Task 14 手法):托盘线程无 tokio 上下文,备专属
+    // current-thread 运行时同步阻塞跑 check。check 只触服务内部同步锁与
+    // 自带超时的 HTTP 客户端,不依赖守护运行时的任务面,异运行时阻塞安全。
+    let update_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("创建托盘更新检查运行时失败")?;
+
     loop {
         if quit.load(std::sync::atomic::Ordering::Relaxed) {
             break;
@@ -837,7 +845,7 @@ fn tray_thread_linux(
         // 菜单事件:SNI 宿主(面板)激活 → DBus → gtk 迭代内分发进 muda
         // 全局通道,此处逐条消化(处置语义三平台同一 dispatch)
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            items.dispatch_menu_event(&event, &state, &quit_tx, None);
+            items.dispatch_menu_event(&event, &state, &quit_tx, Some(&update_rt));
         }
         // 登录翻转 → 换图标(恒白 on/dim)+ 改菜单文案。indicator 写入在
         // 本 gtk 线程(跨线程 gtk = 未定义行为,须避)。
@@ -1016,6 +1024,15 @@ fn macos_tray_body(req: TrayRequest) -> anyhow::Result<()> {
         let mut count_rx = state.jobs_count_rx();
         let _ = count_rx.borrow_and_update();
 
+        // 「检查更新…」的 async 桥(V4-3 T5:unix check-only 真身接通,
+        // 同 Windows Task 14 手法):托盘线程无 tokio 上下文,备专属
+        // current-thread 运行时同步阻塞跑 check(异运行时阻塞安全,见
+        // Linux 臂注)。
+        let update_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("创建托盘更新检查运行时失败")?;
+
         // 主线程泵环(Windows 泵同节奏):事件到达即刻醒,否则 ~150ms 轮空。
         // 登录/计数翻转与菜单处置都在本线程落托盘面(跨线程 AppKit =
         // 未定义行为,须避)。
@@ -1025,7 +1042,7 @@ fn macos_tray_body(req: TrayRequest) -> anyhow::Result<()> {
             }
             // 菜单事件:muda 在菜单 action 回调里转入全局通道,此处逐条消化
             while let Ok(event) = MenuEvent::receiver().try_recv() {
-                items.dispatch_menu_event(&event, &state, &quit_tx, None);
+                items.dispatch_menu_event(&event, &state, &quit_tx, Some(&update_rt));
             }
             // 托盘图标事件通道照排(防积压;Click/Enter/Move/Leave 高频
             // 噪音逐条丢弃):macOS 无 DoubleClick 面,单击已弹菜单。

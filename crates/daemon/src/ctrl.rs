@@ -3402,14 +3402,11 @@ mod tests {
         let (events, _) = tokio::sync::broadcast::channel(16);
         // 更新服务(Task 11):缺省失败安全配置(.invalid/无钥),ctrl 测试
         // 不触更新面;非 Windows 为单元占位。
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         Arc::new(
             DaemonState::load(
                 home.path(),
@@ -3495,14 +3492,11 @@ mod tests {
             std::fs::create_dir_all(home.path().join(d)).unwrap();
         }
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let roots = vec![
             home.path().join("docs"),
             home.path().join("trusted"),
@@ -3664,14 +3658,11 @@ mod tests {
         // 未配置(桌面默认)列根 = 既有卷列表语义,不进虚拟根臂
         let home2 = tempfile::tempdir().unwrap();
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let plain = DaemonState::load(
             home2.path(),
             home2.path().join("inbox"),
@@ -4030,14 +4021,11 @@ mod tests {
         // 已登录态(start_upload 前置)——独立 home,与 test_state 同构
         let home = tempfile::tempdir().unwrap();
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = DaemonState::load(
             home.path(),
             home.path().join("inbox"),
@@ -4200,14 +4188,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join("docs")).unwrap();
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = Arc::new(
             DaemonState::load(
                 home.path(),
