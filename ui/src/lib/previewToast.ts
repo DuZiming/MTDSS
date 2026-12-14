@@ -42,7 +42,7 @@ export function previewVideoToast(
   if (selfPlatform === "linux") {
     return {
       title: "视频播放失败",
-      body: `缺少视频解码组件(H.264):${GST_INSTALL_CMD};安装后点重试,详见使用手册 FAQ。`,
+      body: `缺少视频解码组件(H.264):${GST_INSTALL_CMD};安装后重新打开预览窗,详见使用手册 FAQ。`,
     };
   }
   return { title: "视频播放失败", body: "视频加载失败,可点重试或下载后查看。" };

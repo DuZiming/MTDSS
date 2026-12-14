@@ -69,10 +69,12 @@ T5(更新)报告回填实测行。**
 > **toast 词面钉死(T6,与 `ui/src/lib/previewToast.ts` GST_INSTALL_CMD 一字对齐)**:
 > linux 视频解码失败 → 窗内 toast(暗色药丸,底中部,5s 自隐,同词幂等不叠)
 > 标题「视频播放失败」/ 正文「缺少视频解码组件(H.264):sudo apt install
-> gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav;安装后点
-> 重试,详见使用手册 FAQ。」;macos/windows → 同版式通用词「视频加载失败,可点重试
-> 或下载后查看。」(无 gst/apt 词面);平台判定=devices store self 设备 platform
-> (前端零嗅探,T5 download_page 同先例)。
+> gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav;安装后
+> 重新打开预览窗,详见使用手册 FAQ。」(词尾「重新打开预览窗」=T6 实测定案:
+> 原窗点重试不生效,新 WebProcess 才重扫 gst 注册表,C2-2 同源;T6 评审 fix);
+> macos/windows → 同版式通用词「视频加载失败,可点重试或下载后查看。」(无 gst/apt
+> 词面);平台判定=devices store self 设备 platform(前端零嗅探,T5 download_page
+> 同先例)。
 
 ### C1 图片:渐进+缩放
 
