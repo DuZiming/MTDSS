@@ -30,10 +30,7 @@ use std::path::Path;
 /// mtdssd 版本常量(编译期读定;版本戳判定与写入都用它)。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 稳定路径目录内的守护进程名(Linux 抽取产物)。仅写动作消费(unix
-/// 桌面非测试构建),测试构建不编译(clippy --all-targets dead_code 门,
-/// 同 sweep_legacy_autostart 的编译面口径)。
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(test)))]
+/// 稳定路径目录内的守护进程名(Linux 抽取产物;抽取临时名生成亦消费)。
 const DAEMON_BIN: &str = "mtdssd";
 /// 版本戳文件名(内容 = [`VERSION`],位于稳定路径目录)。仅写动作消费,
 /// 编译面同 [`DAEMON_BIN`]。
@@ -151,6 +148,15 @@ pub fn needs_extract(stamp: Option<&str>, current_version: &str) -> bool {
     stamp.map(str::trim) != Some(current_version)
 }
 
+/// 抽取临时文件名(纯,评审 fix#1):掺调用方给定的进程唯一值——稳定副
+/// 本 daemon 的启动刷新 × AppImage daemon 的 RPC enable **并发抽取**不再
+/// 互写同一 tmp(恒名 tmp 被两进程交错写 → rename 就位损坏二进制,且戳
+/// 匹配后永不重抽、sweep 因存在而保留,损害持久)。rename 原子,晚到者
+/// 整文件覆盖,无半截。
+pub fn extract_tmp_name(unique: u32) -> String {
+    format!("{DAEMON_BIN}.extract-tmp.{unique}")
+}
+
 /// 条目内容 → 二进制路径(Linux `Exec=` 首参引号态/裸 token 态;macOS
 /// `<key>Program</key>` 后继 `<string>`;两者皆尝试,谁在解谁)。解析不
 /// 出 = None(调用方按条目损坏处理)。
@@ -180,8 +186,10 @@ pub fn entry_bin_path(content: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Exec 值首参解析(quote_exec 的逆):引号态逐字符解转义到闭引号;裸
-/// token 态取首个空白前段。
+/// Exec 值首参解析(quote_exec 的逆):引号态逐字符解转义(`\x`→x、
+/// `%%`→`%`,评审 fix#2——漏还原会让含 `%` 的 HOME 路径在下次启动被
+/// sweep_stale 按字面判不存在→误删有效条目→自启静默失效循环)到闭引号;
+/// 裸 token 态取首个空白前段。
 fn exec_first_token(rest: &str) -> String {
     let rest = rest.trim_start();
     if let Some(after) = rest.strip_prefix('"') {
@@ -193,6 +201,12 @@ fn exec_first_token(rest: &str) -> String {
                     if let Some(n) = chars.next() {
                         out.push(n);
                     }
+                }
+                '%' => {
+                    if chars.as_str().starts_with('%') {
+                        chars.next();
+                    }
+                    out.push('%');
                 }
                 '"' => break,
                 _ => out.push(c),
@@ -370,7 +384,7 @@ fn extract_mtdssd_stable(
     std::fs::create_dir_all(dest_dir)
         .with_context(|| format!("创建稳定路径目录 {} 失败", dest_dir.display()))?;
     let dest = dest_dir.join(DAEMON_BIN);
-    let tmp = dest_dir.join(format!("{DAEMON_BIN}.extract-tmp"));
+    let tmp = dest_dir.join(extract_tmp_name(std::process::id()));
     std::fs::copy(source, &tmp).with_context(|| {
         format!(
             "抽取 {} → {} 失败",

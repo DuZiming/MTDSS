@@ -28,11 +28,19 @@ fn desktop_entry_quotes_bin_path_in_exec() {
     assert!(!c.contains("--no-tray"), "绝不带 no-tray(托盘是产品面)");
 }
 
-/// 含空格/引号的路径:引号包裹 + XDG 转义,且能被条目解析器原样解回
-/// (清扫读的是我们自己写的条目,必须可逆)。
+/// 含空格/引号/反斜杠/`%` 的路径:引号包裹 + XDG 转义,且能被条目解析器
+/// 原样解回(清扫读的是我们自己写的条目,必须可逆;`%` 写作 `%%`,解析
+/// 必须还原——评审 fix#2,漏还原会令含 `%` 的 HOME 路径被 sweep 误判
+/// 不存在→误删有效条目)。
 #[test]
 fn desktop_entry_escapes_and_roundtrips_through_entry_bin_path() {
-    for raw in ["/opt/my dir/mtdssd", "/op\"quote/mtdssd", "/back\\slash/mtdssd"] {
+    for raw in [
+        "/opt/my dir/mtdssd",
+        "/op\"quote/mtdssd",
+        "/back\\slash/mtdssd",
+        "/home/u/per%cent/mtdssd",
+        "/home/u/100%25/mtdssd",
+    ] {
         let c = au::desktop_entry_content(Path::new(raw));
         let parsed = au::entry_bin_path(&c).expect("自产条目必须解析得出二进制路径");
         assert_eq!(
@@ -41,6 +49,17 @@ fn desktop_entry_escapes_and_roundtrips_through_entry_bin_path() {
             "Exec 转义→解析必须原样往返(输入 {raw})"
         );
     }
+}
+
+/// 抽取临时名按进程唯一值区分(评审 fix#1,竞速面钉死):两个 daemon 并发
+/// 抽取(稳定副本启动刷新 × AppImage RPC enable)必须互不互写同一 tmp。
+#[test]
+fn extract_tmp_names_differ_per_process_unique() {
+    let a = au::extract_tmp_name(100);
+    let b = au::extract_tmp_name(200);
+    assert_ne!(a, b, "不同进程唯一值必须得到不同 tmp 名(并发抽取竞速)");
+    assert!(a.starts_with("mtdssd.extract-tmp."), "tmp 名形态必须可辨识:{a}");
+    assert_eq!(au::extract_tmp_name(100), a, "同唯一值名稳定(可清理定位)");
 }
 
 // ---------- LaunchAgent plist 内容(macOS) ----------
