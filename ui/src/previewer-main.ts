@@ -13,7 +13,8 @@ import { mountPreview, type PreviewRequest } from "@mtdss/previewer";
 // (同源放行);运行时 <style> 注入会被服务面 CSP 拒(弹窗未样式化根因)。
 import "@mtdss/previewer/styles.css";
 
-import { previewClose } from "./lib/daemon";
+import { daemonDevices, daemonStatus, previewClose } from "./lib/daemon";
+import { previewVideoToast } from "./lib/previewToast";
 import { loadTheme } from "./lib/theme";
 import "./themes.css";
 
@@ -39,6 +40,51 @@ const BOOT_POLL_MS = 50;
 /// 当前挂载(单窗复用的换面锚:destroy + 句柄释放)。
 let current: { destroy(): void; handle: string } | null = null;
 
+// ---- 视频缺件降级提示(V4-3 T6;spec §7/§13#4)----
+/// 本机平台缓存单飞(daemon IPC 双拉:status 出 self device_id,devices 出
+/// platform——devices store self 行,前端零嗅探,沿 T5 download_page 先例)。
+/// 任一臂失败/未登录 = null → 映射落通用失败词;Promise 缓存弹窗生命周期
+/// 一读,失败不重试(下次弹窗重走)。
+let selfPlatformP: Promise<string | null> | null = null;
+const selfPlatform = (): Promise<string | null> => {
+  if (selfPlatformP === null) {
+    selfPlatformP = (async () => {
+      try {
+        const [st, devs] = await Promise.all([daemonStatus(), daemonDevices()]);
+        const id = st.device?.device_id;
+        const hit =
+          id != null ? devs.devices.find((d) => d.device_id === id) : undefined;
+        return hit?.platform ?? null;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return selfPlatformP;
+};
+
+/// 窗内 toast TTL(主窗 NotifyToasts 同口径 5s)。
+const TOAST_TTL_MS = 5000;
+
+/// toast 渲染(pv-toast 药丸,样式=previewer.html 壳内 <style>,token 取
+/// themes.css 与主窗同源;同文案在显即幂等跳过——重试连败不叠同词)。
+const showToast = (copy: { title: string; body: string }): void => {
+  for (const existing of document.querySelectorAll(".pv-toast")) {
+    if (existing.textContent === `${copy.title}${copy.body}`) return;
+  }
+  const box = document.createElement("div");
+  box.className = "pv-toast";
+  const title = document.createElement("div");
+  title.className = "pv-toast-title";
+  title.textContent = copy.title;
+  const body = document.createElement("div");
+  body.className = "pv-toast-body";
+  body.textContent = copy.body;
+  box.append(title, body);
+  document.body.appendChild(box);
+  window.setTimeout(() => box.remove(), TOAST_TTL_MS);
+};
+
 const teardownCurrent = (): void => {
   if (current === null) return;
   current.destroy();
@@ -55,7 +101,16 @@ const applyBoot = (): void => {
   if (b.handle === lastAppliedHandle) return;
   lastAppliedHandle = b.handle;
   teardownCurrent();
-  const mounted = mountPreview(host, b.req, () => {});
+  void selfPlatform(); // 平台预热(懒取 IPC 提前;失败词等得到不卡挂载)
+  const mounted = mountPreview(host, b.req, (ev) => {
+    // 失败事件 → 平台 × 事件映射(纯函数单点)→ 命中才出 toast(linux
+    // 视频 = gst 缺件引导词;其余视频平台 = 通用失败词;非视频恒静默,
+    // 查看器内联覆盖层已承担)。IPC 取平台是异步的,迟到照显(5s TTL 内)。
+    void selfPlatform().then((platform) => {
+      const copy = previewVideoToast(b.req.kind, ev, platform);
+      if (copy !== null) showToast(copy);
+    });
+  });
   current = { destroy: mounted.destroy, handle: b.handle };
   document.title = b.req.meta.name;
 };

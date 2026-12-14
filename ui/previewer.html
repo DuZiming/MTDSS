@@ -18,6 +18,33 @@
         background: var(--surface, #fafafc);
         color: var(--text, #1f1f26);
       }
+      /* 窗内 toast(T6 视频缺件降级提示;视觉=主窗 NotifyToasts 同源——
+         恒暗色药丸,token 从 themes.css 来,本壳只补几何面) */
+      .pv-toast {
+        position: fixed;
+        left: 50%;
+        bottom: 28px;
+        transform: translateX(-50%);
+        z-index: 99;
+        width: min(560px, calc(100vw - 32px));
+        background: var(--toast-bg, #323232);
+        color: var(--toast-fg, #f1f1f1);
+        border-radius: 6px;
+        box-shadow: var(--shadow-toast, 0 4px 14px rgba(0, 0, 0, 0.28));
+        padding: 8px 12px;
+      }
+      .pv-toast-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--toast-err, #ff8a80);
+      }
+      .pv-toast-body {
+        margin-top: 2px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--toast-fg-muted, #d9d9d9);
+        word-break: break-all;
+      }
     </style>
   </head>
   <body>

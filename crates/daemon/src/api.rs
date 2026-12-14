@@ -2857,7 +2857,7 @@ fn clipboard_transfer_window_ack(state: &Arc<DaemonState>, params: Value) -> Val
 fn update_unsupported() -> RpcError {
     RpcError::with_data(
         ERR_BUSINESS,
-        "M4 更新仅支持 Windows",
+        "M4 更新仅支持桌面端",
         json!({ "kind": "UNSUPPORTED_PLATFORM" }),
     )
 }
