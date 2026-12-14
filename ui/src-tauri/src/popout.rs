@@ -68,6 +68,16 @@ fn pick_popout_label(app: &tauri::AppHandle) -> String {
 /// 「没做出来」的现场形态)。每次进程运行一枚 nonce,config 预建窗首发
 /// 强制导航带参 URL,运行时建窗直接带参——入口 URL 变即缓存必 miss;
 /// hash 资产名自版本,二级缓存无害。
+/// 弹窗页 base(应用源,V4-3 T6 实测修):Windows/WebView2 = http 源;
+/// unix(Linux/macOS)webkit = 自管 `tauri://localhost` 源——硬编码 http
+/// 在 unix 是真网络地址(tauri.localhost 无监听 → Connection refused,弹窗
+/// 白屏;T1 报告 §三.6 预判的 mac 端必炸点,Linux 实测同炸,一并收口)。
+/// 与 WebviewUrl::App 运行时建窗臂同一 origin。
+#[cfg(windows)]
+const POPOUT_PAGE_BASE: &str = "http://tauri.localhost";
+#[cfg(not(windows))]
+const POPOUT_PAGE_BASE: &str = "tauri://localhost";
+
 fn popout_page_url() -> String {
     use std::sync::OnceLock;
     static NONCE: OnceLock<String> = OnceLock::new();
@@ -135,7 +145,7 @@ document.body.style.background=c>0?'crimson':(r>0?'orange':'royalblue');\
             // boot 注入由下方重试环兜住。
             if label == POPOUT_LABELS[0]
                 && !CONFIG_WINDOW_NONCED.swap(true, std::sync::atomic::Ordering::AcqRel)
-                && let Ok(url) = tauri::Url::parse(&format!("http://tauri.localhost/{page}"))
+                && let Ok(url) = tauri::Url::parse(&format!("{POPOUT_PAGE_BASE}/{page}"))
             {
                 diag_log("config window: nonce navigate");
                 let _ = w.navigate(url);

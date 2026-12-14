@@ -33,6 +33,13 @@
    gstreamer1.0-libav`(§A 同款一条命令)。
 5. **Windows 生产对端**(§E 混跑):A/B 机 1.7.0 包在线同账号;移动端 1.5.x 在线。
 
+> **T6 构建教训(T12/T14 直用)**:裸 `cargo build --release` 产物**白屏**("Could not
+> connect to localhost")——Tauri v2 直编不吃 `custom-protocol` 特性,release 仍从
+> devUrl 取页;必须 `cargo build --release --features tauri/custom-protocol`(tauri
+> build CLI 自动带,直编不带)。另:WSLg 下 UI 需 `GDK_BACKEND=x11` 强制 XWayland
+> (Wayland 后被告 xdotool 不可驱动);**弹窗 origin 按平台**(Windows=http://tauri.
+> localhost,unix=tauri://localhost,popout.rs `POPOUT_PAGE_BASE` 已收口)。
+
 ## §A 装机即用与依赖清单(T6;spec §13#11)
 
 「装机即用」口径=**依赖清单**:webkit2gtk-4.1 非裸装必备,AppImage 双击启动即死且无
@@ -79,8 +86,8 @@ T5(更新)报告回填实测行。**
 
 | # | 态 | 步骤 | 判据 | WSLg 实测 |
 |---|---|---|---|---|
-| C2-1 | **缺件态** | 不装/卸 `gstreamer1.0-plugins-bad`+`libav` → ⧉ 弹出 mp4 | 覆盖层失败词「视频加载失败」+重试钮+下载链接;**窗内 toast 出缺件引导词(词面见上钉死块)**;其他格式(图片/PDF)不受影响 | ✓(toast 词逐字) |
-| C2-2 | 装件态 | `sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav` → 重试钮或重开弹窗 | 直读流式可播(渐进起播,非全量下载);拖进度条 seek 正常;toast 收 | ✓ |
+| C2-1 | **缺件态** | 不装/卸 `gstreamer1.0-plugins-bad`+`libav` → ⧉ 弹出 mp4 | 覆盖层失败词「视频加载失败」+重试钮+下载链接;**窗内 toast 出缺件引导词(词面见上钉死块)**;其他格式(图片/PDF)不受影响 | ✓(toast 词逐字,5s 自隐) |
+| C2-2 | 装件态 | `sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav` → **重开弹窗**(webkit WebProcess 随窗新生,gst 注册表重扫;原窗点重试不生效) | 直读流式可播(渐进起播,非全量下载);拖进度条 seek 正常;toast 收 | ✓(原生控制条 0:09/0:10,seek 计数帧 8→5) |
 | C2-3 | 重试自答 | 缺件态下点重试 | 仍失败面,toast 同词**不叠加**(幂等门) | ✓ |
 | C2-4 | mac 无此面 | Mac mini ⧉ mp4(H.264) | 原生解码直读可播;**无 gst 词面**(通用词仅真失败时出) | —(见 §C-Mac) |
 
@@ -143,5 +150,5 @@ Windows 全套不回归(cfg 门+CI 全矩阵,v4p2 手册 §A-§K 抽核心);CLI 
 
 | 环境 | 构建基 | 实测段 | 结果摘要 |
 |---|---|---|---|
-| WSLg(Ubuntu 22.04,X11/WSLg) | 波内构建(v4p3 @T6) | §A2/§C1/§C2 两态/§C3/§C4/§C5/§C6-1 | 见 T6 报告(证据截图 artifacts/spike-v4p3/evidence/t6-*.png) |
-| Mac mini(26.3 arm64) | 波内构建(~/v4p3) | §A3/§C1/§C2-4/§C3/§C4/§C5/§C6-1 | 见 T6 报告(证据截图同目录 t6-mac-*.png) |
+| WSLg(WSL2 Ubuntu 22.04,X11/GDK_BACKEND=x11) | 波内构建(v4p3 @T6,cargo build --release --features tauri/custom-protocol 裸二进制+MTDSSD_BIN) | §A2/§C1-1·1-2/§C2 两态/§C3/§C4/§C5/§C6-1 | 全绿:图片面板封面+分辨率探读(256×192);弹窗缩放 112%;视频缺件态 toast 词逐字(证据 burst-08.png)+装件态可播/seek(rp-15/motion/seek-1);PDF 面板封面+弹窗页码「第 2/2 页」;docx 图标门;文本弹窗;平铺缩略图(image 后端真图)。**波内差异修复一处:弹窗 nonce 导航 origin 平台化(popout.rs,§三.6 T1 预判的 mac 白屏点 Linux 实测同炸)** |
+| Mac mini(26.3 arm64,GUI 域拉裸二进制+MTDSSD_BIN) | 波内构建(~/v4p3,同上构建法) | §A3 ✓;**功能面**:daemon hello logged_in/self platform=**macos**;回环 preview_open→raw(png magic/mp4 ftyp)+thumb(**JPEG**,unix 缩略图后端含视频海报)全 200 | **GUI 视觉面(PENDING-USER)**:screencapture 全臂「could not create image from display」(显示器熄屏/锁屏+Screen Recording TCC 无 sshd 授予,T0 期用户在场的授权现不在);用户解锁 Mac 会话后重跑 `artifacts/spike-v4p3/t6-mac-run.sh`(服务器/账号/daemon/登录/拉起全自动)+ 截屏即补 |
