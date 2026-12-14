@@ -88,11 +88,12 @@ static CONFIG_WINDOW_NONCED: std::sync::atomic::AtomicBool = std::sync::atomic::
 /// field 诊断日志(2026-11-22 二开无反应归因轮):追加写 ~/.mtdss/popout-debug.log
 fn diag_log(step: &str) {
     use std::io::Write as _;
-    let path = std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default()
-        .join(".mtdss")
-        .join("popout-debug.log");
+    // 平台拆分(V4-3 T1):原 `%USERPROFILE%` 环境变量仅 Windows 有;改
+    // dirs::home_dir() 跨三平台(HOME/unix 系统面,桌面沙箱外均成立),
+    // 缺席(极端 env)静默跳过——诊断日志不可成为启动失败源。
+    let path = dirs::home_dir()
+        .map(|h| h.join(".mtdss").join("popout-debug.log"))
+        .unwrap_or_default();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{} {step}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis());
     }

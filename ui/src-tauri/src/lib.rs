@@ -146,8 +146,39 @@ fn take_clipboard_transfer_request() -> Option<String> {
     CLIP_TRANSFER_ENTRY.lock().ok().and_then(|mut s| s.take())
 }
 
+/// bundle 内 mtdssd 候选路径(unix 桌面形态;V4-3 T1):bundle.resources
+/// 在 unix 不落「主二进制同目录」——macOS .app=Contents/Resources,
+/// Linux AppImage/deb=<prefix>/usr/lib/{productName}(实测 2.12.5 布局;
+/// 计划/spec §7.2 的「find_daemon_bin 同目录规则天然成立」假设对 AppImage
+/// 不成立,此桥补位)。「Synshu」与 tauri.conf.json productName/mainBinaryName
+/// 及打包布局对齐;find_daemon_bin 的 MTDSSD_BIN 逃生口优先级最高。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn bundled_daemon_candidate() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let prefix = exe.parent()?.parent()?;
+    if cfg!(target_os = "macos") {
+        // .app:Contents/MacOS/Synshu → Contents/Resources/mtdssd
+        (prefix.file_name() == Some(std::ffi::OsStr::new("Contents")))
+            .then(|| prefix.join("Resources").join("mtdssd"))
+    } else {
+        // AppImage 挂载(/tmp/.mount_*/usr/bin)与 deb(/usr/bin)同构:
+        // <prefix>/usr/bin/Synshu → <prefix>/usr/lib/Synshu/mtdssd
+        Some(prefix.join("lib").join("Synshu").join("mtdssd"))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // unix bundle 布局桥(V4-3 T1,见 bundled_daemon_candidate):把
+    // bundle 内 mtdssd 填进 MTDSSD_BIN。run() 起点尚在 Builder 装配前
+    //(单线程),set_var 的多线程顾虑不成立;dev(裸 cargo run)形态下
+    // 候选不存在 → no-op。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(cand) = bundled_daemon_candidate()
+        && cand.is_file()
+    {
+        unsafe { std::env::set_var("MTDSSD_BIN", &cand) };
+    }
     // 冷启动路由标记:置位(见各标记注释)。`--clipboard-transfer`(R3b)
     // 先收口:stash 落盘必须在单实例转发之前(时序纪律见
     // clip_transfer_stash_path 注),故在 Builder 装配前。

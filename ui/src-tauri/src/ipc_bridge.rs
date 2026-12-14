@@ -976,21 +976,34 @@ fn transfer_page_url() -> String {
     format!("transfer.html?v={n}")
 }
 
-/// 置前闪(R4n):topmost 置顶(z 序不受前台激活权限制)+ 聚焦,800ms
-/// 后摘顶——后台进程派生的窗口没有 SetForegroundWindow 权,纯 set_focus
-/// 会被 Windows 压在 Explorer 后(topmost 是唯一可靠置前面)。
+/// 置前闪(R4n):Windows 臂=topmost 置顶(z 序不受前台激活权限制)+
+/// 聚焦,800ms 后摘顶——后台进程派生的窗口没有 SetForegroundWindow 权,
+/// 纯 set_focus 会被 Windows 压在 Explorer 后(topmost 是唯一可靠置前面)。
+/// unix 臂(V4-3 T1 平台拆分):无前台激活权限模型,show+unminimize+
+/// set_focus 原生顺序即前置,不闪 always_on_top(置顶位残尾是新缺陷面,
+/// 且 webkit/WKWebView 对瞬间置顶无 Windows 的 z 序豁免语义)。
+/// unix 臂不消费 app(摘顶臂 Windows 专属),cfg_attr 收 unused 警告。
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn bring_to_front(app: &tauri::AppHandle, w: &tauri::WebviewWindow) {
     let _ = w.show();
-    let _ = w.set_always_on_top(true);
-    let _ = w.set_focus();
-    let wh = app.app_handle().clone();
-    let wl = w.label().to_string();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        if let Some(w2) = wh.get_webview_window(&wl) {
-            let _ = w2.set_always_on_top(false);
-        }
-    });
+    #[cfg(not(windows))]
+    {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    #[cfg(windows)]
+    {
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        let wh = app.app_handle().clone();
+        let wl = w.label().to_string();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            if let Some(w2) = wh.get_webview_window(&wl) {
+                let _ = w2.set_always_on_top(false);
+            }
+        });
+    }
 }
 
 /// `open_clipboard_transfer_window {entry_id}`(R3b):粘贴传输小窗——
