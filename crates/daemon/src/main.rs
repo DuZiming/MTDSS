@@ -48,6 +48,10 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     let pre = prelude()?;
+    // 托盘通道先行(T3 fix:评审 minor①)——TRAY_REQ_TX 必须在守护线程
+    // 存在之前就位,否则 Daemon::start 抢跑撞上未置位的发送端,托盘静默
+    // 降级。发送端由 TRAY_REQ_TX 持有(此处克隆即弃),接收端交主线程宿主。
+    let (_tx, rx) = mtdss_daemon::tray::macos_tray_channel();
     let bg = std::thread::Builder::new()
         .name("mtdssd-main".into())
         .spawn(move || {
@@ -69,7 +73,7 @@ fn main() -> anyhow::Result<()> {
         .expect("守护主线程启动失败");
     let _ = bg;
     // 主线程 = AppKit 托盘宿主:等装配请求 → NSStatusItem + runMode 泵
-    mtdss_daemon::tray::macos_tray_main()
+    mtdss_daemon::tray::macos_tray_main(rx)
 }
 
 /// 启动前置(sync 段,运行时无关;macOS 在分线程前跑,其余在

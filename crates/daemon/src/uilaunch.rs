@@ -119,10 +119,19 @@ pub fn find_ui_bin_impl(
 ///
 /// 候选必须真文件在场(存在性口径与同目录命中一致);结构不成立/缺席
 /// 返回 None,交还调用方的后续兜底。
+///
+/// **宿主无关**:叶子名恒 `"Synshu"` 字面量(unix bundle 的 ui 主程序名
+/// = tauri `mainBinaryName`,V3-2;unix 无 `.exe` 后缀)——不取
+/// `ui_bin_name()`(那个按 `cfg!(windows)` host 分流,会让本纯函数在
+/// Windows host 测试里算出 `Synshu.exe`,T3 fix 实录);本函数在运行时
+/// 只被 `cfg(linux|macos)` 门控的调用方触达,彼处 `ui_bin_name()` 恒
+/// `"Synshu"`,运行时行为不变。
 pub fn unix_layout_ui_bin_for(
     is_macos: bool,
     exe: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
+    /// unix bundle 布局的 ui 叶子名(恒 Synshu;宿主无关,见函数注)。
+    const UNIX_UI_BIN: &str = "Synshu";
     let dir = exe.parent()?;
     if is_macos {
         // .app:Contents/Resources/mtdssd → Contents/MacOS/Synshu
@@ -133,7 +142,7 @@ pub fn unix_layout_ui_bin_for(
         if contents.file_name() != Some(std::ffi::OsStr::new("Contents")) {
             return None;
         }
-        let cand = contents.join("MacOS").join(ui_bin_name());
+        let cand = contents.join("MacOS").join(UNIX_UI_BIN);
         cand.is_file().then_some(cand)
     } else {
         // <prefix>/lib/Synshu/mtdssd → <prefix>/bin/Synshu
@@ -145,7 +154,7 @@ pub fn unix_layout_ui_bin_for(
             return None;
         }
         let prefix = lib.parent()?;
-        let cand = prefix.join("bin").join(ui_bin_name());
+        let cand = prefix.join("bin").join(UNIX_UI_BIN);
         cand.is_file().then_some(cand)
     }
 }

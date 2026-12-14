@@ -886,22 +886,38 @@ fn tray_thread_linux(
 
 /// macOS 托盘装配请求(守护线程 → 主线程宿主):state/quit_tx 与
 /// Windows/Linux 同参;`quit` 由发送方创建,宿主轮询,Drop 置位收尾。
+/// pub 可见性仅为 [`macos_tray_channel`]/[`macos_tray_main`] 的签名面
+/// (mtdssd 内部载荷,字段不公开)。
 #[cfg(target_os = "macos")]
-struct TrayRequest {
+pub struct TrayRequest {
     state: std::sync::Arc<crate::state::DaemonState>,
     quit_tx: tokio::sync::watch::Sender<bool>,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// 装配请求通道发送端([`macos_tray_main`] 首建;进程级单例——Daemon 启动
-/// 锁保证全进程恰一次 spawn_tray)。
+/// 装配请求通道发送端(进程级单例——Daemon 启动锁保证全进程恰一次
+/// spawn_tray)。
 #[cfg(target_os = "macos")]
 static TRAY_REQ_TX: std::sync::OnceLock<std::sync::mpsc::Sender<TrayRequest>> =
     std::sync::OnceLock::new();
 
+/// macOS 托盘通道初建(mtdssd 的 macOS 入口在**派生守护线程之前**调用,
+/// fix:T3 评审 minor①——原形态 channel 在 `macos_tray_main`(主线程)
+/// 内首建,守护线程若先抢到 `spawn_tray` 即撞上 TRAY_REQ_TX 未置位,
+/// 托盘静默降级;先建通道再分线程,时序由构造顺序保证)。发送端存入
+/// [`TRAY_REQ_TX`],接收端交 [`macos_tray_main`](本调用方持有)。
+#[cfg(target_os = "macos")]
+pub fn macos_tray_channel(
+) -> (std::sync::mpsc::Sender<TrayRequest>, std::sync::mpsc::Receiver<TrayRequest>)
+{
+    let (tx, rx) = std::sync::mpsc::channel::<TrayRequest>();
+    let _ = TRAY_REQ_TX.set(tx.clone());
+    (tx, rx)
+}
+
 /// macOS 托盘投递(守护线程侧):请求交主线程宿主,句柄不 join(托盘
 /// 线程即进程主线程)。宿主缺席(mtdssd 之外嵌入/测试形态未起
-/// [`macos_tray_main`])= Err → 调用方降级无托盘模式。
+/// [`macos_tray_channel`])= Err → 调用方降级无托盘模式。
 #[cfg(target_os = "macos")]
 pub(crate) fn spawn_tray(
     state: std::sync::Arc<crate::state::DaemonState>,
@@ -922,20 +938,18 @@ pub(crate) fn spawn_tray(
     })
 }
 
-/// macOS 托盘宿主(mtdssd 的 macOS 形态入口;**进程主线程**):持装配
-/// 请求通道,逐请求建 NSStatusItem + 手驱 NSApp runloop 泵。永不返回——
-/// 「退出」经 quit watch 交回守护线程,由其 shutdown 完毕后
-/// `process::exit` 整体出清(runloop 无常规返回路径);`--no-tray`/测试
-/// 嵌入 = 请求永不来,本调用阻塞至进程退出。
+/// macOS 托盘宿主(mtdssd 的 macOS 形态入口;**进程主线程**):消费
+/// [`macos_tray_channel`] 的接收端,逐请求建 NSStatusItem + 手驱 NSApp
+/// runloop 泵。永不返回——「退出」经 quit watch 交回守护线程,由其
+/// shutdown 完毕后 `process::exit` 整体出清(runloop 无常规返回路径);
+/// `--no-tray`/测试嵌入 = 请求永不来,本调用阻塞至进程退出。
 ///
 /// 为什么在主线程:AppKit 硬约束(NSStatusItem/NSApplication 需
 /// MainThreadMarker,tray-icon 文档 "an event loop must be running on the
 /// main thread");T0 尖刺(M1 ✓)即此模式,代价 = main.rs 把 tokio 运行
 /// 时挪后台线程(见 crates/daemon/src/main.rs macOS 入口注)。
 #[cfg(target_os = "macos")]
-pub fn macos_tray_main() -> ! {
-    let (tx, rx) = std::sync::mpsc::channel::<TrayRequest>();
-    let _ = TRAY_REQ_TX.set(tx);
+pub fn macos_tray_main(rx: std::sync::mpsc::Receiver<TrayRequest>) -> ! {
     while let Ok(req) = rx.recv() {
         // 装配/运行期 panic(AppKit 异常面)= 降级无托盘:catch 后留痕,
         // 守护进程照常服务(spec「托盘缺席不失败」口径)。
