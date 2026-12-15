@@ -46,7 +46,11 @@ jobs:
       - run: cargo test --workspace
       # X11 剪切板 e2e(V4-3 T8):门内(env+DISPLAY)真 X 事件流,与全量
       # 分步跑(同一 target 增量,近零成本);捕获/写回/回声三断言在门内。
+      # Linux 门必带(T12 跟进 ci 实证):matrix 两臂共享本步,Windows 无
+      # xvfb-run,首次跑到即红(此前两跑 windows 臂均被 ubuntu 侧 fail-fast
+      # 取消而未及暴露)。
       - run: xvfb-run -a cargo test -p mtdss-daemon --test clipx11_xvfb
+        if: runner.os == 'Linux'
         env:
           MTDSS_X11_TESTS: "1"
       - run: cargo clippy --workspace --all-targets -- -D warnings
