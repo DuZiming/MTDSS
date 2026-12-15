@@ -2459,6 +2459,9 @@ async fn clipboard_make_newest(state: &Arc<DaemonState>, params: Value) -> Resul
 /// write_cmd_for 同一装配面与 autosync 自动写同缝——防回声自动覆盖),
 /// **零 store 变更、零置顶、零同步、零事件**(列表顺序不动,引擎无变更
 /// 事件可看,copy 永不被自动同步波及)。未知 id = 业务错(状态相关)。
+/// **Linux 离线门**(终审 Important#2):文件条目 + 远端源 + 源设备离线
+/// = 业务错、文件不入板(`copy_source_offline`,unix cfg 门);非 Linux
+/// 不设门。
 async fn clipboard_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let id = need_str(&params, "id")?;
     let store = state.clipboard();
@@ -2467,9 +2470,40 @@ async fn clipboard_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value
         .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
     // 位图臂 DIB blob 缺失 → None = 静默跳过(不覆写用户现行板,cmd 注)
     if let Some(cmd) = write_cmd_for(&store, &entry) {
+        // 复制离线门(V4-3 终审 Important#2,spec §6.4 失败语义「复制时
+        // 源离线 = 文件不入板 + toast」):文件条目 + 远端源 + 源设备按
+        // 目录快照离线 → 复制即业务错(UI toast),文件不入板——失败不
+        // 滞后到粘贴 EIO。残余窗(复制时在线 → 粘贴时离线)仍滞后粘贴面
+        // 有界 EIO(零预下载流式设计的诚实失败,spec §6.4 注记)。非
+        // Linux 构建恒不设门(Windows 传输窗/mac 退路各自守门,本臂零改)。
+        if copy_source_offline(state, &entry) {
+            return Err(RpcError::new(
+                ERR_BUSINESS,
+                "源设备离线,文件未入板(待源设备上线后可再复制)",
+            ));
+        }
         state.clip_cmd_send(cmd);
     }
     Ok(json!({ "ok": true }))
+}
+
+/// clipboard.copy 的复制离线门(判定纯函数在 clipboard::cmd,本位只做
+/// state 读取装配;unix cfg 门双臂,同 clip_mode_word 口径):仅 Linux
+/// 查目录快照源设备在线态,非 Linux 恒 false 不设门——Windows/macOS 既有
+/// 语义(复制恒入板,失败滞后粘贴面)零改。
+#[cfg(target_os = "linux")]
+fn copy_source_offline(state: &Arc<DaemonState>, entry: &ClipEntry) -> bool {
+    crate::clipboard::cmd::remote_files_source_offline(
+        &entry.origin_device,
+        state.self_device_id().as_deref(),
+        state.device_online(&entry.origin_device),
+        entry.is_files,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_source_offline(_state: &Arc<DaemonState>, _entry: &ClipEntry) -> bool {
+    false
 }
 
 /// `clipboard.delete {id}` → `{ok:true}`(墓碑 + 广播 + 清 clip-cache;

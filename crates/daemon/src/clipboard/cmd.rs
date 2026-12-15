@@ -145,6 +145,27 @@ pub(crate) fn write_cmd_for(store: &ClipboardStore, entry: &ClipEntry) -> Option
     }
 }
 
+/// Linux 复制离线门判定(纯函数,单测直驱;终审 Important#2,spec §6.4
+/// 失败语义「复制时源离线 = 文件不入板 + toast」):**文件条目** ×
+/// **远端源** × **源设备离线** 三交才拦(真拦 = true,clipboard.copy 臂
+/// 回业务错,文件不入板);文字/位图条目、本机源(`is_local_origin` 同一
+/// 判据族:origin = "local" 字面或自机 id)、源在线恒不拦。Windows/
+/// macOS 臂不设门(RPC 位 unix cfg 门,既有语义零改)。`device_online`
+/// = 目录快照 online 标志(快照缺席/设备不在册 = false:无目录即无路由
+/// ,state 读取面同口径);残余窗(复制时在线 → 粘贴时离线)不在本门,
+/// 滞后到粘贴面有界 EIO——零预下载流式设计的诚实失败(spec §6.4 注记)。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn remote_files_source_offline(
+    origin: &str,
+    self_device: Option<&str>,
+    device_online: bool,
+    is_files_entry: bool,
+) -> bool {
+    is_files_entry
+        && !crate::clipboard::clipmac::is_local_origin(origin, self_device.unwrap_or(""))
+        && !device_online
+}
+
 /// 广播剪切板变更事件(唯一发射点;发送败 = 无订阅者,不拦调用方)。
 /// `ids` = 本次变更的条目/墓碑 id 集(条目与墓碑同 id 域,UI 全量刷新
 /// 剪切板列表足够)。
@@ -153,4 +174,30 @@ pub(crate) fn emit_changed(state: &Arc<DaemonState>, ids: &[String]) {
         method: EV_CLIPBOARD_CHANGED.into(),
         params: serde_json::json!({ "ids": ids }),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remote_files_source_offline;
+
+    /// 复制离线门判定矩阵(纯函数直驱;终审 Important#2):文件 × 源 ×
+    /// 在线三因子,门只拦「文件+远端+离线」三交;源在线/本机源(local
+    /// 字面与自机 id 两形态)/非文件条目恒不拦;未登录(None 自机 id)
+    /// 下 local 字面仍本机、他机仍远端(is_local_origin 同判据)。
+    #[test]
+    fn remote_files_source_offline_matrix() {
+        // 正身:文件 + 远端源 + 源离线 = 拦
+        assert!(remote_files_source_offline("dev-b", Some("dev-a"), false, true));
+        // 源在线 = 不拦(残余窗滞后粘贴面,不在本门)
+        assert!(!remote_files_source_offline("dev-b", Some("dev-a"), true, true));
+        // 本机源两形态不拦(离线也不拦:本地文件无源可达性问题)
+        assert!(!remote_files_source_offline("local", Some("dev-a"), false, true));
+        assert!(!remote_files_source_offline("dev-a", Some("dev-a"), false, true));
+        // 非文件条目(文字/位图)不拦——门只看文件臂
+        assert!(!remote_files_source_offline("dev-b", Some("dev-a"), false, false));
+        assert!(!remote_files_source_offline("dev-b", Some("dev-a"), true, false));
+        // 未登录(自机 id 缺席):local 字面仍本机,他机仍远端
+        assert!(!remote_files_source_offline("local", None, false, true));
+        assert!(remote_files_source_offline("dev-x", None, false, true));
+    }
 }

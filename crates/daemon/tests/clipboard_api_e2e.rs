@@ -25,6 +25,8 @@
 //! - system_files/system_set_text(V4-3 T11):headless **不 Err** 口径
 //!   ——system_files 恒空表(Linux 读败折空/mac 滞留超时折空/Windows
 //!   常量空),system_set_text 入队收据 {ok:true};缺参/类型错 -32602。
+//! - copy 复制离线门(V4-3 终审 Important#2,linux 独有 cfg 门):远端
+//!   源文件条目 headless copy = 业务错(文件不入板);文字/本机源不拦。
 
 use base64::Engine as _;
 use mtdss_daemon::{Daemon, DaemonOpts};
@@ -831,6 +833,42 @@ async fn system_files_headless_empty_and_set_text_enqueues() {
         .await
         .unwrap_err();
     assert_eq!(e.code, -32602);
+
+    daemon.shutdown().await.unwrap();
+}
+
+/// 复制离线门(V4-3 终审 Important#2,RPC 位 unix cfg 门,linux 独有;
+/// spec §6.4「复制时源离线 = 文件不入板 + toast」):headless 稳态(无目
+/// 录快照 = 源设备按离线口径,state.device_online 同一读取面)下,远端
+/// 源**文件**条目 copy = 业务错(文件不入板,词面钉「源设备离线」);
+/// 远端源**文字**条目与本机源文件条目(local 字面)照常 ok——门只拦
+/// 「文件+远端+离线」三交。Windows/macOS 臂不设门,本测试 cfg(linux)
+/// 独占(全因子矩阵由 cmd.rs 纯函数单测覆盖,两 host 各自绿)。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn copy_gate_blocks_remote_files_offline_source_only() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+    let ts = now_ms().saturating_sub(1000);
+
+    // 正身:远端源文件条目 + 无目录快照(离线口径)→ 业务错
+    let id = inject_file(&daemon, "远端.txt", ts, "dev-b", b"jpeg");
+    let e = call(&c, "clipboard.copy", json!({ "id": id }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, 1, "业务错非参数错: {e:?}");
+    assert!(e.message.contains("源设备离线"), "词面: {}", e.message);
+
+    // 门只看文件臂:远端源文字条目照常 ok
+    let tid = inject_text(&daemon, "远端文字", ts, "dev-b");
+    let r = call(&c, "clipboard.copy", json!({ "id": tid })).await.unwrap();
+    assert_eq!(r, json!({ "ok": true }));
+
+    // 门只看远端源:本机源文件条目(local 字面)照常 ok
+    let lid = inject_file(&daemon, "本地.txt", ts, "local", b"jpeg");
+    let r = call(&c, "clipboard.copy", json!({ "id": lid })).await.unwrap();
+    assert_eq!(r, json!({ "ok": true }));
 
     daemon.shutdown().await.unwrap();
 }

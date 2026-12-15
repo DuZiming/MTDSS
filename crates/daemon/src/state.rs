@@ -1060,4 +1060,20 @@ impl DaemonState {
             d["online"] = Value::from(online);
         }
     }
+
+    /// 设备在线查询(V4-3 终审 Important#2 复制离线门读取面):目录快照
+    /// 里该设备的 online 标志(写面 = set_device_online presence 增量与
+    /// set_devices 全量投影同一存储)。快照缺席/设备不在册/键缺 =
+    /// false——无目录即无路由,按离线口径(读面与门判定纯函数同口径)。
+    /// 消费面 = clipboard_copy 离线门(linux cfg 臂独占),非 linux 构建
+    /// dead-code 豁免(仓库跨平台 cfg 门同款,clipmac 纯面口径)。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn device_online(&self, device_id: &str) -> bool {
+        self.devices()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d["device_id"].as_str() == Some(device_id))
+            .and_then(|d| d.get("online").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
 }
