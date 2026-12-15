@@ -655,6 +655,29 @@ impl Daemon {
         ));
 
 
+        // FUSE 残留自愈 + 退路门探测(V4-3 T7,spec §6.4;仅 Linux):
+        // 崩溃残留的 clipfuse 挂载 fusermount3 -u -z 强卸自愈(T0 spike
+        // F3 实证 ~1s 清空,总时有界不拦启动);探测结果 OnceLock 缓存并
+        // 留痕(退路门,T8 文件入板消费)。尽力而为,失败仅留痕。
+        // 位置=serve 绑定前(V4-3 T12 跟进,ci 实证):fusermount3 在场时
+        // 探测耗时数百 ms——原位在 serve 就绪确认后、Daemon::start 返回前,
+        // 嵌入宿主(ios-bridge 引擎)的 started 标志尚未置位而 socket 已
+        // 服,start→status→stop 快速序列会撞上该窗口(stop 假「未运行」);
+        // 先探测后绑定,恢复「start 返回 ⇒ 全量就绪」契约。
+        #[cfg(target_os = "linux")]
+        {
+            let fuse_home = home.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                crate::clipboard::clipfuse::startup_heal(&fuse_home);
+                tracing::info!(
+                    available = crate::clipboard::clipfuse::file_paste_available(),
+                    "FUSE 文件粘贴退路门探测完成"
+                );
+            })
+            .await
+            .ok();
+        }
+
         // 根卷预热(2026-11-16):多盘慢机的逐盘探测在后台先行,首次
         // list 本机根卷即命中缓存——探测墙钟从不占任何 RPC(连接并发
         // 分发之下也不占帧序)
@@ -696,23 +719,9 @@ impl Daemon {
         // 守卫读的就是该标记)。
         #[cfg(windows)]
         crate::update::consume_boot_markers(home, &boot_current);
-        // FUSE 残留自愈 + 退路门探测(V4-3 T7,spec §6.4;仅 Linux):
-        // 崩溃残留的 clipfuse 挂载 fusermount3 -u -z 强卸自愈(T0 spike
-        // F3 实证 ~1s 清空,总时有界不拦启动);探测结果 OnceLock 缓存并
-        // 留痕(退路门,T8 文件入板消费)。尽力而为,失败仅留痕。
-        #[cfg(target_os = "linux")]
-        {
-            let fuse_home = home.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                crate::clipboard::clipfuse::startup_heal(&fuse_home);
-                tracing::info!(
-                    available = crate::clipboard::clipfuse::file_paste_available(),
-                    "FUSE 文件粘贴退路门探测完成"
-                );
-            })
-            .await
-            .ok();
-        }
+        // FUSE 残留自愈 + 退路门探测已前移至 serve 绑定前(V4-3 T12 跟进:
+        // 探测在 fusermount3 在场时耗时数百 ms,原位卡在「socket 已服、
+        // start 未返」窗口内,嵌入宿主 stop 假死;见 serve 绑定前块注)。
         // 托盘(Task 9 → V4-3 T3 桌面三平台):桌面平台且未关时,监听
         // 就绪后起托盘(失败不拦启动,降级无托盘并留痕);「退出」请求经
         // watch 交回调用方。Linux headless/SNI 缺席在托盘线程内 catch 降

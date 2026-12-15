@@ -62,10 +62,11 @@
 //! 与 `cfg(test)` 单测——非测试编译恒 dead_code。T2 的模块级 allow 已
 //! 逐项化(T11 顺手项):真正 unix-lib 死码的七处(两变体 + 四纯函数 +
 //! KnownFolder 枚举)各挂 `#[cfg_attr(not(windows), allow(dead_code))]`
-//! + 消费面注,其余条目(DropTarget 判别值、drop_target_to_json、两入口)
+//! 与消费面注,其余条目(DropTarget 判别值、drop_target_to_json、两入口)
 //! 不再罩豁免——编译器自证活性,unix 门(cargo clippy -- -D warnings)
 //! 对新增死码照常报红。解析真身若在 unix 浮现(unix 拖出落点解析,当前
-//! 无此票)即摘对应项豁免。
+//! 无此票)即摘对应项豁免。(行首勿用「+」起句:clippy ≥1.100 的
+//! doc_lazy_continuation 把它当 markdown 列表项,后续续行整段报红。)
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
