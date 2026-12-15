@@ -27,7 +27,7 @@
 1. **自写回声**:unix 写板(autosync/copy)被自家捕获层再捕获→重复推送循环。期望=回声表命中零入板。测试钉在 T8(`echo_table_hits_self_write_never_captures`)与 T10(`clipmac` 同款纯表测试复用 T8 抽出的纯模块)。
 2. **FUSE 读挂起**:源端离线/传输停滞时文件管理器 read 阻塞无界。期望=有界超时→EIO,daemon 不锁死。测试钉在 T7(`fuse_read_timeout_maps_to_eio`)。
 3. **headless/无显示启动**:无 DISPLAY/Wayland(或 CLI tar `--tray` 误开)时系统层线程不得 panic/阻塞 daemon 主链。期望=warn+降级,daemon 照常服务。测试钉在 T8(`clipx11_starts_headless_degrades_to_disabled` 纯探测函数+spawn 容错测试)与 T9(策略纯函数)。
-4. **更新检查失败三分支**:manifest 404/验签失败/网络断。期望=「检查更新失败」状态,不崩、不误报新版本、不自动重试风暴。测试钉在 T5(复用 Windows update e2e 的假 manifest 手法,WSL 跑 unix 臂)。
+4. **更新检查失败三分支**:manifest 404/验签失败/网络断。期望=「检查更新失败」状态,不崩、不误报新版本、不自动重试风暴。测试钉在 T5(复用 Windows update e2e 的假 manifest 手法,WSL 跑 unix 臂)。(裁定修正:404→idle 非 failed——T5 ruling 三方互证;update_btier_e2e 场景②已钉)
 5. **gnome-copied-files 的 cut 标记**:捕获/两桥 RPC 读到 `cut\n…` 时。期望=拒收 cut(只认 copy),不把剪切当复制入板。测试钉在 T8(`parse_gnome_copied_files_rejects_cut`)与 T11(RPC 面同谓词复用)。
 
 ---
