@@ -34,12 +34,15 @@
 //! cleanup_outbox 回执是 ctrl 网络面);transfer_start 起始校验快、
 //! transfer_list 读注册表快、pause/resume/cancel/reinitiate 置门/建卡即
 //! 返,通用超时。另有本机命令
-//! clipboard_files(CF_HDROP 直读,Task 12)、copy_text(CF_UNICODETEXT
-//! 写入,P4b 地址栏复制路径兜底)、pick_folder(目录选择器)、
+//! clipboard_files(Windows CF_HDROP 直读,Task 12;unix = daemon RPC
+//! `clipboard.system_files` 单点,V4-3 T11——Nautilus/Finder 复制 → 粘贴
+//! 上传)、copy_text(Windows CF_UNICODETEXT 直写,P4b 地址栏复制路径兜
+//! 底;unix = daemon RPC `clipboard.system_set_text` 经 SetText 命令缝,
+//! T11)、pick_folder(目录选择器)、
 //! pick_ca_cert(登录表单自签 CA 证书选择器;fix-wave Defect B)与
 //! take_open_update_request(冷启动 `--update-page` 路由标记,lib.rs)——
-//! 均非 RPC;RpcError → 错误串(形态见 `rpc_err`:无 data 人读串,带
-//! data 整体 JSON)。
+//! pick_* 两命令均非 RPC;RpcError → 错误串(形态见 `rpc_err`:无 data
+//! 人读串,带 data 整体 JSON)。
 
 use anyhow::Context as _;
 use mtdss_ipc::{find_daemon_bin, mtdss_home, EventFrame, IpcClient, RpcError};
@@ -592,11 +595,14 @@ pub async fn clipboard_files() -> Result<Value, String> {
         .map_err(|e| format!("剪贴板读取任务失败:{e}"))
 }
 
-/// 非 Windows:恒空表(保编译;MTDSS UI 仅 Windows,此为防御分支)。
+/// 非 Windows 正身(V4-3 T11):经 daemon RPC `clipboard.system_files`
+/// 单点读(Linux 活动层同步读 / macOS 泵拍单次读;headless/读败 daemon
+/// 侧折**空表不 Err**——粘贴 no-op,Windows 桥语义对齐)。扁平字符串
+/// 数组即 Windows 直读臂的同一契约,前端零分叉。
 #[cfg(not(windows))]
 #[tauri::command]
-pub async fn clipboard_files() -> Result<Value, String> {
-    Ok(json!({ "files": [] }))
+pub async fn clipboard_files(state: State<'_, DaemonBridge>) -> Result<Value, String> {
+    rpc(&state, "clipboard.system_files", json!({}), RPC_TIMEOUT).await
 }
 
 /// `copy_text {text}`(P4b Task 4 地址栏「复制路径」兜底):写文本进系统
@@ -612,12 +618,23 @@ pub async fn copy_text(text: String) -> Result<(), String> {
         .map_err(|e| format!("剪贴板写入任务失败:{e}"))?
 }
 
-/// 非 Windows:桥写入口不可用(前端 navigator.clipboard 主路径不受影响;
-/// 防御分支保编译)。
+/// 非 Windows 正身(V4-3 T11):navigator.clipboard 主路径失败时的兜底,
+/// 经 daemon RPC `clipboard.system_set_text` 走 SetText 命令缝写系统板
+/// (Linux clipx11 / macOS clipmac 泵臂消费,防回声记条 id;Windows 泵臂
+/// 同缝同语义)。best-effort 入队:通道满/剪切板层缺席 daemon 侧静默弃
+/// (留痕不报错),`{ok:true}` 即入队收据——与 Windows 直写臂同返回形态
+/// (Result<(),String>)。
 #[cfg(not(windows))]
 #[tauri::command]
-pub async fn copy_text(_text: String) -> Result<(), String> {
-    Err("copy_text 桥命令仅 Windows 实现".into())
+pub async fn copy_text(state: State<'_, DaemonBridge>, text: String) -> Result<(), String> {
+    rpc(
+        &state,
+        "clipboard.system_set_text",
+        json!({ "text": text }),
+        RPC_TIMEOUT,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// `pick_folder {}` → {dir:String|null}(Task 12「下载到本机…」落点:系统

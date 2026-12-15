@@ -828,6 +828,10 @@ fn dispatch_cmd(ctx: &mut ClipCtx, cmd: ClipCmd) {
         ClipCmd::PasteBack { expected_id, files } => {
             write_paste_back(ctx, &expected_id, &files);
         }
+        // T11 单次读板(Linux 无此缝面):system_files 读面走活动层同步
+        // 读(clipwayland 直驱),命令缝无此需求——弃置应答端 = api 臂
+        // 立即按「读不可用」空表收口(穷尽臂,不出现在 Linux 实际发送面)。
+        ClipCmd::ReadBoardFiles(_) => {}
     }
 }
 

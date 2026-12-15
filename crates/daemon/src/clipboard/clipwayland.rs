@@ -221,9 +221,9 @@ mod linux {
         pub png: Option<Vec<u8>>,
         /// 文字臂(UTF-8;空串不落)。
         pub text: Option<String>,
-        /// 在场 MIME 全表(属主自报;诊断与 T11 判别面)。T9 构建面已
-        /// 填,消费面 = T11 `clipboard.system_files` 的判别域——挂暂未读
-        /// 豁免(T11 落地即摘;豁免全配置,test 构建同样无读点)。
+        /// 在场 MIME 全表(属主自报;诊断域)。T9 构建面已填;**T11
+        /// system_files 只消费 files 臂,不读本表**(files 非空即答,无需
+        /// 判别域)——豁免留置(豁免全配置,test 构建同样无读点)。
         #[allow(dead_code)]
         pub mimes: Vec<String>,
     }
@@ -621,6 +621,10 @@ mod linux {
             ClipCmd::PasteBack { expected_id, files } => {
                 write_paste_back(ctx, &expected_id, &files);
             }
+            // T11 单次读板(Linux 无此缝面):system_files 读面走活动层
+            // 同步读(本模块直驱),命令缝无此需求——弃置应答端 = api 臂
+            // 立即按「读不可用」空表收口(穷尽臂,不出现在实际发送面)。
+            ClipCmd::ReadBoardFiles(_) => {}
         }
     }
 

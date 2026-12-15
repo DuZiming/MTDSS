@@ -18,7 +18,10 @@
 //! 摘除;捕获面只剩 WM_CLIPBOARDUPDATE 自动捕获一臂)。V4-3 T9 起手动
 //! 导入面回归为 `clipboard.capture_now` RPC(仅 Linux Wayland 降级形态
 //! ):不走本命令缝——读半程是活动层同步读(clipwayland 模块直驱),
-//! 不经 clipwin/clipx11 泵,故无命令变体。
+//! 不经 clipwin/clipx11 泵,故无命令变体。V4-3 T11 起缝上仅有一处读面
+//! 例外:`clipboard.system_files` 的 **macOS 臂**(`ReadBoardFiles`——
+//! AppKit 主线程亲和域必须经泵拍读板,oneshot 有界应答;Linux 读面仍
+//! 活动层直驱,Windows 走桥的 shell 直读,均不经缝)。
 
 use mtdss_ipc::EventFrame;
 use std::sync::Arc;
@@ -40,11 +43,14 @@ pub(crate) const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
 ///   时按 render plan 拉取)——消费面同上(文件条目臂);
 /// - `Listen`:自动捕获开关沿(开 = 挂 WM_CLIPBOARDUPDATE 监听,关 = 摘;
 ///   clipboard.capture_set RPC 与托盘「自动接收剪切板内容」两处发)。
+/// - `ReadBoardFiles`:单次读板文件臂(V4-3 T11 system_files 的 mac 面,
+///   oneshot 有界应答;仅 mac 泵臂消费,其余平台泵臂弃置应答端)。
 ///
-/// **窄豁免注**:载荷字段(SetText 文本/SetDeferredFiles id/Listen 沿)
-/// 消费面 = clipwin 泵(`#[cfg(windows)]`)与 clipx11 泵
-/// (`#[cfg(target_os = "linux")]`,V4-3 T8),macOS 构建暂无读取点(T10
-/// 落地)——枚举级豁免保留(发送面跨平台)。
+/// **窄豁免注**:载荷字段(SetText 文本/SetDeferredFiles id/Listen 沿/
+/// ReadBoardFiles 应答端)消费面 = clipwin 泵(`#[cfg(windows)]`)、
+/// clipx11/clipwayland 泵(`#[cfg(target_os = "linux")]`,V4-3 T8/T9)与
+/// clipmac 泵(`#[cfg(target_os = "macos")]`,T10 起全量消费)——枚举级
+/// 豁免保留(发送面跨平台)。
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum ClipCmd {
@@ -65,6 +71,28 @@ pub(crate) enum ClipCmd {
     /// R5 位图条目写回:CF_DIB 原始字节零转换落板(copy 臂与自动同步
     /// 共用;消费面 = clipwin 泵 write_dib_to_clipboard)。
     SetImage(Vec<u8>),
+    /// 单次读板文件臂(V4-3 T11 `clipboard.system_files` 的 macOS 面):
+    /// api 臂发入,泵拍(主线程 AppKit 亲和域)读板应答 files。仅 mac
+    /// 泵臂有真消费(clipmac dispatch);clipwin/clipx11/clipwayland 泵臂
+    /// = 弃置应答端(Linux 读面走活动层同步读、Windows 走桥的 shell 直读
+    /// ,均不经缝)——api 臂超时/应答端弃置/通道满 = 空表口径(读不可用
+    /// 不放大错误)。
+    ReadBoardFiles(BoardFilesReply),
+}
+
+/// 单次读板应答缝(V4-3 T11):tokio oneshot 应答端的透明包装——Sender
+/// 无 Debug,枚举体统一 Debug 面的手工补丁;载荷 = 文件臂路径表。仅
+/// api.rs 的 mac 臂构造;非 mac 构建无构造点(枚举跨平台面,豁免门同
+/// clipmac 纯面口径)。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct BoardFilesReply(
+    pub(crate) tokio::sync::oneshot::Sender<Vec<std::path::PathBuf>>,
+);
+
+impl std::fmt::Debug for BoardFilesReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BoardFilesReply(<oneshot>)")
+    }
 }
 
 /// 直接挂壳的文件描述(R4i):`path` = origin 设备上的绝对路径;

@@ -807,23 +807,7 @@ mod macos {
     /// 字节;text = UTF-8 串(空串按缺席)。
     fn read_board() -> BoardForms {
         let pb = NSPasteboard::generalPasteboard();
-        // files 臂:NSURL 类读全 item(多选文件 = 多 URL;web URL 剔)
-        let mut files = Vec::new();
-        let classes = NSArray::from_slice(&[<NSURL as ClassType>::class()]);
-        let read = unsafe { pb.readObjectsForClasses_options(&classes, None) };
-        if let Some(objs) = read {
-            for o in objs.iter() {
-                let Ok(url) = o.downcast::<NSURL>() else {
-                    continue;
-                };
-                if !url.isFileURL() {
-                    continue;
-                }
-                if let Some(p) = url.path() {
-                    files.push(PathBuf::from(p.to_string()));
-                }
-            }
-        }
+        let files = read_board_files();
         let image_arm = |ty: &'static objc2_app_kit::NSPasteboardType| -> Option<Vec<u8>> {
             let data = pb.dataForType(ty)?;
             let bytes = data.to_vec();
@@ -841,6 +825,31 @@ mod macos {
             tiff,
             text,
         }
+    }
+
+    /// 板面文件臂(file URL 路径表;web URL 剔;多选 = 多 URL)。
+    /// [`read_board`] 的 files 半程 + [`ClipCmd::ReadBoardFiles`](T11
+    /// system_files 单次读)的执行体——独立成缝:单次读不碰位图/文字臂
+    /// (32 MiB 位图载荷不为 files 查询付 memcpy)。
+    fn read_board_files() -> Vec<PathBuf> {
+        let pb = NSPasteboard::generalPasteboard();
+        let classes = NSArray::from_slice(&[<NSURL as ClassType>::class()]);
+        let mut files = Vec::new();
+        let read = unsafe { pb.readObjectsForClasses_options(&classes, None) };
+        if let Some(objs) = read {
+            for o in objs.iter() {
+                let Ok(url) = o.downcast::<NSURL>() else {
+                    continue;
+                };
+                if !url.isFileURL() {
+                    continue;
+                }
+                if let Some(p) = url.path() {
+                    files.push(PathBuf::from(p.to_string()));
+                }
+            }
+        }
+        files
     }
 
     /// TIFF → PNG 归一(NSBitmapImageRep;AppKit API,T0 brief 钉面):
@@ -967,6 +976,14 @@ mod macos {
                 expected_id,
                 files,
             } => write_paste_back(ctx, &expected_id, &files),
+            ClipCmd::ReadBoardFiles(reply) => {
+                // T11 system_files 单次读(主线程 AppKit 亲和域;api 臂
+                // 2s 有界应答,迟到/弃置 = 对方已按空表收口,send 失败
+                // 无害)。Finder 复制的文件臂只在此读,不动文字/位图臂。
+                let paths = read_board_files();
+                tracing::debug!(n = paths.len(), "system_files 单次读板(泵拍)");
+                let _ = reply.0.send(paths);
+            }
         }
     }
 

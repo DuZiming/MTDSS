@@ -845,6 +845,11 @@ fn dispatch_cmd(cmd: ClipCmd) {
                     }
                 }
             }
+            // T11 单次读板(Windows 无此缝面):UI 粘贴上传走桥的 shell
+            // 直读臂(CF_HDROP,不经 daemon),命令缝无此需求——弃置应答
+            // 端 = api 臂立即按「读不可用」空表收口(穷尽臂,不出现在
+            // Windows 实际发送面)。
+            ClipCmd::ReadBoardFiles(_) => {}
         }
     })
 }

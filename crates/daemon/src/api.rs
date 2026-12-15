@@ -42,7 +42,10 @@
 //! (自动捕获开关,**默认开**,开关沿命令缝通知 clipwin)/sync_get|set
 //! (R1 新增:自动同步系统剪切板开关,默认关;autosync 引擎边沿触发、
 //! 本地捕获豁免)/capture_now(V4-3 T9:手动导入——经活动层读当前系统板
-//! 入板,Manual 降级模式的主呈现面)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
+//! 入板,Manual 降级模式的主呈现面)/system_files|system_set_text(V4-3
+//! T11:UI 两桥命令 unix 正身的系统板读/写面——system_files 回扁平路径
+//! 串数组〔Windows 桥既定契约〕,读不到恒空表不 Err;system_set_text 经
+//! SetText 命令缝 best-effort 入队)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
 //! 延迟渲染壳,origin_device=坐标设备)/transfer_claim|transfer_start|
 //! transfer_window_ack(V4-2 R3 粘贴传输窗口面:窗口取条目清单/窗口驱动
 //! 下载直落目标目录[既有 download 作业,任务卡可见]/传输窗口到点应答——
@@ -192,6 +195,8 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
                 "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
                 "clipboard.capture_now" => clipboard_capture_now(&state).await,
+                "clipboard.system_files" => clipboard_system_files(&state).await,
+                "clipboard.system_set_text" => clipboard_system_set_text(&state, params).await,
                 "clipboard.capture_text" => clipboard_capture_text(&state, params).await,
                 "clipboard.sync_get" => Ok(clipboard_sync_get(&state)),
                 "clipboard.sync_set" => clipboard_sync_set(&state, params).await,
@@ -2542,6 +2547,77 @@ async fn clipboard_capture_now(state: &Arc<DaemonState>) -> Result<Value, RpcErr
             "手动导入不可用:本平台剪切板为自动捕获层".to_string(),
         ))
     }
+}
+
+/// system_files 的 mac 单次读死线(泵拍 150ms 档,两三拍内应答;T9 评审
+/// 死线口径 2s → 超时 = 空表)。
+#[cfg(target_os = "macos")]
+const SYSTEM_FILES_DEADLINE: Duration = Duration::from_secs(2);
+
+/// `clipboard.system_files {}` → `{files:["<path>",…]}`(V4-3 T11:UI 主
+/// 窗「Nautilus/Finder 复制 → 粘贴上传」的 unix 系统板读面;**扁平字符
+/// 串数组 = Windows 桥 clipboard_files 既定契约**(CF_HDROP 直读
+/// `Vec<String>`),App.tsx/daemon.ts 零改)。**本 RPC 不 Err**:读不到
+/// (headless/托盘缺席/超时/读败)一律空表——空 = 粘贴 no-op,不放大为
+/// 错误(Windows 桥语义对齐)。分臂:
+/// - Linux:活动层同步读(X11 直读/DataControl/Manual = wl 直读;未装配
+///   = Err → 空表),读半程 spawn_blocking(capture_now 同款,阻塞域不占
+///   异步 worker);files 臂已过 clip_parse copy-only 门,不二道过滤;
+/// - macOS:ClipCmd::ReadBoardFiles 经命令缝入泵拍(主线程 AppKit 亲和
+///   域)单次读文件臂,2s 有界应答;托盘宿主缺席(测试/--no-tray)= 命
+///   令滞留缓冲,超时 = 空表;
+/// - 其余(Windows):恒空表——UI 走桥的 shell 直读臂,从不调本 RPC;
+///   常量空保 golden 契约跨主机逐字节确定。
+async fn clipboard_system_files(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        // 读面 = 活动层直驱,不触 state(Linux 臂无消费;`let _` 免 unused)
+        let _ = state;
+        let files = tokio::task::spawn_blocking(|| {
+            crate::clipboard::clipwayland::read_snapshot_via_active_layer()
+                .map(|snap| snap.files)
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        let flat: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        Ok(json!({ "files": flat }))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.clip_cmd_send(ClipCmd::ReadBoardFiles(crate::clipboard::cmd::BoardFilesReply(tx)));
+        let files = match tokio::time::timeout(SYSTEM_FILES_DEADLINE, rx).await {
+            Ok(Ok(paths)) => paths,
+            // 超时(泵缺席/滞留)或应答端弃置(通道满/非 mac 泵臂)= 读
+            // 不可用 → 空表
+            _ => Vec::new(),
+        };
+        let flat: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        Ok(json!({ "files": flat }))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = state;
+        Ok(json!({ "files": [] }))
+    }
+}
+
+/// `clipboard.system_set_text {text}` → `{ok:true}`(V4-3 T11:UI「复制
+/// 路径」兜底的 unix 正身——桥 copy_text 在 navigator.clipboard 不可用
+/// 时落此,经既有 SetText 命令缝写系统板〔autosync 远端文字写回同缝〕,
+/// 泵拍执行毫秒级)。语义 = **best-effort 入队**:通道满/剪切板层缺席 =
+/// 静默弃(T7 cmd 口径,留痕不报错),不加应答面(应答即 `ok:true` 入
+/// 队收据;若加执行回执就把缝变成了同步面,违背 fire-and-forget 语义)。
+/// 全平台同臂:Windows 泵臂消费 SetText(防回声记 seq)同语义,unix 为
+/// clipx11/clipmac 泵臂。
+async fn clipboard_system_set_text(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let text = need_str(&params, "text")?;
+    state.clip_cmd_send(ClipCmd::SetText(text));
+    Ok(json!({ "ok": true }))
 }
 
 /// `clipboard.sync_get {}` → `{enabled}`(**R1 新增**;settings 权威,默
