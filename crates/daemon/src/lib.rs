@@ -117,6 +117,14 @@ pub mod autostart_unix;
 #[cfg(windows)]
 mod clipwin;
 
+// clipfuse(V4-3 T7,FUSE 按需挂载;仅 Linux 编入):doc(hidden) 公开仅
+// 为门内 e2e(tests/clipfuse_e2e.rs 直驱探测/卸载/自愈面;`pub mod` 为再
+// 导出面要求,clipboard 模块私有仍不外泄)。生产消费面 = 剪贴板系统层
+// (T8)与 lib.rs 生命周期挂点。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use clipboard::clipfuse;
+
 use anyhow::{bail, Context, Result};
 use mtdss_ipc::{socket_path, Dispatcher, EventFrame, IpcClient};
 use std::path::{Path, PathBuf};
@@ -688,6 +696,23 @@ impl Daemon {
         // 守卫读的就是该标记)。
         #[cfg(windows)]
         crate::update::consume_boot_markers(home, &boot_current);
+        // FUSE 残留自愈 + 退路门探测(V4-3 T7,spec §6.4;仅 Linux):
+        // 崩溃残留的 clipfuse 挂载 fusermount3 -u -z 强卸自愈(T0 spike
+        // F3 实证 ~1s 清空,总时有界不拦启动);探测结果 OnceLock 缓存并
+        // 留痕(退路门,T8 文件入板消费)。尽力而为,失败仅留痕。
+        #[cfg(target_os = "linux")]
+        {
+            let fuse_home = home.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                crate::clipboard::clipfuse::startup_heal(&fuse_home);
+                tracing::info!(
+                    available = crate::clipboard::clipfuse::file_paste_available(),
+                    "FUSE 文件粘贴退路门探测完成"
+                );
+            })
+            .await
+            .ok();
+        }
         // 托盘(Task 9 → V4-3 T3 桌面三平台):桌面平台且未关时,监听
         // 就绪后起托盘(失败不拦启动,降级无托盘并留痕);「退出」请求经
         // watch 交回调用方。Linux headless/SNI 缺席在托盘线程内 catch 降
@@ -1128,6 +1153,69 @@ impl Daemon {
         self.state.set_clipboard_old_peer_fault(on);
     }
 
+    /// FUSE 按需挂载直驱缝(V4-3 T7 门内 e2e,仅 Linux):文件元组
+    /// `(path, name, size, mtime)` → 构建 ClipEntry → ensure_mounted。
+    /// None = 挂载拒(退路门缺席/源不可开)。不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clipfuse_ensure_mounted(
+        &self,
+        device: &str,
+        ts_ms: u64,
+        files: &[(&str, &str, u64, i64)],
+    ) -> Option<Vec<PathBuf>> {
+        let files: Vec<crate::clipboard::ClipFile> = files
+            .iter()
+            .map(|(p, n, s, m)| crate::clipboard::ClipFile {
+                path: p.to_string(),
+                name: n.to_string(),
+                size: *s,
+                mtime: *m,
+            })
+            .collect();
+        let total = files.iter().map(|f| f.size).sum();
+        let entry = crate::clipboard::ClipEntry {
+            id: crate::clipboard::files_entry_id(device, &files),
+            is_files: true,
+            files,
+            total_size: total,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        crate::clipboard::clipfuse::ensure_mounted(&self.state, &entry)
+    }
+
+    /// FUSE 条目即刻摘除直驱缝(V4-3 T7 门内 e2e,仅 Linux):同法重建
+    /// 条目 id → evict(墓碑/轮出接线的生产原语,faces 同 end_mount)。
+    /// 不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clipfuse_evict(&self, device: &str, ts_ms: u64, files: &[(&str, &str, u64, i64)]) -> bool {
+        let files: Vec<crate::clipboard::ClipFile> = files
+            .iter()
+            .map(|(p, n, s, m)| crate::clipboard::ClipFile {
+                path: p.to_string(),
+                name: n.to_string(),
+                size: *s,
+                mtime: *m,
+            })
+            .collect();
+        let entry = crate::clipboard::ClipEntry {
+            id: crate::clipboard::files_entry_id(device, &files),
+            is_files: true,
+            files,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        crate::clipboard::clipfuse::evict(&entry.id)
+    }
+
     /// 剪切板同步 actor 计数与跳过集快照(测试直驱面,V4-2 T6 e2e:
     /// reconciles/pushSends/pushSkips 计数 + skipped 在册直读——无重试
     /// 风暴与跳过集生效的可断言面)。不进 RPC 契约。
@@ -1409,6 +1497,11 @@ impl Daemon {
         // serve 与清扫两任务——不留泄漏任务/残留监听(在途预览连接随
         // daemon 收口一并断,整个 daemon 都在收口,无半程态面)。
         self.state.preview_gate().shutdown();
+        // FUSE 挂载随 daemon 收口(V4-3 T7,spec §6.4 退出 lazy unmount):
+        // 全部活挂载 fusermount3 -u;崩溃/被杀不经过此处,残留由下次启动
+        // 自愈(startup_heal,-u -z)。
+        #[cfg(target_os = "linux")]
+        crate::clipboard::clipfuse::shutdown_unmount();
         // 源端转码会话随 daemon 收口(V4-1 T12):清扫 ticker abort +
         // 全会话即刻回收(App 侧转码资源即释;桌面 v1 空表空转,T13/T14
         // 后端挂入后承载真资源)。

@@ -1030,6 +1030,61 @@ async fn raw(
     resp
 }
 
+/// handle 级 Range 读(V4-3 T7 抽出的第四消费者缝;仅 Linux——唯一消费
+/// 面 = clipboard::clipfuse 的 FUSE 读):resolve → 并发帽 → 块缓存拼段,
+/// 与 `/f/{h}/raw` 同底座([`Readahead::block`]/`Entry.source`/
+/// `range_permits` 全复用既有原语;`raw` 本体与流式机器零改动——行为与
+/// 测试不动)。本缝为单次整读(无逐块背压面),不做 r44 防抖重试(上层
+/// clipfuse 有 30s 有界超时→EIO,重试会越过界)。
+/// - handle 未知/已过期/已关 = `ErrorKind::NotFound`(调用方据此重开);
+/// - `offset ≥ size` 或 `len == 0` = Ok(空)(EOF);
+/// - 拼段至 `[offset, offset+len) ∩ [0, size)`;源短读(实际 < 快照)
+///   诚实短返。
+#[cfg(target_os = "linux")]
+pub(crate) async fn ranged_read(
+    registry: &HandleRegistry,
+    cache: &Readahead,
+    handle: &str,
+    offset: u64,
+    len: u32,
+) -> io::Result<Vec<u8>> {
+    let Some(entry) = registry.resolve(handle) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "handle 不存在或已过期",
+        ));
+    };
+    if entry.is_closed() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "handle 已关闭"));
+    }
+    if len == 0 || offset >= entry.size {
+        return Ok(Vec::new()); // EOF(空读)
+    }
+    // 并发帽(与 raw 同面:第 5 路排队;permit 随本缝返回即还)
+    let Ok(_permit) = Arc::clone(&entry.range_permits).acquire_owned().await else {
+        return Err(io::Error::other("并发帽信号量已闭"));
+    };
+    let end = entry.size.min(offset.saturating_add(len as u64).saturating_sub(1));
+    let mut out = Vec::new();
+    let mut pos = offset;
+    while pos <= end {
+        let block_idx = pos / READAHEAD_BLOCK;
+        // 跨块拼段;块读失败单发上抛(重试归上层有界超时面,见模块注)
+        let block = cache
+            .block(entry.id, block_idx, Arc::clone(&entry.source), entry.size)
+            .await?;
+        let boff = pos - block_idx * READAHEAD_BLOCK;
+        if boff >= block.len() as u64 {
+            break; // 源短读尽(实际 < 快照,诚实短返)
+        }
+        let take = ((block.len() as u64 - boff).min(end - pos + 1)) as usize;
+        out.extend_from_slice(&block[boff as usize..boff as usize + take]);
+        pos += take as u64;
+        entry.touch(); // 逐块记账(空闲回收不拦读程)
+    }
+    Ok(out)
+}
+
 /// `/f/{h}/thumb?w=` 默认宽(spec §2 路由示例 256;缺省/非法值同归此)。
 const THUMB_DEFAULT_WIDTH: u32 = 256;
 

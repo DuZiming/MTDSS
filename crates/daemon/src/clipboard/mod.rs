@@ -54,6 +54,13 @@ pub(crate) mod autosync;
 /// 跨端回声抑制(R4):远端应用 3s 窗内同 id 捕获=同步回声,跳过 upsert
 /// (远端桌面工具双向文字同步的归属保护;语义见 [`echo`])。
 pub(crate) mod echo;
+/// FUSE 按需挂载子系统(V4-3 T7,仅 Linux;spec §6.4):剪切板文件粘贴的
+/// 零下载底座——条目→挂载树映射纯核 + fuser 会话 + 有界读(30s→EIO)。
+/// 消费面 = X11/mac 剪贴板层(T8)写 URIs 与 lib.rs 生命周期挂点;门内
+/// e2e 经 lib.rs doc(hidden) 再导出(`pub mod` 为再导出面要求——外部仍
+/// 不可达,clipboard 本身私有)。Windows 零编译面。
+#[cfg(target_os = "linux")]
+pub mod clipfuse;
 
 // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
 // 与存储常量(DibBlob 终审修:位图 DIB blob 引用面,store/capture/serve

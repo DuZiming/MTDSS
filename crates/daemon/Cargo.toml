@@ -138,6 +138,12 @@ png.workspace = true
 # 头文件面(pkg-config 探针)。
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+# FUSE 按需挂载(V4-3 T7,spec §6.4):剪切板文件粘贴的零下载底座。
+# fuser 纯 Rust 实现(T0 尖刺同版 0.15.1 实证挂载/流式读/卸载/自愈);
+# libc 仅 errno 常量(系 fuser 既有传递依赖,零新增下载)。Windows/macOS
+# 不进依赖图(cargo tree --target 可验证)。
+fuser = "0.15"
+libc = "0.2"
 
 # macOS 托盘宿主(V4-3 T3;T0 模式):主线程 NSApp runloop 的手驱泵
 # (NSRunLoop runMode:beforeDate 截短 + AppKit Accessory 政策;托盘本体
