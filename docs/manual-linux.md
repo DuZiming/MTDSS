@@ -35,15 +35,15 @@ chmod +x Synshu_1.7.0_amd64.AppImage
 
 ### 2.2 依赖一条命令(Ubuntu/Debian 系)
 
-AppImage 已捆绑绝大部分链接库,但托盘/剪切板/窗口面依赖下列系统组件,装齐一行即可:
+AppImage 已捆绑绝大部分链接库,但托盘/剪切板/窗口/视频预览面依赖下列系统组件,装齐一行即可:
 
 ```bash
-sudo apt install -y fuse3 libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3
+sudo apt install -y fuse3 libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
 ```
 
 - Ubuntu 24.04 个别包名带 `t64` 后缀(如 `libayatana-appindicator3-1t64`),apt 报找不到时按提示名安装。
 - 双击若报 `libfuse2` 类错误(AppImage 外层挂载运行时与 2.2 的 fuse3 是两回事),补装 `libfuse2`(24.04 为 `libfuse2t64`),或走 2.1 的 `--appimage-extract` 免挂载路线。
-- 各包用途:`fuse3` = 剪切板文件粘贴(fusermount3 挂载助手 + libfuse3 共享库);`libgtk-3-0` + `libwebkit2gtk-4.1-0` = 窗口与内嵌页面;`libayatana-appindicator3-1` = 系统托盘(SNI);`libxdo3` = 托盘自动化(X11)。
+- 各包用途:`fuse3` = 剪切板文件粘贴(fusermount3 挂载助手 + libfuse3 共享库);`libgtk-3-0` + `libwebkit2gtk-4.1-0` = 窗口与内嵌页面;`libayatana-appindicator3-1` = 系统托盘(SNI);`libxdo3` = 托盘自动化(X11);gstreamer 三件(good/bad/libav)= 视频预览解码(H.264;漏装时预览窗弹缺件引导,同此词)。
 
 ### 2.3 系统托盘与开机自启
 

@@ -42,10 +42,11 @@
 - **依赖一条命令**(Ubuntu/Debian 系):
 
   ```bash
-  sudo apt install -y fuse3 libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3
+  sudo apt install -y fuse3 libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
   ```
 
 - **FUSE 运行时要求**:AppImage 靠 FUSE 挂载自身;无 FUSE 环境可 `--appimage-extract` 后运行 `squashfs-root/AppRun`。双击报 `libfuse2` 类错误时补装 `libfuse2`(Ubuntu 24.04 为 `libfuse2t64`)。
+- 视频预览(H.264)依赖 gstreamer 插件(good/bad/libav 三件,上命令已含);漏装时预览窗会弹出缺件引导(与上命令同词)。
 - 托盘协议 SNI(ayatana appindicator):Ubuntu/KDE 开箱即用;GNOME 精简装需 AppIndicator 扩展。
 - 开机自启:托盘菜单「设置 ▸ 开机自启」(落 `~/.config/autostart/synshu-daemon.desktop`;守护进程自动抽取到 `~/.local/opt/synshu/`)。
 - 更新:可检查更新并引导回本页;应用内一键安装仅 Windows 形态具备,升级 = 下载新 AppImage 替换。
