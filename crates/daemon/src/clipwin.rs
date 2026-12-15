@@ -125,7 +125,6 @@
 //! 检查记录)。无 sibling `clipwin_logic.rs`:tray 无此拆分,镜像即不拆。
 
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,16 +158,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
-use crate::clipboard::capture::{build_files_entry, build_text_entry};
-use crate::clipboard::cmd::{emit_changed, ClipCmd};
+use crate::clipboard::capture::{self, build_files_entry, build_text_entry};
+use crate::clipboard::cmd::ClipCmd;
+use crate::clipboard::echo_local::SelfWrites;
 use crate::clipboard::paste_target;
 use crate::clipboard::render::{self, RenderPlan};
 use crate::clipboard::{build_hdrop_bytes, render_plan, ClipEntry};
 use crate::state::DaemonState;
-
-/// 自写 seq 记录容量:最近 16 次写(人手速确认事件,16 深度远超任何
-/// 回声窗口;有界防长跑膨胀)。
-const SELF_WRITES_CAP: usize = 16;
 
 /// 热键 id(RegisterHotKey/WM_HOTKEY 的 wparam 配对面)。
 const HOTKEY_ID: i32 = 1;
@@ -196,13 +192,15 @@ const RENDER_ACK_WAIT: Duration = Duration::from_secs(8);
 ///   可能对同一次系统变更多次到达);
 /// - `self_writes.contains(&event_seq)` → false(自写回声:SetText/
 ///   SetDeferredFiles 写系统剪切板后,系统会给监听窗派发同 seq 的
-///   WM_CLIPBOARDUPDATE——命中自写记录即吞掉,不把自家确认捕回条目);
+///   WM_CLIPBOARDUPDATE——命中自写记录即吞掉,不把自家确认捕回条目;
+///   表本体 = [`echo_local::SelfWrites`](crate::clipboard::echo_local),
+///   T8 起与 X11 层共用纯缝);
 /// - `!enabled` → false(capture 开关关:只推进 last_seen 基线不捕获);
 /// - 其余(新 seq ∧ 非自写 ∧ 开关开)→ true。
 pub(crate) fn should_capture(
     last_seq: u32,
     event_seq: u32,
-    self_writes: &HashSet<u32>,
+    self_writes: &SelfWrites<u32>,
     enabled: bool,
 ) -> bool {
     if event_seq == last_seq {
@@ -245,30 +243,6 @@ pub(crate) fn parse_hdrop_wide(units: &[u16]) -> Vec<PathBuf> {
     out
 }
 
-/// 自写 seq 有界记录(SetText/SetDeferredFiles 写系统剪切板后记 seq,
-/// WM_CLIPBOARDUPDATE 回声命中即吞)。HashSet 判成员 + VecDeque 保插入
-/// 序做 FIFO 逐出(双结构一致由 [`SelfWrites::remember`] 单点维护)。
-#[derive(Default)]
-struct SelfWrites {
-    set: HashSet<u32>,
-    order: VecDeque<u32>,
-}
-
-impl SelfWrites {
-    fn remember(&mut self, seq: u32) {
-        if self.set.insert(seq) {
-            self.order.push_back(seq);
-        }
-        // 有界收口:超帽挤最老(重复记同 seq 不扩位不逐人)
-        while self.order.len() > SELF_WRITES_CAP {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            self.set.remove(&old);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 泵线程状态与 thread-local 窗上下文
 // ---------------------------------------------------------------------------
@@ -286,8 +260,8 @@ struct PumpCtx {
     hwnd: HWND,
     /// 上次见过的剪贴板 seq(去重基线;启动取一次免倒捕旧内容)。
     last_seq: u32,
-    /// 自写 seq 有界表(防回声)。
-    self_writes: SelfWrites,
+    /// 自写 seq 有界表(防回声;T8 起共享纯缝 echo_local::SelfWrites)。
+    self_writes: SelfWrites<u32>,
     /// WM_CLIPBOARDUPDATE 监听挂/摘态(幂等闸;capture 开关沿)。
     listening: bool,
     /// 延迟渲染壳的条目 id 单槽(SetDeferredFiles 声明;重复声明置换,
@@ -463,7 +437,7 @@ fn clipwin_thread(
             rt,
             hwnd: std::ptr::null_mut(),
             last_seq: 0,
-            self_writes: SelfWrites::default(),
+            self_writes: SelfWrites::new(),
             listening: false,
             pending_deferred: None as Option<DeferredShell>,
         });
@@ -920,71 +894,17 @@ fn set_listener(on: bool) {
 // 捕获面(WM_CLIPBOARDUPDATE)
 // ---------------------------------------------------------------------------
 
-/// 读现行剪贴板 → build_* 条目 → upsert → 变更通知四连。返回条目 id
-/// (None = 无可捕获内容:格式缺席/全被过滤/超帽)。CF_HDROP 先、
-/// CF_UNICODETEXT 后(模块注);HDROP 产不出条目(如纯文件夹复制,
+/// 读现行剪贴板 → build_* 条目 → 共享提交管线([`capture::capture_commit`]
+/// ,T8 起与 X11 层共用:远端回声抑制 → upsert → 记账 → 变更通知四连)。
+/// 返回条目 id(None = 无可捕获内容:格式缺席/全被过滤/超帽)。CF_HDROP
+/// 先、CF_UNICODETEXT 后(模块注);HDROP 产不出条目(如纯文件夹复制,
 /// capture 存在性过滤剔目录后剔空)落空时**落到文字臂**——Explorer 复
 /// 制常同时携双格式,文件表不可收时文字表是合法的次选表示。
 fn capture_and_notify(state: &Arc<DaemonState>, rt: &Handle) -> Option<String> {
     let device = state.self_device_id().unwrap_or_default();
     let store = state.clipboard();
-    let entry = read_clipboard_entry(&store, &device, now_ms())?;
-    // 跨端回声抑制(R4,用户钦定 3s):远端条目应用后窗内同 id 捕获 =
-    // 远端桌面工具(向日葵/ToDesk)双向文字同步的转写,跳过 upsert
-    // (同 id 折叠本 no-op,跳过 = 入库不翻归属;不同内容 id 不同不受
-    // 影响)。条目 id 回传供调试面,不计入变更通知。
-    if state.clipboard_echo().is_remote_echo(&entry.id) {
-        tracing::debug!(id = %entry.id, "捕获与远端应用同窗同 id,按同步回声跳过(归属不翻)");
-        return Some(entry.id);
-    }
-    let changed = store.upsert(&entry);
-    // 本地捕获记账(R4b 归属双向抑制:应用侧采纳的原料——远端推送后到
-    // 时据此识别近同时双捕=回声对,采纳推送方归属)。
-    state.clipboard_echo().note_local_captured(std::slice::from_ref(&entry.id));
-    if changed {
-        notify_changed(rt, state, &entry.id);
-    }
-    Some(entry.id)
-}
-
-/// 变更通知四连(api::clip_notify_changed 同形:note_dirty →
-/// broadcast_mutation → emit_changed → autosync 入账)在 **daemon 运行
-/// 时**上排程——泵线程无 tokio 上下文,broadcast_mutation 内部
-/// tokio::spawn 会 panic,必须经 Handle::spawn 投回。upsert 已在本线程
-/// 同步完成,排程任务只做通知面;来源标 `LocalCapture`(autosync 豁免
-/// 臂:内容刚从系统剪切板读出,自动同步不回写,只入账 newest——clipwin
-/// 真机自证:自家 SetText/SetDeferred 写成功的 seq 记自写表,捕获面吞同
-/// seq 回声,自动写路径同理闭环)。daemon 收尾瞬窗内运行时已拆台时
-/// spawn 会 panic,catch_unwind 吞掉留痕(不让泵线程带 panic 溅 stderr;
-/// 变更已落 store,丢的只是一次通知)。
-fn notify_changed(rt: &Handle, state: &Arc<DaemonState>, id: &str) {
-    let st = Arc::clone(state);
-    let id = id.to_string();
-    let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rt.spawn(async move {
-            let ids = [id];
-            crate::clipboard::sync::note_dirty(&st, &ids);
-            crate::clipboard::sync::broadcast_mutation(&st);
-            emit_changed(&st, &ids);
-            crate::clipboard::autosync::note_store_change(
-                &st,
-                crate::clipboard::autosync::ClipChangeOrigin::LocalCapture,
-                &ids,
-            );
-        });
-    }));
-    if scheduled.is_err() {
-        tracing::debug!("剪切板变更通知排程失败(运行时已收口)");
-    }
-}
-
-/// 本机时钟(Unix 毫秒;时钟回拨退 0。api::clipboard_now_ms 同款口径,
-/// 本地小工具不跨模块借用)。
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    let entry = read_clipboard_entry(&store, &device, capture::now_ms())?;
+    capture::capture_commit(state, rt, entry)
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,7 +1302,7 @@ fn handle_message(ctx: &mut PumpCtx, msg: u32, wparam: WPARAM) -> Option<LRESULT
     if msg == WM_CLIPBOARDUPDATE {
         let seq = unsafe { GetClipboardSequenceNumber() };
         let enabled = ctx.state.clipboard_capture();
-        if !should_capture(ctx.last_seq, seq, &ctx.self_writes.set, enabled) {
+        if !should_capture(ctx.last_seq, seq, &ctx.self_writes, enabled) {
             // 同 seq / 自写回声 / 开关关:一律只推进基线(开关关期间的
             // 系统变更不致开关翻开后倒灌;自写回声即「record handled」)
             ctx.last_seq = seq;
@@ -1650,8 +1570,8 @@ unsafe fn set_hdrop_on_clipboard(hwnd: HWND, open_first: bool, bytes: &[u8]) -> 
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{parse_hdrop_wide, should_capture, SelfWrites, OPEN_ATTEMPTS, OPEN_BACKOFF_MS, SELF_WRITES_CAP};
-    use std::collections::HashSet;
+    use super::{parse_hdrop_wide, should_capture, OPEN_ATTEMPTS, OPEN_BACKOFF_MS};
+    use crate::clipboard::echo_local::SelfWrites;
     use std::path::PathBuf;
 
     /// OpenClipboard 重试节奏(R3 捕获加固钉面):间隙表长度 = 尝试数-1,
@@ -1676,10 +1596,13 @@ mod tests {
     }
 
     /// should_capture 四臂矩阵(brief Step 1:同 seq 丢 / 自写丢 /
-    /// 开关关丢 / 新 seq 收)。
+    /// 开关关丢 / 新 seq 收;T8 起自写表 = echo_local::SelfWrites 共享
+    /// 纯缝,有界 FIFO 语义的单测随表迁 echo_local 跨平台跑)。
     #[test]
     fn should_capture_matrix() {
-        let writes: HashSet<u32> = [7u32, 8].into_iter().collect();
+        let mut writes = SelfWrites::new();
+        writes.remember(7u32);
+        writes.remember(8u32);
         // 新 seq ∧ 非自写 ∧ 开关开 → 收
         assert!(should_capture(10, 11, &writes, true), "新 seq 必收");
         // 同 seq 去重(重复 WM_CLIPBOARDUPDATE)
@@ -1693,7 +1616,7 @@ mod tests {
         // 开关关但 seq 在自写表(同帧叠加)→ 仍 false
         assert!(!should_capture(10, 7, &writes, false), "开关关+自写必丢");
         // 空自写表(从未写过)不误伤
-        let empty: HashSet<u32> = HashSet::new();
+        let empty: SelfWrites<u32> = SelfWrites::new();
         assert!(should_capture(0, 1, &empty, true), "空表不误伤");
     }
 
@@ -1744,26 +1667,5 @@ mod tests {
             vec![PathBuf::from("C:\\ok.txt")],
             "终结后余量不读"
         );
-    }
-
-    /// 自写记录有界:FIFO 逐出(>16 挤最老)、重复记同 seq 不重复占位。
-    #[test]
-    fn self_writes_bounded_fifo() {
-        let mut w = SelfWrites::default();
-        for seq in 0..(SELF_WRITES_CAP as u32) {
-            w.remember(seq);
-        }
-        assert_eq!(w.order.len(), SELF_WRITES_CAP, "帽内不逐出");
-        assert!(w.set.contains(&0), "全在");
-        // 第 17 记:挤掉 0
-        w.remember(100);
-        assert_eq!(w.order.len(), SELF_WRITES_CAP, "有界 16");
-        assert!(!w.set.contains(&0), "最老被逐出");
-        assert!(w.set.contains(&1), "次老仍在");
-        assert!(w.set.contains(&100), "最新在场");
-        // 重复记同 seq:不扩位不挤人
-        w.remember(100);
-        assert_eq!(w.order.len(), SELF_WRITES_CAP, "重复记不扩位");
-        assert!(w.set.contains(&1), "重复记不逐出他人");
     }
 }

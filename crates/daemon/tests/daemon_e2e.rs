@@ -1278,13 +1278,31 @@ async fn update_prefs_roundtrip_and_coupling() {
             "老 settings.json 必须前向兼容出 D8 默认(检查开/安装关): {r}"
         );
 
-        // 单字段 set:auto_check 缺省不动
+        // 单字段 set:auto_check 缺省不动。平台分叉(T5 遗留 Linux 确定性
+        // 红的顺手修,V4-3 T8):unix check-only 的 set_update_install 是
+        // 幂等 no-op(state.rs 门,不落盘不生效)——Windows 断真往返,unix
+        // 断 no-op 语义(auto_install 保持 false)。
         let r = call(&client, "update.prefs.set", json!({ "auto_install": true }))
             .await
             .unwrap();
         assert_eq!(r, json!({}));
         let r = call(&client, "update.prefs.get", json!({})).await.unwrap();
-        assert_eq!(r, json!({ "auto_check": true, "auto_install": true }));
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                r,
+                json!({ "auto_check": true, "auto_install": true }),
+                "Windows 安装臂:auto_install 往返必真"
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                r,
+                json!({ "auto_check": true, "auto_install": false }),
+                "unix check-only:auto_install 必保持 false(no-op 语义)"
+            );
+        }
 
         // 关检查:连带强制 auto_install=false,且持久化
         call(&client, "update.prefs.set", json!({ "auto_check": false }))

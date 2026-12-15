@@ -39,8 +39,9 @@ pub(crate) const EV_CLIPBOARD_CHANGED: &str = "event.clipboard_changed";
 ///   clipboard.capture_set RPC 与托盘「自动接收剪切板内容」两处发)。
 ///
 /// **窄豁免注**:载荷字段(SetText 文本/SetDeferredFiles id/Listen 沿)
-/// 消费面全在 clipwin 泵(`#[cfg(windows)]`),非 Windows 构建无读取点
-/// ——枚举级豁免保留(发送面跨平台)。
+/// 消费面 = clipwin 泵(`#[cfg(windows)]`)与 clipx11 泵
+/// (`#[cfg(target_os = "linux")]`,V4-3 T8),macOS 构建暂无读取点(T10
+/// 落地)——枚举级豁免保留(发送面跨平台)。
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum ClipCmd {

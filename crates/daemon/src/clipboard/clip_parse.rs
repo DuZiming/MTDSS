@@ -1,0 +1,447 @@
+//! 剪切板 X11 域纯解析(V4-3 T8;三平台共用:Linux clipx11 本波消费、
+//! T10 macOS 层同源复用,内联单测跨平台跑):gnome-copied-files 的
+//! copy-only 门、text/uri-list 的路径往返、TARGETS 偏好序(files →
+//! image → text,与 Windows 三序 CF_HDROP→DIB→TEXT 同构)与写回载荷的
+//! target→字节应答面。
+//!
+//! **约定与来源**:
+//! - `x-special/gnome-copied-files`:首行 = 动作(`copy` / `cut`),
+//!   其余行 = URI——**copy-only 门**:cut 语义是「移动」(粘走即删源),
+//!   超级剪切板是复制面,拒收(spec §6.4 copy-only 同源);未知动作同拒。
+//! - `text/uri-list`(RFC 2483):行分隔、`#` 注释行、CRLF 兼容;
+//!   只取 `file://`(空 host / `localhost`),其余 scheme(http 等)与
+//!   异机 host 跳过——本机不可达,捕来即坏条目。
+//! - 百分号编解码(RFC 3986):URI 面 `%XX` ↔ 字节;unreserved
+//!   (`A-Z a-z 0-9 - . _ ~`)+ 路径分隔符 `/` 直过,其余编码。
+//! - 写回 serve 面([`ClipPayload`]):文字 = UTF8_STRING/STRING/TEXT 同
+//!   字节;位图 = image/png;文件 = text/uri-list + gnome-copied-files
+//!   (恒 copy 动作——我们只会发起复制)。未知 target = None(调用方
+//!   按协议拒绝应答)。
+
+use std::path::{Path, PathBuf};
+
+/// GNOME 文件复制意图原子(携 copy/cut 动作行)。
+pub(crate) const T_COPIED_FILES: &str = "x-special/gnome-copied-files";
+/// 文件 URI 列表原子(RFC 2483)。
+pub(crate) const T_URI_LIST: &str = "text/uri-list";
+/// 位图原子(PNG 归一;写回/读取同面)。
+pub(crate) const T_PNG: &str = "image/png";
+/// UTF-8 文字原子(现代写方/读方主面)。
+pub(crate) const T_UTF8: &str = "UTF8_STRING";
+/// Latin-1 文字原子(传统读方兜底;同携 UTF-8 字节,严格读取方为极边角)。
+pub(crate) const T_STRING: &str = "STRING";
+/// 文字原子别名(传统读方兜底)。
+pub(crate) const T_TEXT: &str = "TEXT";
+
+/// 目标类别(与 Windows 读取三序同构:files → image → text)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetKind {
+    /// 文件条目(gnome-copied-files / text/uri-list)。
+    Files,
+    /// 位图条目(image/png)。
+    Image,
+    /// 文字条目(UTF8_STRING 族)。
+    Text,
+}
+
+/// 从属主 TARGETS 列表构造请求序(纯函数;偏好 files → image → text,
+/// files 内部 gnome-copied-files 优先——携 copy/cut 意图面,uri-list
+/// 兜底)。列表外的原子一律不入序(可请求性由 TARGETS 应答背书)。
+pub(crate) fn target_preference(targets: &[String]) -> Vec<(TargetKind, &'static str)> {
+    let mut out = Vec::new();
+    if targets.iter().any(|t| t == T_COPIED_FILES) {
+        out.push((TargetKind::Files, T_COPIED_FILES));
+    }
+    if targets.iter().any(|t| t == T_URI_LIST) {
+        out.push((TargetKind::Files, T_URI_LIST));
+    }
+    if targets.iter().any(|t| t == T_PNG) {
+        out.push((TargetKind::Image, T_PNG));
+    }
+    // 文字族取首个在场(同携 UTF-8 字节,先优后兜)
+    for t in [T_UTF8, T_STRING, T_TEXT] {
+        if targets.iter().any(|c| c == t) {
+            out.push((TargetKind::Text, t));
+            break;
+        }
+    }
+    out
+}
+
+/// gnome-copied-files 解析(纯):首行动作行——`copy` → Some(URI 表);
+/// `cut` / 未知 / 缺失 → None(copy-only 门,cut 拒收)。空输入 → None。
+/// 动作行大小写不敏感(GNOME 写方恒小写,防御面)。
+pub(crate) fn parse_copied_files(body: &str) -> Option<Vec<String>> {
+    let mut lines = body.split('\n');
+    let action = lines.next()?.trim();
+    if !action.eq_ignore_ascii_case("copy") {
+        return None;
+    }
+    Some(
+        lines
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// text/uri-list 解析(纯):`#` 注释行与空行跳过、`\r` 剥除,逐行经
+/// [`file_uri_to_path`] 换本机路径(非 file:// 与异机 host 行内跳过)。
+pub(crate) fn uri_list_paths(body: &str) -> Vec<PathBuf> {
+    body.split('\n')
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(file_uri_to_path)
+        .collect()
+}
+
+/// file:// URI → 本机路径(纯):空 host / `localhost` 接受(路径恒含
+/// 首斜杠——`file:///p` 的空 host 段与根斜杠相邻,拆分后须补回),异机
+/// host / 无路径段 = None;百分号解码按字节还原后 UTF-8 lossy。
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    // host/路径拆分:rest 以 '/' 起步 = 空 host(`file:///p`,路径取
+    // 首斜杠后段);否则首 '/' 前为 host(`file://localhost/p` →
+    // ("localhost", "p"));无 '/'(`file://host`)= 无路径段 None。
+    let (host, path) = if let Some(p) = rest.strip_prefix('/') {
+        ("", p)
+    } else {
+        let (h, p) = rest.split_once('/')?;
+        (h, p)
+    };
+    if !host.is_empty() && host != "localhost" {
+        return None;
+    }
+    if path.is_empty() {
+        return None;
+    }
+    // 重组绝对路径:空 host 臂的根 '/' 在 strip 时被消费、host 臂在
+    // split 时被消费——两臂都补回首斜杠(X11 paste 面要求绝对路径,
+    // 相对路径会落到 daemon cwd,绝不可发生)。
+    Some(PathBuf::from(percent_decode(&format!("/{path}"))))
+}
+
+/// 本机路径 → file:// URI(纯;写回 serve 面):RFC 3986 unreserved
+/// (`A-Z a-z 0-9 - . _ ~`)与路径分隔符 `/` 直过,其余逐字节 `%XX`
+/// 大写十六进制。非 UTF-8 文件名经 to_string_lossy(URI 面本就是编码域)。
+pub(crate) fn path_to_file_uri(path: &Path) -> String {
+    let p = path.to_string_lossy();
+    let mut out = String::with_capacity(p.len() * 3 / 2);
+    out.push_str("file://");
+    for b in p.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// 百分号解码(纯):`%XX` 十六进制还原;非法序列(`%` 后不足两位或
+/// 非 hex)原样保留;输出 UTF-8 lossy(URI 面编码域的防御口径)。
+pub(crate) fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1]);
+            let lo = hex_val(bytes[i + 2]);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 单字节 hex 值(`0-9 a-f A-F`;其余 None)。
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 写回载荷(条目 → 系统剪切板 serve 字节;纯面,Connection 无关)。
+/// 装配面在 clipx11(文字 = entry.text / 位图 = DIB→PNG 归一 / 文件 =
+/// 本机真路径或 clipfuse 挂载路径的 file:// URIs)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClipPayload {
+    /// 文字条目(UTF-8 字节)。
+    Text(String),
+    /// 位图条目(PNG 归一字节)。
+    Png(Vec<u8>),
+    /// 文件条目(file:// URIs,条目序)。
+    Files(Vec<String>),
+}
+
+impl ClipPayload {
+    /// 声明的 TARGETS(serve 面;TARGETS 应答的原子表来源)。
+    pub(crate) fn serveable_targets(&self) -> &'static [&'static str] {
+        match self {
+            Self::Text(_) => &[T_UTF8, T_STRING, T_TEXT],
+            Self::Png(_) => &[T_PNG],
+            Self::Files(_) => &[T_URI_LIST, T_COPIED_FILES],
+        }
+    }
+
+    /// target 原子名 → 应答字节(未知/不支持 = None,调用方按协议拒绝
+    /// 应答:SelectionNotify 回 property=None)。STRING/TEXT 同携 UTF-8
+    /// 字节(现代客户端无碍;latin1 严格读取方为极边角)。
+    pub(crate) fn data_for_target(&self, target: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Text(t) => match target {
+                T_UTF8 | T_STRING | T_TEXT => Some(t.as_bytes().to_vec()),
+                _ => None,
+            },
+            Self::Png(b) => (target == T_PNG).then(|| b.clone()),
+            Self::Files(uris) => match target {
+                T_URI_LIST => Some(uri_list_bytes(uris)),
+                T_COPIED_FILES => {
+                    Some(format!("copy\n{}\n", uris.join("\n")).into_bytes())
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
+/// text/uri-list 字节面(条目序换行分隔 + 收尾换行,RFC 2483 惯例)。
+fn uri_list_bytes(uris: &[String]) -> Vec<u8> {
+    let mut s = uris.join("\n");
+    s.push('\n');
+    s.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        file_uri_to_path, parse_copied_files, path_to_file_uri, percent_decode,
+        target_preference, uri_list_paths, ClipPayload, TargetKind, T_COPIED_FILES, T_PNG,
+        T_STRING, T_TEXT, T_URI_LIST, T_UTF8,
+    };
+    use std::path::{Path, PathBuf};
+
+    fn names(prefs: &[(TargetKind, &'static str)]) -> Vec<&'static str> {
+        prefs.iter().map(|(_, t)| *t).collect()
+    }
+
+    /// 偏好序(brief Step 1:files → image → text,与 Windows 三序同构;
+    /// files 内 gnome-copied-files 先于 text/uri-list;文字族内
+    /// UTF8_STRING → STRING → TEXT 取首个在场)。
+    #[test]
+    fn preference_order_files_image_text() {
+        // 全在场:copied-files → uri-list → png → utf8
+        let all: Vec<String> = [
+            T_UTF8, T_STRING, T_TEXT, T_PNG, T_URI_LIST, T_COPIED_FILES, "TIMESTAMP",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            names(&target_preference(&all)),
+            vec![T_COPIED_FILES, T_URI_LIST, T_PNG, T_UTF8],
+            "全在场 = 完整偏好序"
+        );
+        // 只有 uri-list + png + utf8(files 退 uri-list)
+        let mid: Vec<String> = [T_UTF8, T_PNG, T_URI_LIST]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            names(&target_preference(&mid)),
+            vec![T_URI_LIST, T_PNG, T_UTF8],
+            "copied-files 缺席 = uri-list 领文件臂"
+        );
+        // 只有位图与文字
+        let pi: Vec<String> = [T_UTF8, T_PNG].iter().map(|s| s.to_string()).collect();
+        assert_eq!(names(&target_preference(&pi)), vec![T_PNG, T_UTF8]);
+        // 只有文字
+        let t1: Vec<String> = [T_STRING, T_UTF8].iter().map(|s| s.to_string()).collect();
+        assert_eq!(names(&target_preference(&t1)), vec![T_UTF8], "UTF8 先于 STRING");
+        let t2: Vec<String> = [T_TEXT, T_STRING].iter().map(|s| s.to_string()).collect();
+        assert_eq!(names(&target_preference(&t2)), vec![T_STRING], "STRING 先于 TEXT");
+        // 无关原子 / 空表 → 空序(无可请求)
+        assert!(target_preference(&["TIMESTAMP".to_string()]).is_empty());
+        assert!(target_preference(&[]).is_empty());
+    }
+
+    /// gnome-copied-files copy 门(brief Step 1):copy 收、cut 拒收、
+    /// 未知动作拒收、缺失动作拒收;URI 表剥空行。
+    #[test]
+    fn copied_files_copy_only_gate() {
+        assert_eq!(
+            parse_copied_files("copy\nfile:///home/x/a.txt\nfile:///home/x/b.txt\n"),
+            Some(vec![
+                "file:///home/x/a.txt".to_string(),
+                "file:///home/x/b.txt".to_string()
+            ]),
+            "copy 门放行,双 URI 按行"
+        );
+        // cut 拒收(移动语义不入超级剪切板)
+        assert_eq!(
+            parse_copied_files("cut\nfile:///home/x/a.txt\n"),
+            None,
+            "cut 必拒收"
+        );
+        // 未知动作 / 空输入 / 有 URI 无动作行
+        assert_eq!(parse_copied_files("link\nfile:///a"), None, "未知动作拒收");
+        assert_eq!(parse_copied_files(""), None, "空输入拒收");
+        assert_eq!(parse_copied_files("file:///no-action"), None, "无动作行拒收");
+        // copy 无 URI 行 = 空表(合法形态,调用方剔空不捕获)
+        assert_eq!(parse_copied_files("copy\n"), Some(Vec::new()));
+        assert_eq!(parse_copied_files("copy"), Some(Vec::new()));
+        // CRLF 兼容(有些写方带 \r)
+        assert_eq!(
+            parse_copied_files("copy\r\nfile:///a\r\n"),
+            Some(vec!["file:///a".to_string()]),
+            "\\r 剥除"
+        );
+    }
+
+    /// text/uri-list 解析:注释行/空行跳过、多 URI 保序、非 file scheme
+    /// 与异机 host 跳过、百分号解码还原路径。
+    #[test]
+    fn uri_list_parse_and_filter() {
+        let body = "# comment line\n\
+                    file:///home/u/%E6%8A%A5%E5%91%8A.txt\n\
+                    \n\
+                    file://localhost/tmp/plain%20name.png\r\n\
+                    file://evil-host/remote.txt\n\
+                    http://example.com/x\n\
+                    file:///tmp/end.bin\n";
+        assert_eq!(
+            uri_list_paths(body),
+            vec![
+                PathBuf::from("/home/u/报告.txt"),
+                PathBuf::from("/tmp/plain name.png"),
+                PathBuf::from("/tmp/end.bin"),
+            ],
+            "注释/空行/异机/异 scheme 全滤,UTF-8 与空格解码还原"
+        );
+        // 空输入 → 空表
+        assert!(uri_list_paths("").is_empty());
+        assert!(uri_list_paths("#only comment\n").is_empty());
+        // file://host 无路径段 → 跳过
+        assert!(uri_list_paths("file://host\n").is_empty());
+    }
+
+    /// file_uri_to_path:host 面(空 = 本机,localhost = 本机,其余拒);
+    /// 无路径 = None;非法 `%` 序列原样保留。
+    #[test]
+    fn file_uri_host_gate() {
+        assert_eq!(
+            file_uri_to_path("file:///abs/x.txt"),
+            Some(PathBuf::from("/abs/x.txt")),
+            "空 host = 本机"
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/abs/y"),
+            Some(PathBuf::from("/abs/y")),
+            "localhost = 本机"
+        );
+        assert_eq!(file_uri_to_path("file://other/abs/z"), None, "异机 host 拒");
+        assert_eq!(file_uri_to_path("file://host"), None, "无路径段拒");
+        assert_eq!(file_uri_to_path("http://x/a"), None, "非 file scheme 拒");
+        assert_eq!(file_uri_to_path(""), None);
+        // 非法 % 序列原样保留(防御面,不 panic 不吞字符)
+        assert_eq!(
+            file_uri_to_path("file:///a%zz.txt"),
+            Some(PathBuf::from("/a%zz.txt")),
+            "非法 % 序原样"
+        );
+        // 截尾 %(% 在末尾)
+        assert_eq!(
+            file_uri_to_path("file:///a%"),
+            Some(PathBuf::from("/a%")),
+            "截尾 % 原样"
+        );
+    }
+
+    /// 百分号编解码往返:空格/中文/特殊字符经编码→解码还原;unreserved
+    /// 与 `/` 直过不编码;逐字节编码面(UTF-8 多字节逐字节 %XX)。
+    #[test]
+    fn percent_roundtrip() {
+        for p in [
+            "/tmp/plain.txt",
+            "/tmp/has space/文 件 名.png",
+            "/tmp/tail~dash-underscore.dot",
+            "/日本語/ディレクトリ/报 告.pdf",
+        ] {
+            let uri = path_to_file_uri(Path::new(p));
+            assert!(uri.starts_with("file://"), "URI 前缀: {uri}");
+            let back = file_uri_to_path(&uri).expect("自产 URI 必可解");
+            assert_eq!(back.to_string_lossy(), p, "往返还原: {uri}");
+        }
+        // 编码面:空格必为 %20,中文按 UTF-8 字节 %XX
+        let uri = path_to_file_uri(Path::new("/a b/c.txt"));
+        assert_eq!(uri, "file:///a%20b/c.txt", "空格编码为 %20");
+        let uri = path_to_file_uri(Path::new("/文.txt"));
+        assert_eq!(uri, "file:///%E6%96%87.txt", "中文按 UTF-8 字节编码");
+        // 解码直通面
+        assert_eq!(percent_decode("abc123-._~/"), "abc123-._~/", "unreserved 直过");
+        assert_eq!(percent_decode("100%"), "100%", "孤 % 保留");
+        assert_eq!(percent_decode("%e6%96%87"), "文", "小写 hex 亦解");
+    }
+
+    /// 写回载荷 serve 面:文字三原子同字节、image/png 精确、文件双原子
+    /// (uri-list 换行表 + gnome-copied-files 恒 copy 前缀)、未知原子
+    /// None(paste 端 MULTIPLE/时间戳类探测不悬挂)。
+    #[test]
+    fn payload_serve_matrix() {
+        // 文字
+        let t = ClipPayload::Text("回声 text".into());
+        assert_eq!(
+            t.serveable_targets(),
+            &[T_UTF8, T_STRING, T_TEXT],
+            "文字声明三原子"
+        );
+        for tgt in [T_UTF8, T_STRING, T_TEXT] {
+            assert_eq!(
+                t.data_for_target(tgt).as_deref(),
+                Some("回声 text".as_bytes()),
+                "{tgt} 同携 UTF-8 字节"
+            );
+        }
+        assert_eq!(t.data_for_target("MULTIPLE"), None, "未知原子拒");
+        assert_eq!(t.data_for_target("TIMESTAMP"), None);
+        // 位图
+        let png = b"\x89PNG\r\n\x1a\nfake".to_vec();
+        let p = ClipPayload::Png(png.clone());
+        assert_eq!(p.serveable_targets(), &[T_PNG]);
+        assert_eq!(p.data_for_target(T_PNG).as_deref(), Some(png.as_slice()));
+        assert_eq!(p.data_for_target(T_UTF8), None, "位图不应答文字原子");
+        // 文件(payload 契约:URI 恒为**已编码** file:// 串——生产面
+        // clipx11 三臂都经 path_to_file_uri 编码后入 payload,装配面只
+        // 拼字节不再编码;编码面由 percent_roundtrip 单测覆盖)
+        let f = ClipPayload::Files(vec![
+            "file:///a%20b.txt".into(),
+            "file:///%E6%96%87.txt".into(),
+        ]);
+        assert_eq!(f.serveable_targets(), &[T_URI_LIST, T_COPIED_FILES]);
+        assert_eq!(
+            f.data_for_target(T_URI_LIST).as_deref(),
+            Some("file:///a%20b.txt\nfile:///%E6%96%87.txt\n".as_bytes()),
+            "uri-list = 换行分隔 + 收尾换行"
+        );
+        assert_eq!(
+            f.data_for_target(T_COPIED_FILES).as_deref(),
+            Some("copy\nfile:///a%20b.txt\nfile:///%E6%96%87.txt\n".as_bytes()),
+            "gnome 面 = copy 动作行 + 换行表(写回恒 copy)"
+        );
+        assert_eq!(f.data_for_target(T_UTF8), None);
+    }
+}

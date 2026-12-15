@@ -98,29 +98,30 @@ const INSTALL_DRAIN: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const INSTALL_DRAIN_POLL: Duration = Duration::from_millis(250);
 
+/// 清单平台键/URL 段的判定核(纯函数可测面;platform_key/url_segment
+/// 以编译期 cfg! 注入委托)。T8 顺手修 ③:原三平台分支仅 linux 臂在 CI
+/// 可达,macos/win 臂零测试覆盖——纯核注入后三臂跨平台全测。
+fn platform_pair_for(is_windows: bool, is_macos: bool) -> (&'static str, &'static str) {
+    if is_windows {
+        ("windows-x86_64", "win")
+    } else if is_macos {
+        ("macos-aarch64", "macos")
+    } else {
+        ("linux-x86_64", "linux")
+    }
+}
+
 /// 清单平台键(core::update 清单的键形态;编译目标三选一,spec §8):
 /// Windows=`windows-x86_64`、Linux=`linux-x86_64`、macOS=`macos-aarch64`。
 pub fn platform_key() -> &'static str {
-    if cfg!(windows) {
-        "windows-x86_64"
-    } else if cfg!(target_os = "macos") {
-        "macos-aarch64"
-    } else {
-        "linux-x86_64"
-    }
+    platform_pair_for(cfg!(windows), cfg!(target_os = "macos")).0
 }
 
 /// 清单 URL 段(更新源目录名;钉扎/定时检查 URL 与下载页锚点共用):
 /// Windows=`win`(既有布局兼容)、Linux=`linux`、macOS=`macos`
 /// (spec §8:VPS 增 `/dl/synshu/{linux,macos}/<ver>/`)。
 fn url_segment() -> &'static str {
-    if cfg!(windows) {
-        "win"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    }
+    platform_pair_for(cfg!(windows), cfg!(target_os = "macos")).1
 }
 
 /// 下载页锚点(B 档 UI 单一消费面,前端零嗅探):`https://www.mtdss.top/
@@ -965,6 +966,31 @@ pub(crate) fn consume_boot_markers(home: &Path, current: &str) {
             tracing::warn!(%e, "清除 restart-ui 标记失败");
         }
         crate::uilaunch::open_main_window();
+    }
+}
+
+/// 平台键/URL 段/下载页锚点三平台分支单测(T8 顺手修 ③:纯核注入面,
+/// macos/win 臂跨平台可达——原三臂仅 host 臂可达;host 委托面与矩阵行
+/// 一致性、锚点拼接一并钉死)。跨平台编译(不随 windows 门)。
+#[cfg(test)]
+mod platform_tests {
+    use super::{download_page, platform_key, platform_pair_for, url_segment};
+
+    #[test]
+    fn platform_pair_matrix_and_host_delegate() {
+        // 三平台矩阵(spec §8 键面;win 段 = 既有布局兼容)
+        assert_eq!(platform_pair_for(true, false), ("windows-x86_64", "win"));
+        assert_eq!(platform_pair_for(false, true), ("macos-aarch64", "macos"));
+        assert_eq!(platform_pair_for(false, false), ("linux-x86_64", "linux"));
+        // host 委托面:platform_key/url_segment 与矩阵行恒等(cfg! 注入)
+        let (key, seg) = platform_pair_for(cfg!(windows), cfg!(target_os = "macos"));
+        assert_eq!(platform_key(), key, "host 平台键与矩阵行一致");
+        assert_eq!(url_segment(), seg, "host URL 段与矩阵行一致");
+        assert_eq!(
+            download_page(),
+            format!("https://www.mtdss.top/dl/#{seg}"),
+            "下载页锚点 = dl/#<段>"
+        );
     }
 }
 

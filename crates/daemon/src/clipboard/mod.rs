@@ -61,6 +61,28 @@ pub(crate) mod echo;
 /// 不可达,clipboard 本身私有)。Windows 零编译面。
 #[cfg(target_os = "linux")]
 pub mod clipfuse;
+/// X11 剪贴板系统层(V4-3 T8,仅 Linux):专属连接线程——XFixes
+/// SelectionNotify 捕获(去抖 + 自写回声)+ TARGETS 偏好读取(files →
+/// image → text)+ SelectionRequest 写回应答(set_selection_owner 持有
+/// 直到被取代)+ XGrabKey Alt+Shift+V 热键;headless(无 DISPLAY/连接
+/// 失败)降级 warn + disabled,daemon 主链不阻不断。消费面 = lib.rs
+/// 启动门(托盘同门)与门内 e2e(tests/clipx11_xvfb.rs)。
+#[cfg(target_os = "linux")]
+pub(crate) mod clipx11;
+/// X11 域纯解析(V4-3 T8;三平台共用):gnome-copied-files copy-only
+/// 门、text/uri-list 往返、TARGETS 偏好序(files → image → text,与
+/// Windows 三序同构)与写回 serve 面的 target→字节装配。Linux clipx11
+/// 本波消费,T10 macOS 层同源复用;内联单测跨平台跑(不 cfg 门)。
+/// 非 Linux 构建暂无消费者,挂豁免门(T10 落地即摘)。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod clip_parse;
+/// 自写回声表纯模块(V4-3 T8,自 clipwin 16 深语义抽出):剪切板平台层
+/// 「写系统剪切板 → 系统回声事件 → 不得再捕获」的有界记账面。Windows
+/// clipwin(u32 seq 键)与 Linux clipx11(String 条目 id 键)共用,T10
+/// macOS 同源复用;内联单测跨平台跑。macOS 构建暂无消费者,挂豁免门
+/// (T10 落地即摘)。
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) mod echo_local;
 
 // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
 // 与存储常量(DibBlob 终审修:位图 DIB blob 引用面,store/capture/serve

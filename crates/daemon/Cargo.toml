@@ -144,6 +144,11 @@ gtk = "0.18"
 # 不进依赖图(cargo tree --target 可验证)。
 fuser = "0.15"
 libc = "0.2"
+# X11 剪贴板系统层(V4-3 T8):纯 Rust X11 客户端(XFixes SelectionNotify
+# 捕获/SelectionRequest 写回应答/XGrabKey 热键;0.14 起扩展按特性可选,
+# 本层只需 xfixes——零 C 依赖,不依赖 libxcb)。headless(无 DISPLAY)在
+# 连接期降级,不进依赖图者 = Windows/macOS(cargo tree --target 可验证)。
+x11rb = { version = "0.14", features = ["xfixes"] }
 
 # macOS 托盘宿主(V4-3 T3;T0 模式):主线程 NSApp runloop 的手驱泵
 # (NSRunLoop runMode:beforeDate 截短 + AppKit Accessory 政策;托盘本体
@@ -163,6 +168,12 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 # 托盘/自启测试直读 HKCU Run 键(集成测试是独立 crate,须自带 dev-dep)
 [target.'cfg(windows)'.dev-dependencies]
 winreg.workspace = true
+
+# X11 剪切板门内 e2e(tests/clipx11_xvfb.rs):第二 x11rb 连接扮「其他
+# 应用」set_selection_owner 模拟复制/读回写回面。集成测试是独立 crate
+# 须自带 dev-dep;与主依赖同版同源(cargo 归一),仅 Linux 门。
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.14", features = ["xfixes"] }
 
 # 接收完成系统通知(Task 5):headless/无总线失败仅 warn(notify.rs)。
 # android/ios 剔除(设计 §4.1 桌面专属模块 cfg 门;P5 iOS 门禁收敛):

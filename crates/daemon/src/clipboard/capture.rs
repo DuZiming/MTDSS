@@ -46,6 +46,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tokio::runtime::Handle;
+
 use super::{
     files_entry_id, text_entry_id, ClipEntry, ClipFile, DibBlob, ThumbRef,
     FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES, THUMB_WIDTH, THUMBS_PER_ENTRY,
@@ -289,6 +291,80 @@ pub(crate) async fn remote_thumbs(
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 捕获提交管线(V4-3 T8 起 clipwin/clipx11 两平台层共用;T10 mac 层同缝)
+// ---------------------------------------------------------------------------
+
+/// 捕获提交(平台层读系统剪切板产得条目后的共享尾段;clipwin
+/// `capture_and_notify` 原语义抽出):跨端回声抑制(远端应用 3s 窗内同
+/// id = 远端桌面工具转写,跳过 upsert 入库不翻归属)→ store.upsert(hash
+/// 去重/max-wins)→ 本地捕获记账(R4b 双向抑制)→ 变更才通知四连。
+/// 返回条目 id(抑制面亦回 id 供调试,不计变更通知)。macOS 构建暂无
+/// 消费面(T10 层落地即摘门)。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn capture_commit(
+    state: &Arc<DaemonState>,
+    rt: &Handle,
+    entry: ClipEntry,
+) -> Option<String> {
+    let store = state.clipboard();
+    // 跨端回声抑制(R4,用户钦定 3s)
+    if state.clipboard_echo().is_remote_echo(&entry.id) {
+        tracing::debug!(id = %entry.id, "捕获与远端应用同窗同 id,按同步回声跳过(归属不翻)");
+        return Some(entry.id);
+    }
+    let changed = store.upsert(&entry);
+    // 本地捕获记账(R4b 归属双向抑制:应用侧采纳的原料)
+    state
+        .clipboard_echo()
+        .note_local_captured(std::slice::from_ref(&entry.id));
+    if changed {
+        notify_changed(rt, state, &entry.id);
+    }
+    Some(entry.id)
+}
+
+/// 变更通知四连(api::clip_notify_changed 同形:note_dirty →
+/// broadcast_mutation → emit_changed → autosync 入账)在 **daemon 运行
+/// 时**上排程——平台泵线程无 tokio 上下文,broadcast_mutation 内部
+/// tokio::spawn 会 panic,必须经 Handle::spawn 投回。upsert 已在泵线程
+/// 同步完成,排程任务只做通知面;来源标 `LocalCapture`(autosync 豁免
+/// 臂:内容刚从系统剪切板读出,自动同步不回写,只入账 newest)。daemon
+/// 收尾瞬窗内运行时已拆台时 spawn 会 panic,catch_unwind 吞掉留痕(不让
+/// 泵线程带 panic 溅 stderr;变更已落 store,丢的只是一次通知)。macOS
+/// 构建暂无消费面(T10 层落地即摘门)。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn notify_changed(rt: &Handle, state: &Arc<DaemonState>, id: &str) {
+    let st = Arc::clone(state);
+    let id = id.to_string();
+    let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.spawn(async move {
+            let ids = [id];
+            crate::clipboard::sync::note_dirty(&st, &ids);
+            crate::clipboard::sync::broadcast_mutation(&st);
+            crate::clipboard::cmd::emit_changed(&st, &ids);
+            crate::clipboard::autosync::note_store_change(
+                &st,
+                crate::clipboard::autosync::ClipChangeOrigin::LocalCapture,
+                &ids,
+            );
+        });
+    }));
+    if scheduled.is_err() {
+        tracing::debug!("剪切板变更通知排程失败(运行时已收口)");
+    }
+}
+
+/// 本机时钟(Unix 毫秒;时钟回拨退 0。api::clipboard_now_ms 同款口径,
+/// 平台泵层共用的小工具)。macOS 构建暂无消费面(T10 层落地即摘门)。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// 图片类路径挑选(扩展名表;输入序前 [`THUMBS_PER_ENTRY`] 张)。

@@ -761,6 +761,21 @@ impl Daemon {
                     tracing::warn!(error = format!("{err:#}"), "托盘启动失败,以无托盘模式继续");
                 }
             }
+            // X11 剪贴板系统层(V4-3 T8;仅 Linux):与托盘同门(opts.tray)。
+            // 恰一次领取 clip_cmd 接收端(单槽;false = 已领走)并起专属
+            // X11 连接线程(XFixes SelectionNotify 捕获 + TARGETS 偏好读取
+            // + SelectionRequest 写回应答 + XGrabKey 热键)。headless(无
+            // DISPLAY/连接失败)在线程内 warn + disabled,daemon 主链不阻
+            // 不断。不设无条件:测试 daemon(e2e opts 恒 tray:false)不得
+            // 起 X 连接/抢热键/**真写系统剪贴板**(仓库纪律是测试零机器
+            // 副作用,clipwin 同款;门内 e2e clipx11_xvfb.rs 自带 env 门并
+            // 经 doc(hidden) 缝显式起)。--no-tray 即 headless 形态,交互
+            // 面(托盘/热键/捕获)一并缺席,api 七臂命令缓冲/满弃无害空转
+            // (T7 cmd 注)。macOS 面归 T10。
+            #[cfg(target_os = "linux")]
+            if !crate::clipboard::clipx11::start(state.clone()) {
+                tracing::debug!("clipx11 接收端已被领走,跳过重复启动");
+            }
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = quit_tx;
@@ -1151,6 +1166,27 @@ impl Daemon {
     #[doc(hidden)]
     pub fn clipboard_set_old_peer_fault(&self, on: bool) {
         self.state.set_clipboard_old_peer_fault(on);
+    }
+
+    /// X11 剪切板层启动直驱缝(V4-3 T8 门内 e2e,仅 Linux):生产启动门
+    /// 在 start_inner 的 opts.tray 块(e2e daemon 恒 tray:false 不会触碰
+    /// ),本缝供 clipx11_xvfb e2e 在 xvfb 环境显式起线程(恰一次领取命
+    /// 令接收端,false = 已领走)。不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clipx11_start_for_test(&self) -> bool {
+        crate::clipboard::clipx11::start(Arc::clone(&self.state))
+    }
+
+    /// 剪切板写回命令直驱缝(V4-3 T8 门内 e2e,仅 Linux):SetText 写系
+    /// 统剪切板(生产面 = clipboard.copy / autosync 引擎同缝;ClipCmd 是
+    /// pub(crate) 不跨 crate,故立本缝)。回声面/SelectionRequest 应答面
+    /// 的断言驱动端。不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clipboard_write_text_for_test(&self, text: &str) {
+        self.state
+            .clip_cmd_send(crate::clipboard::ClipCmd::SetText(text.to_string()));
     }
 
     /// FUSE 按需挂载直驱缝(V4-3 T7 门内 e2e,仅 Linux):文件元组

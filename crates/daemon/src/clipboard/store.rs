@@ -244,6 +244,10 @@ impl ClipboardStore {
                     &e.thumbs,
                     e.image_dib.as_ref().and_then(DibBlob::file),
                 );
+                // FUSE 挂载即刻摘除(V4-3 T8 接线;墓碑胜摘除 = evict 挂点,
+                // 同 rotate 臂语义)
+                #[cfg(target_os = "linux")]
+                super::clipfuse::evict(&e.id);
                 changed = true;
             }
         }
@@ -400,6 +404,12 @@ impl ClipboardStore {
         for (id, thumbs, dib) in &before {
             if !survivors.contains(id.as_str()) {
                 purge_artifacts(&self.home, id, thumbs, dib.as_ref());
+                // FUSE 挂载即刻摘除(V4-3 T8 接线;spec §6.4「条目轮出/
+                // 墓碑 evict 即刻摘除」——轮出条目的挂载路径此后 ENOENT,
+                // 文件管理器粘贴诚实报缺而非读到陈旧流)。幂等,未挂载
+                // 条目 no-op false。
+                #[cfg(target_os = "linux")]
+                super::clipfuse::evict(id);
                 purged += 1;
             }
         }

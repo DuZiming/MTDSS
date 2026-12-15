@@ -1,15 +1,20 @@
-#![cfg(unix)]
+#![cfg(not(any(target_os = "android", target_os = "ios")))]
 //! daemon 更新 B 档 e2e(V4-3 T5,spec §8):unix check-only 三平台公共核
 //! ——同一 manifest 拉取 + ed25519 验签 + 版本比对 + 状态 JSON;无下载/
 //! 无安装/无标记。Windows 侧既有安装链(update_e2e.rs,`#![cfg(windows)]`)
 //! 不在本文件——两文件合起来 = B 档全语义。
 //!
+//! 文件门(V4-3 T8 顺手修 ②):原 `#![cfg(unix)]` 收窄为
+//! `not(any(android, ios))`——与 update 模块本体的编译门对齐(mobile
+//! 剔除面);桌面三平台全编译,平台面(host 键/URL 段/下载页锚点)全部
+//! host 自适应(PLATFORM/SEGMENT 按 cfg! 派生),仅场景④(check-only
+//! apply 拒绝语义)保持 `#[cfg(not(windows))]`——Windows 安装链归
+//! update_e2e.rs,本文件不重复覆盖。
+//!
 //! 全部场景经显式注入的 `UpdateConfig`(base_url = 本地 axum 测试服,
 //! pubkey = 测试生成钥)驱动真 daemon,**零 env 依赖、零真实端点接触**
 //! (沿 update_e2e.rs 同款手法)。测试服路由:`/manifest.json`(force
-//! 检查)、`/linux/{ver}/manifest.json`(钉扎;本文件恒编译于 linux 桌面
-//! host——CI test job ubuntu / WSL 门,macOS 只进 host check 不跑测试,
-//! 段名可直接钉 linux)。
+//! 检查)、`/{段}/{ver}/manifest.json`(钉扎;段 = host 派生,见 SEGMENT)。
 //!
 //! 场景矩阵(brief Step 1 三分支 + URL 段接线 + apply 拒绝):
 //! ① 指新版本 → force check 返回 available(latest/download_page 锚点
@@ -19,8 +24,9 @@
 //!    brief 概述「404→失败态」按 spec 与实现语义落 idle,见任务报告);
 //! ③ 篡改签名(换钥签)→ check Err、state=failed、latest 保持 null
 //!    (不误报成有新版)、零下载残留;
-//! ④ apply 一律 Err(词面含「请到下载页手动更新」;check-only 无安装面);
-//! ⑤ URL 段接线:非 force(定时自动检查)拉 `/linux/{current}/
+//! ④ apply 一律 Err(词面含「请到下载页手动更新」;check-only 无安装面;
+//!    unix 桌面臂,Windows 不编译——见文件门注);
+//! ⑤ URL 段接线:非 force(定时自动检查)拉 `/{段}/{current}/
 //!    manifest.json`(启动即首查的路由命中计数钉死段名)。
 
 use axum::extract::{Path, State};
@@ -29,7 +35,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
 use mtdss_core::update::{asset_sha256_hex, sign_manifest, PlatformAsset, UpdateManifest};
-use mtdss_daemon::update::UpdateConfig;
+use mtdss_daemon::update::{platform_key, UpdateConfig};
 use mtdss_daemon::{Daemon, DaemonOpts};
 use mtdss_ipc::{IpcClient, RpcError};
 use serde_json::{json, Value};
@@ -40,10 +46,22 @@ use std::time::Duration;
 
 /// 常规 RPC 调用上界(IpcClient::call 无内建超时)。
 const CALL: Duration = Duration::from_secs(15);
-/// 清单平台键(spec §8:unix 桌面 = linux-x86_64;本文件恒 linux host)。
-const PLATFORM: &str = "linux-x86_64";
-/// URL 段常量(spec §8:linux;见文件头编译单元注)。
-const SEGMENT: &str = "linux";
+
+/// 清单平台键(host 派生,T8 ② 门拓宽的自适应面:daemon 以 platform_key
+/// 查资产,测试服清单须携同键——直读同一函数保证逐字一致)。
+fn platform() -> &'static str {
+    platform_key()
+}
+
+/// URL 段(host 派生;与 update.rs url_segment 的 cfg! 分支同源同值——
+/// 该函数私有,此处按编译目标复刻,platform_pair 矩阵单测钉死一致性)。
+const SEGMENT: &str = if cfg!(windows) {
+    "win"
+} else if cfg!(target_os = "macos") {
+    "macos"
+} else {
+    "linux"
+};
 
 // ---------- 测试更新服务器(全内存,无文件系统) ----------
 
@@ -88,13 +106,13 @@ async fn serve_pinned(State(st): State<Arc<ServerState>>, Path(ver): Path<String
 
 // ---------- 装配助手 ----------
 
-/// 签好名的清单 JSON(platform = linux-x86_64;unix 无下载,资产字节
-/// 仅作占位,URL 不会被触达)。
+/// 签好名的清单 JSON(platform = host 键;无下载面,资产字节仅作占位,
+/// URL 不会被触达)。
 fn signed_manifest(sk: &SigningKey, ver: &str, addr: SocketAddr) -> Value {
-    let bytes = b"placeholder asset bytes (never downloaded on unix)";
+    let bytes = b"placeholder asset bytes (never downloaded on check-only)";
     let mut platforms = std::collections::BTreeMap::new();
     platforms.insert(
-        PLATFORM.to_string(),
+        platform().to_string(),
         PlatformAsset {
             url: format!("http://{addr}/asset/{ver}"),
             sha256: asset_sha256_hex(bytes),
@@ -195,8 +213,12 @@ async fn check_newer_version_returns_available_with_anchor_and_url() {
         assert!(r["notes"].is_string(), "{r}");
         assert!(r["progress"].is_null(), "{r}");
         // 平台锚点(B 档 UI 单一消费面:daemon 推导,前端零嗅探)
-        assert_eq!(r["download_page"], "https://www.mtdss.top/dl/#linux", "{r}");
-        // 平台资产 URL(available 清单缓存在场即有值;unix 跳转/展示面)
+        assert_eq!(
+            r["download_page"],
+            json!(format!("https://www.mtdss.top/dl/#{SEGMENT}")),
+            "{r}"
+        );
+        // 平台资产 URL(available 清单缓存在场即有值;check-only 跳转/展示面)
         assert_eq!(
             r["url"],
             format!("http://{addr}/asset/1.0.1"),
@@ -206,7 +228,11 @@ async fn check_newer_version_returns_available_with_anchor_and_url() {
         // update.state 同形(快照与事件单一形态;download_page 恒在)
         let st = update_state(&rig.client).await;
         assert_eq!(st["state"], "available", "{st}");
-        assert_eq!(st["download_page"], "https://www.mtdss.top/dl/#linux", "{st}");
+        assert_eq!(
+            st["download_page"],
+            json!(format!("https://www.mtdss.top/dl/#{SEGMENT}")),
+            "{st}"
+        );
         assert_eq!(st["url"], format!("http://{addr}/asset/1.0.1"), "{st}");
 
         rig.daemon.shutdown().await.unwrap();
@@ -255,10 +281,10 @@ async fn tampered_signature_fails_check_without_false_positive() {
         );
         // 不误报:failed 态 latest 必须 null(未验签清单不得呈现为新版)
         assert!(st["latest"].is_null(), "篡改清单不得误报有新版: {st}");
-        // 零下载(B 档无下载面):downloads 目录不得被创建
+        // 零下载(check-only 无下载面;下载目录只在安装链创建):
         assert!(
             !rig._home.path().join("downloads").exists(),
-            "unix check-only 不得有下载面"
+            "check-only 不得有下载面"
         );
 
         rig.daemon.shutdown().await.unwrap();
@@ -267,7 +293,10 @@ async fn tampered_signature_fails_check_without_false_positive() {
 }
 
 // ---------- 场景④:apply 一律 Err — 词面含「请到下载页手动更新」 ----------
+// (check-only 桌面臂语义;Windows 安装链归 update_e2e.rs,本场景在
+// Windows 不编译——见文件头门注)
 
+#[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_is_rejected_with_download_page_hint() {
     let run = tokio::time::timeout(Duration::from_secs(60), async {
@@ -308,7 +337,7 @@ async fn apply_is_rejected_with_download_page_hint() {
     run.await.expect("scenario 4 exceeded 60s");
 }
 
-// ---------- 场景⑤:URL 段接线 — 定时自动检查拉 /linux/{current}/… ----------
+// ---------- 场景⑤:URL 段接线 — 定时自动检查拉 /{段}/{current}/… ----------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_check_pulls_platform_segment_url() {
@@ -325,7 +354,7 @@ async fn auto_check_pulls_platform_segment_url() {
         let rig = rig_with(cfg_for(addr, Some(sk.verifying_key()))).await;
 
         // 启动即首查(tick 首拍):轮询钉扎路由命中——命中即证明非 force
-        // 检查拼的是 /linux/{current}/manifest.json(段名接线钉死)。
+        // 检查拼的是 /{SEGMENT}/{current}/manifest.json(段名接线钉死)。
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             let hits = *srv.pinned_hits.lock().unwrap().get("1.0.0").unwrap_or(&0);
@@ -334,7 +363,7 @@ async fn auto_check_pulls_platform_segment_url() {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "定时检查必须命中 /linux/1.0.0/manifest.json(段名接线)"
+                "定时检查必须命中 /{SEGMENT}/1.0.0/manifest.json(段名接线)"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

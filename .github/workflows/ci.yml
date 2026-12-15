@@ -32,13 +32,20 @@ jobs:
       # V4-3 T3:daemon 托盘 unix 装配(Linux SNI 经 tray-icon→gtk-sys,
       # 构建期 pkg-config 探针需 gtk3 dev 头文件;运行时 libayatana 仍是
       # dlopen,不链接——见 crates/daemon/Cargo.toml 桌面托盘段注)。
-      - name: Install Linux system deps (gtk3 dev for daemon tray)
+      # V4-3 T8:xvfb(门内 X11 剪切板 e2e clipx11_xvfb 的真 X 事件流;
+      # 测试自带 env+DISPLAY 门,缺席即跳)。
+      - name: Install Linux system deps (gtk3 dev for daemon tray, xvfb for X11 clip e2e)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev
+          sudo apt-get install -y libgtk-3-dev xvfb
 
       - run: cargo test --workspace
+      # X11 剪切板 e2e(V4-3 T8):门内(env+DISPLAY)真 X 事件流,与全量
+      # 分步跑(同一 target 增量,近零成本);捕获/写回/回声三断言在门内。
+      - run: xvfb-run -a cargo test -p mtdss-daemon --test clipx11_xvfb
+        env:
+          MTDSS_X11_TESTS: "1"
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # netns NAT 矩阵(Linux 专属,需 root);矩阵 14 例(6 纯锥 ×1 +
