@@ -15,7 +15,10 @@
 //!
 //! **R1 摘除注**:`CaptureNow` 变体(手动导入 = 读现行系统剪切板入条)
 //! 随 clipboard.import RPC 臂一并退役(R1 §4.2 裁定:OFF 模式导入钮
-//! 摘除;捕获面只剩 WM_CLIPBOARDUPDATE 自动捕获一臂)。
+//! 摘除;捕获面只剩 WM_CLIPBOARDUPDATE 自动捕获一臂)。V4-3 T9 起手动
+//! 导入面回归为 `clipboard.capture_now` RPC(仅 Linux Wayland 降级形态
+//! ):不走本命令缝——读半程是活动层同步读(clipwayland 模块直驱),
+//! 不经 clipwin/clipx11 泵,故无命令变体。
 
 use mtdss_ipc::EventFrame;
 use std::sync::Arc;

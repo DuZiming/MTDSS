@@ -761,20 +761,22 @@ impl Daemon {
                     tracing::warn!(error = format!("{err:#}"), "托盘启动失败,以无托盘模式继续");
                 }
             }
-            // X11 剪贴板系统层(V4-3 T8;仅 Linux):与托盘同门(opts.tray)。
-            // 恰一次领取 clip_cmd 接收端(单槽;false = 已领走)并起专属
-            // X11 连接线程(XFixes SelectionNotify 捕获 + TARGETS 偏好读取
-            // + SelectionRequest 写回应答 + XGrabKey 热键)。headless(无
-            // DISPLAY/连接失败)在线程内 warn + disabled,daemon 主链不阻
-            // 不断。不设无条件:测试 daemon(e2e opts 恒 tray:false)不得
-            // 起 X 连接/抢热键/**真写系统剪贴板**(仓库纪律是测试零机器
-            // 副作用,clipwin 同款;门内 e2e clipx11_xvfb.rs 自带 env 门并
+            // 剪切板系统层装配(V4-3 T9 三层策略择一;仅 Linux):与托盘
+            // 同门(opts.tray)。装配序 = X11 会话优先判断(无 WAYLAND_
+            // DISPLAY → clipx11 直起,T8 既有);Wayland 会话探测
+            // data-control + X 可连性 → clipwayland::decide_strategy 三层
+            // 择一:DataControl 层(wl-clipboard-rs 捕获/写回)/ Xwayland
+            // 桥(clipx11 整体复用)/ Manual(自动捕获降级手动导入,不领
+            // 命令槽)。恰一次领取 clip_cmd 接收端(单槽;false = 已领走
+            // 跳过重复启动);裁定记活动层表,capture_now/capture_get mode
+            // 消费。测试 daemon(e2e opts 恒 tray:false)不起任何层(零
+            // 机器副作用纪律不变;门内 e2e clipx11_xvfb.rs 自带 env 门并
             // 经 doc(hidden) 缝显式起)。--no-tray 即 headless 形态,交互
-            // 面(托盘/热键/捕获)一并缺席,api 七臂命令缓冲/满弃无害空转
+            // 面(托盘/热键/捕获)一并缺席,api 命令缓冲/满弃无害空转
             // (T7 cmd 注)。macOS 面归 T10。
             #[cfg(target_os = "linux")]
-            if !crate::clipboard::clipx11::start(state.clone()) {
-                tracing::debug!("clipx11 接收端已被领走,跳过重复启动");
+            if !crate::clipboard::clipwayland::assemble_and_start(state.clone()) {
+                tracing::debug!("剪切板层接收端已被领走,跳过重复启动");
             }
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -1171,11 +1173,26 @@ impl Daemon {
     /// X11 剪切板层启动直驱缝(V4-3 T8 门内 e2e,仅 Linux):生产启动门
     /// 在 start_inner 的 opts.tray 块(e2e daemon 恒 tray:false 不会触碰
     /// ),本缝供 clipx11_xvfb e2e 在 xvfb 环境显式起线程(恰一次领取命
-    /// 令接收端,false = 已领走)。不进 RPC 契约。
+    /// 令接收端,false = 已领走)。T9 起 start 内含活动层记账(X11),
+    /// capture_now 的读取分派随之落 X11 臂。不进 RPC 契约。
     #[doc(hidden)]
     #[cfg(target_os = "linux")]
     pub fn clipx11_start_for_test(&self) -> bool {
         crate::clipboard::clipx11::start(Arc::clone(&self.state))
+    }
+
+    /// 手动导入(capture_now)直驱缝(V4-3 T9 门内 e2e,仅 Linux):活动
+    /// 层同步读当前系统板 → 捕获纯核入板 → 变更四连。**阻塞读**(X11
+    /// 往返/wl 连接),调用方在异步上下文自担(测试面直接调用可接受);
+    /// 生产面 = api `clipboard.capture_now`(读半程经 spawn_blocking 隔
+    /// 离)。Err = 读失败/无可导入的明确词面。不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clip_capture_now_for_test(&self) -> Result<String, String> {
+        let snapshot = crate::clipboard::clipwayland::read_snapshot_via_active_layer()
+            .map_err(|e| format!("{e:#}"))?;
+        crate::clipboard::clipwayland::capture_commit_snapshot(&self.state, snapshot)
+            .map_err(|e| format!("{e:#}"))
     }
 
     /// 剪切板写回命令直驱缝(V4-3 T8 门内 e2e,仅 Linux):SetText 写系

@@ -96,6 +96,9 @@ use crate::state::DaemonState;
 const PUMP_INTERVAL: Duration = Duration::from_millis(50);
 /// 在途捕获读超时(属主中途死亡 SelectionNotify 不再来;去抖面兜底)。
 const PENDING_TIMEOUT: Duration = Duration::from_secs(3);
+/// 一次性同步读的事件等待窗(V4-3 T9 `read_snapshot_sync`;capture_now
+/// 是人手速动作,1.5s 收口足够——属主沉默/中途死亡面)。
+const ONESHOT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// GetProperty 单块请求长(32-bit 单位;64MiB 字节面,本域载荷一块足读)。
 const PROP_CHUNK: u32 = 0x0100_0000;
 /// 热键 keysym:ASCII 'v'(小写;Shift 修饰由 grab 面表达)。
@@ -117,8 +120,9 @@ fn display_available(display_env: Option<&str>) -> bool {
 
 /// PNG → DIB(捕获面;image 解码 → BMP 编码 → 剥 14 字节文件头——位图
 /// 条目模型 `image_dib` 恒 DIB,Windows CF_DIB 同域)。解不开 = None
-/// (落空前进偏好序,不造坏条目)。
-fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+/// (落空前进偏好序,不造坏条目)。V4-3 T9 起 pub(crate):DataControl
+/// 层(clipwayland)同缝复用。
+pub(crate) fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(png).ok()?;
     let mut bmp = Cursor::new(Vec::new());
     img.write_to(&mut bmp, image::ImageFormat::Bmp).ok()?;
@@ -127,8 +131,9 @@ fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
 
 /// DIB → PNG(写回归一;BM 头合成 → 解码 → PNG 编码——spec 写入语义
 /// 「图片=image/png(PNG 归一)」;合成面与 clipwin `build_image_entry`
-/// 的 BM 头同构)。解不开 = None(写回跳过,不覆写用户现行板)。
-fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+/// 的 BM 头同构)。解不开 = None(写回跳过,不覆写用户现行板)。T9 起
+/// pub(crate):DataControl 层写回(image/png)同缝复用。
+pub(crate) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     if dib.len() < 40 {
         return None;
     }
@@ -146,8 +151,9 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 
 /// 自挂载回声过滤(纯函数,单测直驱):路径全落 clipfuse 根下 = 自家写
 /// 回被剪贴板管理器转写/回读,整批不捕(条目本体在 store,转写物只指
-/// 回挂载);混合形态剔挂载路径继续(剔空 = None = 无可捕)。
-fn filter_fuse_echo(paths: Vec<PathBuf>, fuse_root: &Path) -> Option<Vec<PathBuf>> {
+/// 回挂载);混合形态剔挂载路径继续(剔空 = None = 无可捕)。T9 起
+/// pub(crate):DataControl 层捕获/手动导入面同缝复用。
+pub(crate) fn filter_fuse_echo(paths: Vec<PathBuf>, fuse_root: &Path) -> Option<Vec<PathBuf>> {
     if paths.is_empty() {
         return None;
     }
@@ -173,6 +179,10 @@ fn filter_fuse_echo(paths: Vec<PathBuf>, fuse_root: &Path) -> Option<Vec<PathBuf
 /// 已有层在场)。headless 在线程内降级(warn + disabled),启动面不探测
 /// X——不阻 daemon 主链。
 pub(crate) fn start(state: Arc<DaemonState>) -> bool {
+    // 活动层记账(V4-3 T9):X11 层在场(裸 X11 会话与 XwaylandBridge 桥
+    // 模式同层)——capture_now 的读取分派与 capture_get mode 字段原料。
+    // OnceLock 竞态失败 = 保首判(幂等面)。
+    crate::clipboard::clipwayland::set_active_layer(crate::clipboard::clipwayland::LayerKind::X11);
     // 单槽领取(T7 注):被领走 = 已有层在场,幂等让路
     let Some(rx) = state.clip_cmd_take() else {
         return false;
@@ -578,7 +588,7 @@ fn on_selection_reply(ctx: &mut ClipCtx, target: Atom, property: Atom) {
         advance_preference(ctx, pending);
         return;
     }
-    let data = match read_property(ctx, property) {
+    let data = match read_property(&ctx.conn, ctx.win, property) {
         Ok(d) => d,
         Err(err) => {
             tracing::warn!(error = %err, "属性读取失败,前进偏好序");
@@ -588,7 +598,7 @@ fn on_selection_reply(ctx: &mut ClipCtx, target: Atom, property: Atom) {
     };
     match &pending.phase {
         Phase::WaitTargets => {
-            let names = parse_atom_names(ctx, &data);
+            let names = parse_atom_names(&ctx.conn, &ctx.atoms, &data);
             let queue = cp::target_preference(&names);
             if queue.is_empty() {
                 tracing::debug!("TARGETS 无可捕偏好(无文件/位图/文字原子)");
@@ -639,14 +649,18 @@ fn issue_data_request(ctx: &mut ClipCtx, mut pending: PendingRead) {
 }
 
 /// 属性全量读取(GetProperty 循环;32-bit 单位寻址,首块 PROP_CHUNK 足
-/// 承本域载荷)。读失败/中断面 = Err。
-fn read_property(ctx: &ClipCtx, property: Atom) -> anyhow::Result<Vec<u8>> {
+/// 承本域载荷)。读失败/中断面 = Err。T9 起签名 Connection 化(conn/win
+/// 直传)——泵线程与一次性同步读(`read_snapshot_sync`)共用。
+fn read_property(
+    conn: &RustConnection,
+    win: Window,
+    property: Atom,
+) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut offset = 0u32; // 32-bit 单位
     loop {
-        let reply = ctx
-            .conn
-            .get_property(false, ctx.win, property, AtomEnum::ANY, offset, PROP_CHUNK)?
+        let reply = conn
+            .get_property(false, win, property, AtomEnum::ANY, offset, PROP_CHUNK)?
             .reply()?;
         if reply.value.is_empty() {
             break;
@@ -667,9 +681,9 @@ fn read_property(ctx: &ClipCtx, property: Atom) -> anyhow::Result<Vec<u8>> {
 }
 
 /// TARGETS 应答原子名表(format 32 值 = 原子 id 序,按连接字节序译;
-/// 译名失败/id=0 跳过)。
-fn parse_atom_names(ctx: &ClipCtx, data: &[u8]) -> Vec<String> {
-    let le = ctx.conn.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST;
+/// 译名失败/id=0 跳过)。T9 起签名 Connection 化,两调用面共用。
+fn parse_atom_names(conn: &RustConnection, atoms: &Atoms, data: &[u8]) -> Vec<String> {
+    let le = conn.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST;
     let (chunks, _rest) = data.as_chunks::<4>();
     chunks
         .iter()
@@ -681,7 +695,7 @@ fn parse_atom_names(ctx: &ClipCtx, data: &[u8]) -> Vec<String> {
             }
         })
         .filter(|&a| a != 0)
-        .filter_map(|a| ctx.atoms.atom_name_of(&ctx.conn, a))
+        .filter_map(|a| atoms.atom_name_of(conn, a))
         .collect()
 }
 
@@ -1001,6 +1015,153 @@ fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// 一次性同步读(V4-3 T9 capture_now 的 X11/桥模式读取面)
+// ---------------------------------------------------------------------------
+
+/// 当前系统剪切板一次性同步读(V4-3 T9;api `clipboard.capture_now` 经
+/// clipwayland 活动层分派消费):**独立临时连接 + 自窗**做 TARGETS →
+/// 偏好序数据两相,产 [`super::clipwayland::SystemClipboardSnapshot`]
+/// 三臂并集(files copy 门/uri-list → image/png → text 族)——不扰动泵
+/// 线程的在途读槽/去抖状态。臂读取失败尽力跳过;无属主/拒答 TARGETS =
+/// 空快照 Ok(调用方「无可导入」);连接/超时 = Err(明确词面)。
+/// XWayland 桥模式同走本面(DISPLAY 即 XWayland)。
+pub(crate) fn read_snapshot_sync(
+) -> anyhow::Result<super::clipwayland::SystemClipboardSnapshot> {
+    use anyhow::Context as _;
+    let empty = || super::clipwayland::SystemClipboardSnapshot {
+        files: Vec::new(),
+        png: None,
+        text: None,
+        mimes: Vec::new(),
+    };
+    let (conn, screen) = x11rb::connect(None).context("X11 连接失败(桥/X11 模式读取)")?;
+    let atoms = Atoms::intern(&conn)?;
+    let root = conn.setup().roots[screen].root;
+    // 一次性读窗(InputOnly 1x1;与泵窗互不相干)
+    let win = conn.generate_id()?;
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        win,
+        root,
+        -1,
+        -1,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new(),
+    )?
+    .check()
+    .context("剪切板窗口创建失败")?;
+    // 无属主 = 板为空,空快照 Ok(连 TARGETS 都不必问)
+    let owner = conn
+        .get_selection_owner(atoms.clipboard)?
+        .reply()
+        .map(|r| r.owner)
+        .unwrap_or(x11rb::NONE);
+    if owner == x11rb::NONE {
+        return Ok(empty());
+    }
+    let deadline = std::time::Instant::now() + ONESHOT_TIMEOUT;
+    // TARGETS 两相:原子名表 → 偏好装配三臂读取计划
+    let names = match oneshot_read_target(&conn, &atoms, win, atoms.targets, deadline)? {
+        Some(bytes) => parse_atom_names(&conn, &atoms, &bytes),
+        None => return Ok(empty()), // 属主拒答 TARGETS = 无可声明
+    };
+    let has = |n: &str| names.iter().any(|x| x == n);
+    let mut snap = super::clipwayland::SystemClipboardSnapshot {
+        files: Vec::new(),
+        png: None,
+        text: None,
+        mimes: names.clone(),
+    };
+    // files 臂:gnome-copied-files(copy 门)先,uri-list 兜底
+    if has(cp::T_COPIED_FILES) {
+        if let Some(atom) = atoms.atom_for(cp::T_COPIED_FILES) {
+            if let Some(bytes) = oneshot_read_target(&conn, &atoms, win, atom, deadline)? {
+                let body = String::from_utf8_lossy(&bytes);
+                if let Some(uris) = cp::parse_copied_files(&body) {
+                    snap.files = uris
+                        .iter()
+                        .filter_map(|u| cp::file_uri_to_path(u))
+                        .collect();
+                }
+            }
+        }
+    }
+    if snap.files.is_empty() && has(cp::T_URI_LIST) {
+        if let Some(atom) = atoms.atom_for(cp::T_URI_LIST) {
+            if let Some(bytes) = oneshot_read_target(&conn, &atoms, win, atom, deadline)? {
+                snap.files = cp::uri_list_paths(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+    // 位图臂
+    if has(cp::T_PNG) {
+        if let Some(atom) = atoms.atom_for(cp::T_PNG) {
+            snap.png = oneshot_read_target(&conn, &atoms, win, atom, deadline)?;
+        }
+    }
+    // 文字臂(族内取首个在场;空串不落)
+    for target in [cp::T_UTF8, cp::T_STRING, cp::T_TEXT] {
+        if !has(target) {
+            continue;
+        }
+        let Some(atom) = atoms.atom_for(target) else {
+            continue;
+        };
+        if let Some(bytes) = oneshot_read_target(&conn, &atoms, win, atom, deadline)? {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if !text.is_empty() {
+                snap.text = Some(text);
+            }
+            break;
+        }
+    }
+    Ok(snap)
+}
+
+/// 一次性单 target 读(ConvertSelection → 轮询 SelectionNotify → 属性
+/// 读尽):`Ok(None)` = 属主拒答(property=None,目标缺席);`Ok(Some)`
+/// = 载荷字节;超时 = Err(属主沉默面)。事件守卫同泵线程(selection/
+/// requestor/target 三元;本连接零无关订阅,守卫属防御面)。
+fn oneshot_read_target(
+    conn: &RustConnection,
+    atoms: &Atoms,
+    win: Window,
+    target: Atom,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    conn.convert_selection(
+        win,
+        atoms.clipboard,
+        target,
+        atoms.prop,
+        x11rb::CURRENT_TIME,
+    )?;
+    while std::time::Instant::now() < deadline {
+        while let Some(ev) = conn.poll_for_event()? {
+            if let Event::SelectionNotify(n) = ev {
+                if n.selection != atoms.clipboard
+                    || n.requestor != win
+                    || n.target != target
+                {
+                    continue; // 防御守卫(本连接应只有本读序的应答)
+                }
+                if n.property == x11rb::NONE {
+                    return Ok(None);
+                }
+                return read_property(conn, win, n.property).map(Some);
+            }
+        }
+        conn.flush()?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    anyhow::bail!("X11 读取超时(属主沉默;{}s 窗)", ONESHOT_TIMEOUT.as_secs_f32())
 }
 
 // ---------------------------------------------------------------------------

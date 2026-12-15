@@ -65,8 +65,10 @@ pub mod clipfuse;
 /// SelectionNotify 捕获(去抖 + 自写回声)+ TARGETS 偏好读取(files →
 /// image → text)+ SelectionRequest 写回应答(set_selection_owner 持有
 /// 直到被取代)+ XGrabKey Alt+Shift+V 热键;headless(无 DISPLAY/连接
-/// 失败)降级 warn + disabled,daemon 主链不阻不断。消费面 = lib.rs
-/// 启动门(托盘同门)与门内 e2e(tests/clipx11_xvfb.rs)。
+/// 失败)降级 warn + disabled,daemon 主链不阻不断。消费面 = clipwayland
+/// 装配(T9:X11 会话直起 + XwaylandBridge 桥模式整体复用;start 内含
+/// 活动层记账)与门内 e2e(tests/clipx11_xvfb.rs);read_snapshot_sync
+/// = capture_now 的 X11/桥读取面(T9)。
 #[cfg(target_os = "linux")]
 pub(crate) mod clipx11;
 /// X11 域纯解析(V4-3 T8;三平台共用):gnome-copied-files copy-only
@@ -83,6 +85,12 @@ pub(crate) mod clip_parse;
 /// (T10 落地即摘)。
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) mod echo_local;
+/// Wayland 尽力档与手动导入降级(V4-3 T9,仅 Linux):三层策略决策表
+/// (纯面跨平台单测)+ DataControl 层(wl-clipboard-rs 捕获/写回)+
+/// Manual 降级面与 capture_now 的活动层读取分派;消费面 = lib.rs 启动
+/// 装配门(替代 T8 的 clipx11 直起)与 api.rs capture_now/capture_get
+/// (mode 字段)。非 Linux 构建仅纯决策面编入(内联单测跨平台跑)。
+pub(crate) mod clipwayland;
 
 // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
 // 与存储常量(DibBlob 终审修:位图 DIB blob 引用面,store/capture/serve

@@ -731,3 +731,46 @@ async fn capture_text_ingests_and_broadcasts() {
 
     daemon.shutdown().await.unwrap();
 }
+
+/// capture_now(V4-3 T9 手动导入):测试 daemon(tray:false)无装配层
+/// ——读面按未装配口径尝试(未装配 = wl 直读):无 compositor 的测试
+/// 环境(WSL 裸 shell/CI 两平台)必业务错。词面按平台:Linux = 活动层
+/// wl 读不中的「Wayland 剪切板读取失败」域(环境绑定词面,断言域词),
+/// 非 Linux = 固定「手动导入不可用」面。真 compositor 的成功面(含
+/// capture_get mode 字段)归实机轮(testvm PENDING-USER);装配面单测
+/// = clipwayland 决策表。
+#[tokio::test]
+async fn capture_now_without_assembled_layer_is_business_error() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+
+    // mode 键整缺省(未装配 = 契约空面;capture_get 形状不变)
+    let r = call(&c, "clipboard.capture_get", json!({})).await.unwrap();
+    assert!(
+        r.get("mode").is_none(),
+        "未装配 daemon 的 capture_get 不得带 mode 键: {r}"
+    );
+
+    let e = call(&c, "clipboard.capture_now", json!({})).await.unwrap_err();
+    assert_eq!(e.code, 1, "读不中应业务错: {e:?}");
+    // Linux 词面域随环境三态(本测试不控 compositor 环境):无 wayland
+    // socket =「Wayland 剪切板读取失败」;WSLg 等真 compositor + 空板 =
+    // 「无可导入」;调用面包装词 =「手动导入失败」。
+    #[cfg(target_os = "linux")]
+    assert!(
+        e.message.contains("Wayland 剪切板读取失败")
+            || e.message.contains("无可导入")
+            || e.message.contains("手动导入失败"),
+        "Linux 词面域(读不中/空板): {}",
+        e.message
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        e.message.contains("手动导入不可用"),
+        "非 Linux 固定词面: {}",
+        e.message
+    );
+
+    daemon.shutdown().await.unwrap();
+}

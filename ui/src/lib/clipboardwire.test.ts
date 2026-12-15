@@ -25,6 +25,7 @@ import {
   EV_OPEN_CLIPBOARD,
   EV_OPEN_CLIPBOARD_TRANSFER,
   captureGet,
+  captureNow,
   captureSet,
   clipListParams,
   clipboardPageRequested,
@@ -141,6 +142,10 @@ describe("RPC 包装(invoke 线形,命令名逐字)", () => {
   it("captureGet/captureSet 与 syncGet/syncSet:双开关两对读写形(R1)", async () => {
     await captureGet();
     expect(invokeMock).toHaveBeenCalledWith("clipboard_capture_get", undefined);
+    // capture_now(T9 手动导入;Manual 模式导入钮):无参透传,命令名逐字
+    invokeMock.mockResolvedValueOnce({ ok: true, id: "e-1" });
+    await expect(captureNow()).resolves.toEqual({ ok: true, id: "e-1" });
+    expect(invokeMock).toHaveBeenLastCalledWith("clipboard_capture_now", undefined);
     await captureSet(true);
     expect(invokeMock).toHaveBeenCalledWith("clipboard_capture_set", { enabled: true });
     await syncGet();

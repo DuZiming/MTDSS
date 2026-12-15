@@ -37,6 +37,8 @@ import { useTranslation } from "react-i18next";
 import {
   CLIP_CHANGED_QUIET_MS,
   ClipChangedCoalescer,
+  captureGet,
+  captureNow,
   closeClipboardWindow,
   clipboardPageRequested,
   onClipboardChanged,
@@ -47,9 +49,46 @@ import { loadTheme, THEME_STORAGE_KEY } from "../lib/theme";
 import CurrentPage from "./CurrentPage";
 import HistoryPage from "./HistoryPage";
 
+/// 导入钮行内样式(标题栏右侧小 ghost 钮;themes 令牌零字面色)。
+const importBtnStyle: CSSProperties = {
+  border: "1px solid var(--hair)",
+  borderRadius: 6,
+  padding: "3px 10px",
+  fontSize: 12,
+  background: "var(--surface)",
+  color: "var(--text)",
+  cursor: "pointer",
+  flexShrink: 0,
+};
+
+/// 「导入当前系统剪切板」钮(V4-3 T9):**仅 Manual 模式显**(Wayland
+/// 降级形态——无 data-control 且 X 不可连,自动捕获缺席;mode 经
+/// capture_get 随行)。auto/缺省(未装配/非 Linux)= 零渲染,SSR 钉板
+/// ClipboardWindow.import.test。busy 在途禁用防重入。
+export function ImportButton({
+  mode,
+  busy,
+  onImport,
+}: {
+  mode?: "auto" | "manual";
+  busy: boolean;
+  onImport: () => void;
+}): React.ReactElement | null {
+  const { t } = useTranslation();
+  if (mode !== "manual") return null;
+  return (
+    <button type="button" style={importBtnStyle} disabled={busy} onClick={onImport}>
+      {t("clipboardwin.import")}
+    </button>
+  );
+}
+
 /// 空闲收敛节拍(Task 15):30s 恒定档翻一次 refreshKey(不重置计时,
 /// 稳态节拍即可);focus/可见性回归即时翻——两路都只在本窗可见时生效。
 const REFRESH_IDLE_MS = 30000;
+
+/// 窗内通知自清时长(V4-3 T9 导入回执/失败词面;后到换前不堆叠)。
+const NOTICE_TTL_MS = 4000;
 
 /// 标题栏:chrome 面 + 发丝底缘,左题右钮(单行 40px,420px 窗宽不折行)。
 const titleBarStyle: CSSProperties = {
@@ -123,6 +162,17 @@ export default function ClipboardWindow() {
   /// 整拉(refreshKey 全量重拉路径)——远端删除无事件,增量层收不掉,
   /// 本节拍保证开窗闲置也能收敛到远端真值(上界 30s;即时性归 mergeTick)。
   const [refreshKey, setRefreshKey] = useState(0);
+  /// 剪切板层形态(V4-3 T9):capture_get 随行;undefined = 未装配/非
+  /// Linux(非手动形态,导入钮不显)。
+  const [clipMode, setClipMode] = useState<"auto" | "manual" | undefined>(
+    undefined,
+  );
+  /// 手动导入在途态(防重入)。
+  const [importBusy, setImportBusy] = useState(false);
+  /// 窗内通知(导入回执/失败词面;后到换前)。
+  const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(
+    null,
+  );
 
   /// Esc = 关窗(收口面经 close_clipboard_window → Rust destroy;失败
   /// 静默——窗亡即达,无重试面)。R2 起 ⚙ 弹层摘除,两段式收口退化为
@@ -188,6 +238,40 @@ export default function ClipboardWindow() {
     };
   }, []);
 
+  /// 剪切板层形态拉取(V4-3 T9):capture_get 随行 mode(manual = Manual
+  /// 降级形态,导入钮显);失败静默保缺省(undefined = 不显钮,重开窗
+  /// 重拉——失败态的按钮缺席是诚实降级,不猜测形态)。
+  useEffect(() => {
+    void captureGet()
+      .then((s) => setClipMode(s.mode))
+      .catch(() => {});
+  }, []);
+
+  /// 导入动作(V4-3 T9):captureNow 经活动层读当前系统板入板,变更事件
+  /// 经实时层(既有 onClipboardChanged → mergeTick)刷新两页签。成→短驻
+  /// 回执;败→daemon 业务词面直显(读不中/无可导入的主呈现面,4s 自清)。
+  /// 在途禁用防重入。
+  const onImport = (): void => {
+    if (importBusy) return;
+    setImportBusy(true);
+    void captureNow()
+      .then(() => setNotice({ kind: "ok", text: t("clipboardwin.imported") }))
+      .catch((err) =>
+        setNotice({
+          kind: "err",
+          text: `${t("clipboardwin.importFailed")}: ${String(err)}`,
+        }),
+      )
+      .finally(() => setImportBusy(false));
+  };
+
+  /// 通知自清(单槽后到换前;4s 统一档)。
+  useEffect(() => {
+    if (notice == null) return;
+    const h = window.setTimeout(() => setNotice(null), NOTICE_TTL_MS);
+    return () => window.clearTimeout(h);
+  }, [notice]);
+
   /// 主题跟随(尽力面):主窗切换主题落 localStorage,同源 storage 事件
   /// 到达即重落 data-theme;事件不达(WebView2 跨窗实现差异)不碍正确性
   /// ——窗重开时入口 main.tsx 必取最新持久化主题。
@@ -211,7 +295,8 @@ export default function ClipboardWindow() {
     >
       <div style={titleBarStyle}>
         <span style={titleStyle}>{t("clipboardwin.title")}</span>
-
+        {/* V4-3 T9:导入钮仅 Manual 模式显(组件内条件渲染,SSR 钉板) */}
+        <ImportButton mode={clipMode} busy={importBusy} onImport={onImport} />
       </div>
       <div style={tabBarStyle} role="tablist">
         <button
@@ -235,14 +320,44 @@ export default function ClipboardWindow() {
       </div>
       {/* 当前页=叠卡(Task 12);历史页=过滤/搜索/分组列表(Task 13);
           mergeTick=Task 14 实时节拍(两页签互斥渲染,只活动页在挂收拍);
-          refreshKey=Task 15 有界收敛(整拉;远端删除/置顶 30s 内收敛) */}
+          refreshKey=Task 15 有界收敛(整拉;远端删除/置顶 30s 内收敛);
+          manualMode=T9 空态提示文案随层形态切换(自动捕获缺席的诚实面) */}
       <div style={contentStyle} role="tabpanel">
         {tab === "current" ? (
-          <CurrentPage refreshKey={refreshKey} mergeTick={mergeTick} />
+          <CurrentPage
+            refreshKey={refreshKey}
+            mergeTick={mergeTick}
+            manualMode={clipMode === "manual"}
+          />
         ) : (
           <HistoryPage refreshKey={refreshKey} mergeTick={mergeTick} />
         )}
       </div>
+      {/* V4-3 T9 窗内通知槽(导入回执/失败词面;themes 令牌) */}
+      {notice != null && (
+        <div
+          role={notice.kind === "err" ? "alert" : "status"}
+          style={{
+            position: "fixed",
+            bottom: 16,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 200,
+            background: "var(--toast-bg)",
+            color: notice.kind === "err" ? "var(--err)" : "var(--toast-fg)",
+            borderRadius: 999,
+            padding: "6px 16px",
+            fontSize: 12,
+            maxWidth: "90%",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            boxShadow: "var(--shadow-toast)",
+          }}
+        >
+          {notice.text}
+        </div>
+      )}
     </div>
   );
 }

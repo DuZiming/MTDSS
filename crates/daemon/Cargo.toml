@@ -149,6 +149,11 @@ libc = "0.2"
 # 本层只需 xfixes——零 C 依赖,不依赖 libxcb)。headless(无 DISPLAY)在
 # 连接期降级,不进依赖图者 = Windows/macOS(cargo tree --target 可验证)。
 x11rb = { version = "0.14", features = ["xfixes"] }
+# Wayland 剪贴板系统层(V4-3 T9):ext-data-control / wlr-data-control
+# 客户端(KDE / GNOME 47+ 的 DataControl 层捕获/写回,Manual 降级模式
+# 的直读兜底)。feature 最小面 = 默认特性(纯 Rust wayland 客户端,零
+# C 依赖;dlopen/native_lib 不取)。Windows/macOS 不进依赖图。
+wl-clipboard-rs = "0.9.5"
 
 # macOS 托盘宿主(V4-3 T3;T0 模式):主线程 NSApp runloop 的手驱泵
 # (NSRunLoop runMode:beforeDate 截短 + AppKit Accessory 政策;托盘本体

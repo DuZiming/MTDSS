@@ -41,7 +41,8 @@
 //! 拆给 copy 臂与 autosync 引擎)/delete(墓碑+广播)/capture_get|set
 //! (自动捕获开关,**默认开**,开关沿命令缝通知 clipwin)/sync_get|set
 //! (R1 新增:自动同步系统剪切板开关,默认关;autosync 引擎边沿触发、
-//! 本地捕获豁免)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
+//! 本地捕获豁免)/capture_now(V4-3 T9:手动导入——经活动层读当前系统板
+//! 入板,Manual 降级模式的主呈现面)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
 //! 延迟渲染壳,origin_device=坐标设备)/transfer_claim|transfer_start|
 //! transfer_window_ack(V4-2 R3 粘贴传输窗口面:窗口取条目清单/窗口驱动
 //! 下载直落目标目录[既有 download 作业,任务卡可见]/传输窗口到点应答——
@@ -190,6 +191,7 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.delete" => clipboard_delete(&state, params).await,
                 "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
                 "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
+                "clipboard.capture_now" => clipboard_capture_now(&state).await,
                 "clipboard.capture_text" => clipboard_capture_text(&state, params).await,
                 "clipboard.sync_get" => Ok(clipboard_sync_get(&state)),
                 "clipboard.sync_set" => clipboard_sync_set(&state, params).await,
@@ -2483,10 +2485,63 @@ async fn clipboard_delete(state: &Arc<DaemonState>, params: Value) -> Result<Val
     Ok(json!({ "ok": true }))
 }
 
-/// `clipboard.capture_get {}` → `{enabled}`(settings 权威;**R1 重裁定
-/// 默认开**,无首启提示)。
+/// `clipboard.capture_get {}` → `{enabled, mode?}`(settings 权威;**R1
+/// 重裁定默认开**,无首启提示)。`mode` 为 V4-3 T9 增可选键(仅 Linux
+/// 且装配层在场时):"auto" = 自动捕获层在场(X11/桥/DataControl),
+/// "manual" = Wayland 降级形态(自动捕获缺席,UI 据此显「导入当前系统
+/// 剪切板」钮);未装配(测试 daemon/--no-tray)与非 Linux 构建整键缺
+/// 省 = 契约 golden 零漂移的空面。
 fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
-    json!({ "enabled": state.clipboard_capture() })
+    let mut v = json!({ "enabled": state.clipboard_capture() });
+    if let Some(mode) = clip_mode_word() {
+        v["mode"] = json!(mode);
+    }
+    v
+}
+
+/// capture_get 的 `mode` 字面(Linux = 活动层裁定;非 Linux = None——键
+/// 整缺省的空面,平台 cfg 门双臂,免 cfg 块内 mutation 的 unused_mut 分
+/// 歧)。
+#[cfg(target_os = "linux")]
+fn clip_mode_word() -> Option<&'static str> {
+    crate::clipboard::clipwayland::mode_word()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clip_mode_word() -> Option<&'static str> {
+    None
+}
+
+/// `clipboard.capture_now {}` → `{ok:true, id}`(V4-3 T9 手动导入;经
+/// **活动层**同步读当前系统板 → 捕获纯核入板 → 变更四连,X11/桥 =
+/// clipx11 一次性同步读,DataControl/Manual = wl 直读):事件无条件发
+/// (导入动作每次都发生,capture_text 同口径);id = 入板条目 id(同文
+/// 重导折叠幂等)。读失败/无可导入 = 业务错(明确词面;Manual 模式读不
+/// 中的主呈现面)。读半程 spawn_blocking 隔离(X 往返/wl 连接是阻塞域,
+/// 不占异步 worker)。非 Linux 构建 = 业务错(手动导入面是 Linux Wayland
+/// 降级形态;Windows/macOS 恒自动捕获层)。
+async fn clipboard_capture_now(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        let st = Arc::clone(state);
+        let id = tokio::task::spawn_blocking(move || {
+            crate::clipboard::clipwayland::read_snapshot_via_active_layer()
+        })
+        .await
+        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("手动导入失败: {e}")))?
+        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("{e:#}")))?;
+        let id = crate::clipboard::clipwayland::capture_commit_snapshot(&st, id)
+            .map_err(|e| RpcError::new(ERR_BUSINESS, format!("{e:#}")))?;
+        Ok(json!({ "ok": true, "id": id }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        Err(RpcError::new(
+            ERR_BUSINESS,
+            "手动导入不可用:本平台剪切板为自动捕获层".to_string(),
+        ))
+    }
 }
 
 /// `clipboard.sync_get {}` → `{enabled}`(**R1 新增**;settings 权威,默

@@ -1,7 +1,7 @@
 //! 门内 X11 剪切板 e2e(V4-3 T8):env 门 `MTDSS_X11_TESTS=1` 且 DISPLAY
 //! 在场才跑(WSL:`apt install xvfb` 后 `xvfb-run -a cargo test -p
 //! mtdss-daemon --test clipx11_xvfb`;CI ubuntu 臂加 xvfb 亦可直跑)。
-//! 两臂(brief Step 1):
+//! 三臂(T8 brief Step 1 两臂 + T9 增手动导入臂):
 //! - **捕获臂**:第二 x11rb 连接扮「其他应用」——set_selection_owner +
 //!   写 UTF8_STRING 属性 + **应答 SelectionRequest**(TARGETS/数据两相,
 //!   X11 属主协议的测试侧真身;不应答 = 属主沉默,daemon 读序超时)→
@@ -10,7 +10,10 @@
 //! - **写回臂**:daemon SetText(clipboard.copy/autosync 同缝)→ daemon
 //!   成为属主 → 其他应用 ConvertSelection 读回写回文字(paste 面成立,
 //!   daemon 的 SelectionRequest 应答服务真身)→ 自家**不再捕获**(store
-//!   无写回文字条目——回声面成立)。
+//!   无写回文字条目——回声面成立);
+//! - **手动导入臂**(V4-3 T9):daemon 仍属主时 clip_capture_now_for_test
+//!   (活动层一次性同步读 → capture 纯核入板)成功导入写回文字并入板
+//!   ——capture_now 的 X11 读取面真协议流。
 //!
 //! 测试经 `Daemon::start`(tempdir home,tray:false——生产启动门不触发)
 //! 与 doc(hidden) 直驱缝显式起 clipx11 线程;X 事件真流由 xvfb 提供,零
@@ -268,6 +271,20 @@ async fn external_copy_captures_and_own_write_echoes() {
     assert!(
         !store_has_text(&daemon, wb),
         "写回不得被自家捕获成新条目(回声面): {:#?}",
+        daemon.clipboard_entries_snapshot()
+    );
+
+    // ---------- 手动导入臂(V4-3 T9 capture_now) ----------
+    // 属主仍是 daemon(写回臂未翻动):clip_capture_now_for_test(活动
+    // 层一次性同步读,X11 臂)应导入成功且入板(同文 id 折叠幂等;写回
+    // 臂的回声面保证此前无该条目,本臂是唯一入库面)。
+    let imported = daemon
+        .clip_capture_now_for_test()
+        .expect("属主在场的文字板应可导入");
+    assert!(!imported.is_empty(), "导入应返回条目 id");
+    assert!(
+        store_has_text(&daemon, wb),
+        "手动导入入板: {:#?}",
         daemon.clipboard_entries_snapshot()
     );
 

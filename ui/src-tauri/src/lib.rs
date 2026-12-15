@@ -353,6 +353,7 @@ pub fn run() {
             ipc_bridge::clipboard_paste_complete,
             ipc_bridge::clipboard_capture_get,
             ipc_bridge::clipboard_capture_set,
+            ipc_bridge::clipboard_capture_now,
             ipc_bridge::clipboard_sync_get,
             ipc_bridge::clipboard_sync_set,
             ipc_bridge::clipboard_transfer_claim,

@@ -1226,6 +1226,14 @@ pub async fn clipboard_capture_set(
     .await
 }
 
+/// `clipboard_capture_now {}` → {ok, id}(V4-3 T9 手动导入,clipboard.
+/// capture_now 透传:经活动层同步读当前系统板入板;Manual 模式导入钮的
+/// 唯一调达面;读失败/无可导入业务错词面原样上抛)。
+#[tauri::command]
+pub async fn clipboard_capture_now(state: State<'_, DaemonBridge>) -> Result<Value, String> {
+    rpc(&state, "clipboard.capture_now", json!({}), RPC_TIMEOUT).await
+}
+
 /// `clipboard_sync_get {}` → {enabled}(clipboard.sync_get 透传,R1 新增:
 /// 自动同步到系统剪切板,settings 权威,默认关)。
 #[tauri::command]
