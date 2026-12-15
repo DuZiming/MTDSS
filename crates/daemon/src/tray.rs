@@ -1062,11 +1062,12 @@ fn macos_tray_body(req: TrayRequest) -> anyhow::Result<()> {
             // 箱回写(槽未置 = 启动竞窗/宿主缺席的空转面,clipmac 内收敛)。
             #[cfg(target_os = "macos")]
             crate::clipboard::clipmac::pump_tick();
-            // NSEvent 排干(V4-3 T10 实机返工):runMode 泵只跑 runloop 源
-            // 与定时器,不拉 NSApp 事件队列——Carbon RegisterEventHotKey 的
-            // 热键事件(HIToolbox 挂在 NSApp 事件流上)须由 nextEvent 泵出
-            // 再 sendEvent 派发,否则注册成功而事件永不到达(deadline =
-            // distantPast 非阻塞排干,与 Windows 泵排干同款纪律)。
+            // NSEvent 排干(V4-3 T10):runMode 泵只跑 runloop 源与定
+            // 时器,不拉 NSApp 事件队列——此处排干是 NSApp 队列卫生面
+            // (deadline = distantPast 非阻塞,与 Windows 泵排干同款纪
+            // 律)。注意:Carbon RegisterEventHotKey 的热键事件**不走此
+            // 队列**(实机实证),其通路 = clipmac::carbon_pump 的
+            // ReceiveNextEvent 泵(上方 pump_tick 拍内)。
             #[cfg(target_os = "macos")]
             {
                 while let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(

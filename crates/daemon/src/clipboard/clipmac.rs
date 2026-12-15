@@ -166,6 +166,16 @@ pub(crate) fn is_local_origin(origin: &str, self_device: &str) -> bool {
     origin == "local" || origin == self_device
 }
 
+/// 捕获执行门(纯函数,单测直驱;评审 Important#1):自动捕获开关关 =
+/// 轮询拍**零读取**——门必须在读取面(read_board/AppKit 图片解码/缩略
+/// 图 JPEG/store blob 落盘)之前,否则关闭期孤儿 blob 随复制线性增长
+/// (capture.rs 终审修要防的形态;clipx11 开关前置「关=零动作」同语义)。
+/// `seen` 基线仍由去抖推进,复开不倒捕旧内容。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn capture_gate_open(capture_enabled: bool) -> bool {
+    capture_enabled
+}
+
 /// 落箱回声过滤(纯函数,单测直驱):路径全落下载落箱目录 = 自家下载
 /// 回写被回读,整批不捕(clipx11 `filter_fuse_echo` 的路径域对等物——
 /// 下载产物是本机新文件,条目 id 与远端源条目必然不同,内容键回声表
@@ -221,8 +231,8 @@ pub(crate) fn collect_landed(
 #[cfg(test)]
 mod tests {
     use super::{
-        capture_arm, clip_download_dir, collect_landed, debounce_tick, filter_clip_echo,
-        is_local_origin, CaptureArm, DebounceOutcome, CLIP_DOWNLOAD_SUBDIR,
+        capture_arm, capture_gate_open, clip_download_dir, collect_landed, debounce_tick,
+        filter_clip_echo, is_local_origin, CaptureArm, DebounceOutcome, CLIP_DOWNLOAD_SUBDIR,
     };
     use std::path::{Path, PathBuf};
 
@@ -310,6 +320,14 @@ mod tests {
         assert!(!is_local_origin("", "dev-a"));
         assert!(is_local_origin("local", ""), "未登录下 local 字面仍本机");
         assert!(!is_local_origin("dev-x", ""), "未登录下他机仍远端");
+    }
+
+    /// 捕获执行门(评审 Important#1):关 = 零读取(门在读取面之前,
+    /// 关闭期免读板/解码/落 blob);开 = 正常读取。
+    #[test]
+    fn capture_gate_off_is_zero_read() {
+        assert!(!capture_gate_open(false), "关 = 零读取直返");
+        assert!(capture_gate_open(true), "开 = 正常读取");
     }
 
     /// 落箱回声过滤矩阵(clipx11 filter_fuse_echo 对等语义):全落箱 =
@@ -424,8 +442,8 @@ mod macos {
     use crate::state::DaemonState;
 
     use super::{
-        capture_arm, clip_download_dir, collect_landed, debounce_tick, filter_clip_echo,
-        is_local_origin, POLL_INTERVAL, CaptureArm, DebounceOutcome,
+        capture_arm, capture_gate_open, clip_download_dir, collect_landed, debounce_tick,
+        filter_clip_echo, is_local_origin, POLL_INTERVAL, CaptureArm, DebounceOutcome,
     };
 
     // -- Carbon HIToolbox 最小 FFI(全局热键;无 ObjC 依赖) --
@@ -778,6 +796,11 @@ mod macos {
     /// 超帽病态载荷不做全量进内存)。
     const BOARD_IMAGE_CAP: usize = 32 * 1024 * 1024;
 
+    /// 退路拉取兜底死线(单作业面远超正常传输时长;防 jobs.wait 永挂
+    /// 楔死单飞槽——评审 Important#2;超时面文件可能部分落箱,toast 明
+    /// 示后可从收件箱核对)。
+    const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+
     /// 读板(主线程;三臂独立尽力读,失败/缺席 = 臂空——读取序纯决策在
     /// [`capture_arm`]):files = readObjectsForClasses(NSURL) 的 file
     /// URL 路径表(web URL 剔);png = public.png 字节;tiff = public.tiff
@@ -836,9 +859,17 @@ mod macos {
         Some(png.to_vec())
     }
 
-    /// 去抖 fire 后的捕获(读取序三臂;echo/开关拦截后走共享提交管线,
-    /// clipx11/clipwayland 同款收口)。
+    /// 去抖 fire 后的捕获(读取序三臂;**开关关 = 零读取直返**(评审
+    /// Important#1:门在 read_board/AppKit 解码之前——clipx11「关=零
+    /// 动作」同语义;关闭期免主线程全套读板+图片解码+缩略图 JPEG 与
+    /// store blob 落盘,孤儿 blob 零增长。`seen` 基线已由去抖推进,复
+    /// 开不倒捕)。echo 拦截后走共享提交管线,clipx11/clipwayland 同款
+    /// 收口。
     fn poll_capture(ctx: &mut Ctx) {
+        if !capture_gate_open(ctx.capture_enabled) {
+            tracing::debug!("捕获开关关,零读取(不读板不解码不落 blob)");
+            return;
+        }
         let forms = read_board();
         let arm = capture_arm(
             !forms.files.is_empty(),
@@ -888,10 +919,6 @@ mod macos {
         };
         if ctx.echo.contains(&entry.id) {
             tracing::debug!(id = %entry.id, "捕获命中自写回声表,吞(不翻时刻)");
-            return;
-        }
-        if !ctx.capture_enabled {
-            tracing::debug!(id = %entry.id, "自动捕获开关关,捕获不入板");
             return;
         }
         capture::capture_commit(&ctx.state, &ctx.rt, entry);
@@ -1052,22 +1079,33 @@ mod macos {
         let start_cc = change_count();
         ctx.fetch_inflight = Some(entry_id.clone());
         // Handle::spawn(运行时收尾瞬窗 panic 面,capture::notify_changed
-        // 同款 catch 收口;失败面 inflight 释放,层不卡死)
+        // 同款 catch 收口;失败面 inflight 释放,层不卡死)。任务体**双
+        // 层兜底**(评审 Important#2):内层 tokio::spawn 的 JoinHandle
+        // 把任务体 panic(jobs 面锁 unwrap 等)折成 JoinError;外层
+        // timeout 死线兜「作业永不达终态」——两路皆折成 FetchDone(Err)
+        // 投回泵拍,单飞槽必释放(「楔死至重启」形态根除)。
         let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rt.spawn(async move {
-                let policy = mtdss_core::transport::intake::TransferPolicy::default();
-                let result = match state.jobs().start_download(
-                    &state, &device, sp, &dir_str, policy, false, &[],
-                ) {
-                    Ok(job_id) => match state.jobs().wait(&job_id).await {
-                        Ok(snap) if snap.state == "done" => Ok(()),
-                        Ok(snap) => Err(snap
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| format!("作业终态:{}", snap.state))),
-                        Err(e) => Err(e),
-                    },
-                    Err(m) => Err(m),
+                let inner = tokio::spawn(async move {
+                    let policy = mtdss_core::transport::intake::TransferPolicy::default();
+                    match state.jobs().start_download(
+                        &state, &device, sp, &dir_str, policy, false, &[],
+                    ) {
+                        Ok(job_id) => match state.jobs().wait(&job_id).await {
+                            Ok(snap) if snap.state == "done" => Ok(()),
+                            Ok(snap) => Err(snap
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| format!("作业终态:{}", snap.state))),
+                            Err(e) => Err(e),
+                        },
+                        Err(m) => Err(m),
+                    }
+                });
+                let result = match tokio::time::timeout(FETCH_DEADLINE, inner).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(join_err)) => Err(format!("拉取任务异常中止:{join_err}")),
+                    Err(_) => Err("拉取超时(兜底死线),请从收件箱核对".to_string()),
                 };
                 let _ = tx.send(FetchDone {
                     entry_id,
