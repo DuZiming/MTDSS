@@ -12,7 +12,7 @@
 > **Mac mini**=macOS 26.3 arm64(构建+冒烟同机);**Windows 生产对端**(A/B 机)=混跑
 > 矩阵;**移动端**(MIX3/iPhone)=预览源+剪切板跨端。T6 阶段 testvm 未入列,实测以
 > **WSLg(WSL2 Ubuntu 22.04,X11/WSLg 合成器)** 近似承担 Linux 机制面——发行版差异
-> (24.04 gst 套件组合)归 T14 testvm 回填。
+> (24.04 gst 套件组合)归实机回填(协助①)。
 
 ## 前置(实机场前)
 
@@ -53,7 +53,7 @@
 | # | 判定点 | 步骤 | 判据 | 来源 |
 |---|---|---|---|---|
 | A1 | 依赖清单命令(文档面) | 打开下载页/FAQ/manual | 一条 apt 命令覆盖 `libwebkit2gtk-4.1-0` + gstreamer 插件(good/bad/libav)+ `fuse3`;逐包可装(Ubuntu 24.04) | spec §13#11。T13 素材已落 `artifacts/dl-page/download-page-copy.md`+`docs/manual-linux.md` §2.2;**T14 终验补 gst 三件入一行命令**(对齐 §13#11 词面,docs-only);部署上线=协助⑬;逐包可装=noble/jammy 标准包(24.04 实机复验=协助①) |
-| A2 | 按清单预装后 AppImage 直接可开 | Ubuntu(WSLg/testvm)按清单装齐 → 双击/`--appimage-extract-and-run` | 主窗开(登录页渲染);daemon 随装自起(`pgrep mtdssd`+`~/.mtdss` 建档) | T1 实测 ✓(22.04;24.04 归 T14) |
+| A2 | 按清单预装后 AppImage 直接可开 | Ubuntu(WSLg/testvm)按清单装齐 → 双击/`--appimage-extract-and-run` | 主窗开(登录页渲染);daemon 随装自起(`pgrep mtdssd`+`~/.mtdss` 建档) | T1 实测 ✓(22.04;24.04 实机=协助①) |
 | A3 | macOS .app 直接可开 | Mac mini 双击(或 GUI 域拉主二进制) | 主窗开+daemon spawn(`pgrep mtdssd`+`~/.mtdss` 建档) | T1 实测 ✓ |
 | A4 | 缺依赖失败形态(边界记录) | 卸 `libwebkit2gtk-4.1-0` 后启动 | 进程起不来(无诊断面=已知边界,A1 清单即缓解;不做进程内探测) | spec §13#11(记录性,不阻塞) |
 
