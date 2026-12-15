@@ -6,10 +6,12 @@ build-windows / build-linux / build-macos / build-ui-linux / build-ui-macos /
 publish;dispatch 不建 GH Release(tag 门未触发),publish 的 VPS 臂因 deploy
 secrets 缺位按守卫 self-skip——零 VPS 写入、零 release 副作用)。
 
-包本体**不入库**(artifacts/ 无 ignore 规则,按 v4p1-field 先例 untracked 不 add);
-本 README+sha256 侧车入库。冒烟手册=`docs/smoke-v4p3.md`(§A-§I+实机协助清单)。
+包本体**不入库**(artifacts/ 无 ignore 规则;按 v4p1-field/v3p6-field 先例
+untracked 不 add——v4p2-field 曾入库 .exe,不沿;T14 裁定明文 binaries never
+committed)。本 README+sha256 侧车入库。冒烟手册=`docs/smoke-v4p3.md`
+(§A-§I+实机协助清单)。
 
-## 五端包(2026-12-15,基座 v4p3@4bebf50 = T13 版本 1.7.0 终态)
+## 四端五件(2026-12-15,基座 v4p3@4bebf50 = T13 版本 1.7.0 终态)
 
 | 文件 | 大小 (B) | sha256 | 用途/面 |
 |---|---|---|---|
