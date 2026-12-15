@@ -50,7 +50,9 @@ class ContractGoldenTest {
      * sync_get/sync_set 新增、import 摘除。golden 仅解析校验)。v4p2m
      * 增补:capture_text 入列——客户端类型化方法 clipCaptureText 已实装
      * (ClipboardModels 参数构造字节面由 ClipboardModelsTest 锁),golden
-     * 走解析校验,不占 forms 逐字节锚。 */
+     * 走解析校验,不占 forms 逐字节锚。V4-3 T11 增补:system_files/
+     * system_set_text 入列(UI 两桥命令 unix 正身的系统板读/写面;
+     * PC-only,移动端无调用面,golden 仅解析校验)。 */
     private val notPortedForms = setOf(
         "set_recv_dir",
         "clipboard.capture_get",
@@ -70,6 +72,8 @@ class ContractGoldenTest {
         "clipboard.list.q",
         "clipboard.sync_get",
         "clipboard.sync_set",
+        "clipboard.system_files",
+        "clipboard.system_set_text",
         "clipboard.thumb",
         "clipboard.thumb.missing",
         "clipboard.transfer_claim",

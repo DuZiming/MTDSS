@@ -27,7 +27,9 @@ final class ContractGoldenTests: XCTestCase {
     /// confirm 改名 make_newest、copy/sync_get/sync_set 新增、import 摘除。
     /// V4-2m iOS 波补记:capture_text 双件随安卓波(5c36e4d)入库,此处登记
     /// 补齐(基线孤儿防护红清偿);clip* 客户端面字节锚由 ClipboardModelsTests
-    /// 伪 daemon 逐字节锁,不经 forms。
+    /// 伪 daemon 逐字节锁,不经 forms。V4-3 T11 增补:system_files/
+    /// system_set_text 入列(UI 两桥命令 unix 正身的系统板读/写面;PC-only,
+    /// 移动端无调用面,golden 仅解析校验)。
     private let notPortedForms: Set<String> = [
         "set_recv_dir",
         "roots.set",
@@ -48,6 +50,8 @@ final class ContractGoldenTests: XCTestCase {
         "clipboard.list.q",
         "clipboard.sync_get",
         "clipboard.sync_set",
+        "clipboard.system_files",
+        "clipboard.system_set_text",
         "clipboard.thumb",
         "clipboard.thumb.missing",
         "clipboard.transfer_claim",

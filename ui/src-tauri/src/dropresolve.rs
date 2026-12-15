@@ -60,12 +60,12 @@
 //! Windows 专用解析面(FFI imp + 下方纯函数族 + DropTarget 的
 //! Desktop/ExplorerDir 变体)在 unix 上的消费方只有 `cfg(windows)` imp
 //! 与 `cfg(test)` 单测——非测试编译恒 dead_code。T2 的模块级 allow 已
-//! 逐项化(T11 顺手项):真正 unix-lib 死码的六处(两变体 + 四纯函数/
-//! 枚举)各挂 `#[cfg_attr(not(windows), allow(dead_code))]` + 消费面注,
-//! 其余条目(DropTarget 判别值、drop_target_to_json、两入口)不再罩豁免
-//! ——编译器自证活性,unix 门(cargo clippy -- -D warnings)对新增死码
-//! 照常报红。解析真身若在 unix 浮现(unix 拖出落点解析,当前无此票)
-//! 即摘对应项豁免。
+//! 逐项化(T11 顺手项):真正 unix-lib 死码的七处(两变体 + 四纯函数 +
+//! KnownFolder 枚举)各挂 `#[cfg_attr(not(windows), allow(dead_code))]`
+//! + 消费面注,其余条目(DropTarget 判别值、drop_target_to_json、两入口)
+//! 不再罩豁免——编译器自证活性,unix 门(cargo clippy -- -D warnings)
+//! 对新增死码照常报红。解析真身若在 unix 浮现(unix 拖出落点解析,当前
+//! 无此票)即摘对应项豁免。
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
