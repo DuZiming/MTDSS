@@ -1,0 +1,60 @@
+# V4-3 实机场产物(v4p3 波,1.7.0 线;2026-12-15)
+
+**单源=release 派跑 run [49552697909](https://github.com/DuZiming/MTDSS/actions/runs/49552697909)**
+(`gh workflow run release.yml --ref v4p3` @ `4bebf50`,七 job 全绿:check /
+build-windows / build-linux / build-macos / build-ui-linux / build-ui-macos /
+publish;dispatch 不建 GH Release(tag 门未触发),publish 的 VPS 臂因 deploy
+secrets 缺位按守卫 self-skip——零 VPS 写入、零 release 副作用)。
+
+包本体**不入库**(artifacts/ 无 ignore 规则,按 v4p1-field 先例 untracked 不 add);
+本 README+sha256 侧车入库。冒烟手册=`docs/smoke-v4p3.md`(§A-§I+实机协助清单)。
+
+## 五端包(2026-12-15,基座 v4p3@4bebf50 = T13 版本 1.7.0 终态)
+
+| 文件 | 大小 (B) | sha256 | 用途/面 |
+|---|---|---|---|
+| `Synshu_1.7.0_x64-setup.exe` | 10,553,871 | `ad4d9e97b0684e8f03419d6bf97d379a3cf67218b87ee1d42e1aeddbba46326a` | Windows NSIS 安装包(内嵌 mtdssd.exe 22,047,232 B) |
+| `Synshu_1.7.0_amd64.AppImage` | 97,585,656 | `5b1ebab9884b2d85baf2271bec61db63627cda63e278596a8b5864ae88cafec3` | Linux 图形(linuxdeploy 全量捆依赖;内嵌 mtdssd 31,755,209 B @ `usr/lib/Synshu/`) |
+| `Synshu_1.7.0_aarch64.dmg` | 12,682,404 | `89d8aa48fb420fa434856ffb1d234337053aa9636e38fa3daecaf1c53a18f68c` | macOS 图形(Apple Silicon;内嵌 mtdssd 23,084,368 B @ `Contents/Resources/`) |
+| `mtdss-1.7.0-x86_64-linux.tar.gz` | 12,110,049 | `e4760e49f99106b32211d0404e82835b31e6163d41293039da3af66bcdcd10b8` | Linux CLI tar(mtdss 4,108,736 B + mtdssd 31,736,736 B) |
+| `mtdss-1.7.0-aarch64-macos.tar.gz` | 9,834,610 | `9166697aecb9eaf7c0cbce9c4930ade30e830ba92aa39d76f37677d383f5a1d4` | macOS CLI tar(aarch64) |
+
+同 run 附三 manifest(`mtdss-sign` ed25519,公钥=vars.MTDSS_UPDATE_PUBKEY
+`e0342ba5…d0a9ca16`):
+
+- `manifest.json`(win,475 B)→ 资产 URL `https://www.mtdss.top/dl/win/1.7.0/…`(旧布局,名已对齐 Synshu_)
+- `manifest-linux.json`(483 B)→ `https://www.mtdss.top/dl/synshu/linux/1.7.0/…`
+- `manifest-macos.json`(481 B)→ `https://www.mtdss.top/dl/synshu/macos/1.7.0/…`
+
+## 验证记录(2026-12-15,本机)
+
+1. **sha256 三方对齐**(三 UI 件):下载字节 sha256 == manifest `platforms.*.sha256`
+   字段 == manifest `size` 字段,逐字节一致(setup/AppImage/dmg 三件同法)。
+2. **签名本地复验**:本仓 `target/release/mtdss-sign.exe verify --manifest … --pubkey`
+   → `OK: signature valid for version 1.7.0` ×3(T12 演练法;CI 三 job 内各一
+   行同词为第二证)。
+3. **双 env 烤入(binary strings,T12 法)**:
+   - **AppImage**:`--appimage-extract`(WSL)→ `usr/lib/Synshu/mtdssd`:更新基址
+     `https://www.mtdss.top/dl/synshu` 在;更新公钥 hex 在;`.invalid` 占位 **0**。
+   - **dmg**(7z 解):`Contents/Resources/mtdssd`:更新基址在;公钥在;`.invalid` **0**。
+   - **Windows setup**(7z 解 NSIS):内嵌 mtdssd.exe 更新基址/公钥**缺位**=
+     `https://mtdss-update.invalid` 兜底(fail-closed;build-windows 双 env 烤入
+     缺位=T12 挂账票,runbook 266 既有裁定,非本波回归)。
+   - **两 tar**:mtdssd/mtdss 均无生产 URL/公钥(设计态 fail-closed:`qr?t=` 与
+     `dl/#` 两代码字面在场,`mtdss-update.invalid` 兜底;不注入 PUBKEY)。
+   - 代码字面甄别:`https://www.mtdss.top/qr?t=`(扫码)与 `https://www.mtdss.top/dl/#`
+     (download_page,T5)是代码常量,三端共有;`/dl/synshu` 后缀串为 UI job
+     构建期注入独有,即烤入判据。
+4. **布局复核**:`--appimage-extract` → `usr/lib/Synshu/mtdssd`(T12 双串验证
+   串1 同落点=ui 壳 bundled_daemon_candidate 桥候选位);dmg 7z 解 →
+   `Synshu.app/Contents/{MacOS/Synshu, Resources/mtdssd}` 双存在(CI dmg 布局
+   验证步同判据,本机复证)。
+
+## 实机验收入口
+
+- 手册:`docs/smoke-v4p3.md`(§A 装机即用→§B 共同面→§C 预览→§D 剪切板六项→
+  §E macOS 同构→§F 混跑→§G 退路门→§H Wayland→§I 回归;文末实机协助清单
+  ①-⑭ 给「怎么跑/回传什么」)。
+- 依赖清单(装 AppImage 前一条命令)见 `artifacts/dl-page/download-page-copy.md`
+  / `docs/manual-linux.md` §2.2(含 gstreamer 三件,T14 对齐 spec §13#11 词面)。
+- Mac 首启 Gatekeeper 引导见下载页 macOS 段(dmg 未签名公证,spec §12 非目标)。
