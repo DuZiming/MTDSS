@@ -42,7 +42,7 @@
 - **依赖一条命令**(Ubuntu/Debian 系):
 
   ```bash
-  sudo apt install -y libfuse3-3 libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3
+  sudo apt install -y fuse3 libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3
   ```
 
 - **FUSE 运行时要求**:AppImage 靠 FUSE 挂载自身;无 FUSE 环境可 `--appimage-extract` 后运行 `squashfs-root/AppRun`。双击报 `libfuse2` 类错误时补装 `libfuse2`(Ubuntu 24.04 为 `libfuse2t64`)。

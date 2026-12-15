@@ -38,12 +38,12 @@ chmod +x Synshu_1.7.0_amd64.AppImage
 AppImage 已捆绑绝大部分链接库,但托盘/剪切板/窗口面依赖下列系统组件,装齐一行即可:
 
 ```bash
-sudo apt install -y libfuse3-3 libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3
+sudo apt install -y fuse3 libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3
 ```
 
 - Ubuntu 24.04 个别包名带 `t64` 后缀(如 `libayatana-appindicator3-1t64`),apt 报找不到时按提示名安装。
 - 双击若报 `libfuse2` 类错误(AppImage 外层挂载运行时与 2.2 的 fuse3 是两回事),补装 `libfuse2`(24.04 为 `libfuse2t64`),或走 2.1 的 `--appimage-extract` 免挂载路线。
-- 各包用途:`libfuse3-3` = 剪切板文件粘贴(fuse3 挂载);`libgtk-3-0` + `libwebkit2gtk-4.1-0` = 窗口与内嵌页面;`libayatana-appindicator3-1` = 系统托盘(SNI);`libxdo3` = 托盘自动化(X11)。
+- 各包用途:`fuse3` = 剪切板文件粘贴(fusermount3 挂载助手 + libfuse3 共享库);`libgtk-3-0` + `libwebkit2gtk-4.1-0` = 窗口与内嵌页面;`libayatana-appindicator3-1` = 系统托盘(SNI);`libxdo3` = 托盘自动化(X11)。
 
 ### 2.3 系统托盘与开机自启
 
@@ -78,7 +78,7 @@ xattr -dr com.apple.quarantine /Applications/Synshu.app
 
 ```bash
 # 解压(包内:mtdss、mtdssd、README.txt)
-tar xzf mtdss-1.2.1-x86_64-linux.tar.gz -C ~/.local/opt/mtdss
+tar xzf mtdss-1.7.0-x86_64-linux.tar.gz -C ~/.local/opt/mtdss
 
 # 建议把两个二进制放进 PATH(符号链接即可)
 mkdir -p ~/.local/bin
@@ -111,7 +111,7 @@ mtdss ls <对端device_id>        # 浏览对端文件
 
 - 单实例:数据目录下有 `daemon.lock`,重复启动会被拒;IPC 套接字在 `~/.mtdss/daemon.sock`。
 - 日志级别:环境变量 `RUST_LOG`(缺省 `info`,排障用 `RUST_LOG=debug`)。
-- 启动日志里有一行 `更新通道配置(base/pubkey/ca)`:Linux tar 版按设计不烤更新公钥,`pubkey=false` 属正常(见 §8)。
+- 启动日志里有一行 `更新通道配置(base/pubkey/ca)`:Linux tar 版按设计不烤更新公钥,`pubkey=false` 属正常(见 §9)。
 
 ### 服务器/常驻机推荐:systemd 用户服务
 
