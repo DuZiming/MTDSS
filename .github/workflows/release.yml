@@ -199,6 +199,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # V4-3 起 daemon Linux 编译面(演练实证,沿 ci.yml test job T3 裁定):
+      # 托盘 gtk-sys 构建探针需 libgtk-3-dev;fuser 0.15 default=libfuse 特性
+      # 探针需 libfuse3-dev(WSL 门有 fuse3.pc 故本地绿,bare runner 无 → 红两连)。
+      - name: Install Linux system deps (gtk3 dev for tray, fuse3 for fuser)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libfuse3-dev
+
       # tar 平台无自动更新能力:不注入 MTDSS_UPDATE_PUBKEY,daemon 更新侧 fail-closed
       - name: 构建 mtdss / mtdssd(release)
         run: cargo build --release -p mtdss-cli -p mtdss-daemon
@@ -266,14 +274,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # T1 WSL 实测 apt 集(libwebkit2gtk-4.1 / appindicator / ssl / xdo)+
-      # librsvg2(Tauri 官方 Linux 前置)+ zsync(plugin-appimage 产 .zsync 用,
-      # T1 实测缺它 plugin-appimage 不通)
+      # apt 集:T1 WSL 实测四件(libwebkit2gtk-4.1 / appindicator / ssl / xdo)
+      # + librsvg2(Tauri 官方 Linux 前置)+ zsync(T1 实测 plugin-appimage 出
+      # .zsync 必需)+ gtk3/fuse3(daemon 编译面——本 job 顺带编 bundled mtdssd,
+      # 同 build-linux 步裁定;ci.yml ui job 无此两件因其只编 src-tauri)
       - name: 系统依赖(Tauri Linux 打包面)
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            libssl-dev libxdo-dev librsvg2-dev zsync
+            libgtk-3-dev libfuse3-dev libssl-dev libxdo-dev librsvg2-dev zsync
 
       # 双 env 烤入(文件头纪律):UI 壳 daemon 更新面指 /dl/synshu 段
       - name: 构建 mtdssd / mtdss-sign(release,双 env 烤入)
