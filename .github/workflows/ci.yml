@@ -34,11 +34,14 @@ jobs:
       # dlopen,不链接——见 crates/daemon/Cargo.toml 桌面托盘段注)。
       # V4-3 T8:xvfb(门内 X11 剪切板 e2e clipx11_xvfb 的真 X 事件流;
       # 测试自带 env+DISPLAY 门,缺席即跳)。
-      - name: Install Linux system deps (gtk3 dev for daemon tray, xvfb for X11 clip e2e)
+      # V4-3 T12 演练补包(ci run 49514941347 实证三臂同红):fuse3=fuser 0.15
+      # default=libfuse 特性 build.rs 硬探 fuse3 pkg-config(T7 FUSE 面);
+      # xdo=tray-icon→muda 链接 -lxdo(T3 托盘 muda 链接面)。
+      - name: Install Linux system deps (gtk3 dev for daemon tray, fuse3 for fuser, xdo for muda, xvfb for X11 clip e2e)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev xvfb
+          sudo apt-get install -y libgtk-3-dev libfuse3-dev libxdo-dev xvfb
 
       - run: cargo test --workspace
       # X11 剪切板 e2e(V4-3 T8):门内(env+DISPLAY)真 X 事件流,与全量
@@ -67,10 +70,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # V4-3 T3:同 test job——daemon 托盘 Linux SNI 的 gtk-sys 构建探针。
-      - name: Install Linux system deps (gtk3 dev for daemon tray)
+      # V4-3 T12 演练补包(同 test job 注):fuse3=fuser 0.15 default=libfuse
+      # 特性 build.rs 硬探 fuse3 pkg-config(T7 FUSE 面);xdo=tray-icon→muda
+      # 链接 -lxdo(T3 托盘 muda 链接面)。
+      - name: Install Linux system deps (gtk3 dev for daemon tray, fuse3 for fuser, xdo for muda)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev
+          sudo apt-get install -y libgtk-3-dev libfuse3-dev libxdo-dev
 
       # mtdss-daemon 产出 mtdssd 二进制:矩阵两侧各驱动常驻 daemon,
       # 并覆盖 CLI connect_or_spawn 自动拉起门禁用例。
@@ -100,11 +106,14 @@ jobs:
       # gtk3/soup3/javascriptcore 的 pkg-config 面)、ayatana appindicator
       # (托盘编译面)、xdo、ssl、编译工具链。libgtk-3-dev 显式列出(V4-3
       # T3:daemon 托盘 Linux SNI 的 gtk-sys 构建探针,不赌 webkit 的传递)。
-      - name: Install Linux system deps (webkit2gtk/appindicator/xdo/ssl)
+      # libfuse3-dev(V4-3 T12 演练补包):本臂 pre-tauri cargo build 编
+      # bundled daemon(-p mtdss-daemon),fuser 0.15 default=libfuse 特性
+      # build.rs 硬探 fuse3 pkg-config(T7 FUSE 面)——release.yml 同裁定。
+      - name: Install Linux system deps (webkit2gtk/appindicator/xdo/ssl/fuse3)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libgtk-3-dev libxdo-dev libssl-dev build-essential
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libgtk-3-dev libxdo-dev libfuse3-dev libssl-dev build-essential
 
       - uses: actions/setup-node@v4
         with:

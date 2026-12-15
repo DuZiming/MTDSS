@@ -286,13 +286,16 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             libgtk-3-dev libfuse3-dev libssl-dev libxdo-dev librsvg2-dev zsync
 
-      # 双 env 烤入(文件头纪律):UI 壳 daemon 更新面指 /dl/synshu 段
+      # 双 env 烤入(文件头纪律):UI 壳 daemon 更新面指 /dl/synshu 段。
+      # dl_base 单一拼写:烤入值与 manifest --url-base 同取 job 级 DL_BASE
+      #(needs.check.outputs 只出现在 job env 定义一处),防单点改值时
+      # daemon 烤入 URL 与 manifest url 脱钩(两者恒等是设计不变量)。
       - name: 构建 mtdssd / mtdss-sign(release,双 env 烤入)
         run: cargo build --release -p mtdss-daemon -p mtdss-sign
         env:
           MTDSS_UPDATE_PUBKEY: ${{ vars.MTDSS_UPDATE_PUBKEY }}
           MTDSS_SIGNALING_URL: https://www.mtdss.top
-          MTDSS_UPDATE_URL: ${{ needs.check.outputs.dl_base }}/synshu
+          MTDSS_UPDATE_URL: ${{ env.DL_BASE }}/synshu
 
       - uses: actions/setup-node@v4
         with:
@@ -411,13 +414,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # 双 env 烤入(文件头纪律)
+      # 双 env 烤入(文件头纪律;dl_base 单一拼写同 build-ui-linux 步注)
       - name: 构建 mtdssd / mtdss-sign(release,双 env 烤入)
         run: cargo build --release -p mtdss-daemon -p mtdss-sign
         env:
           MTDSS_UPDATE_PUBKEY: ${{ vars.MTDSS_UPDATE_PUBKEY }}
           MTDSS_SIGNALING_URL: https://www.mtdss.top
-          MTDSS_UPDATE_URL: ${{ needs.check.outputs.dl_base }}/synshu
+          MTDSS_UPDATE_URL: ${{ env.DL_BASE }}/synshu
 
       - uses: actions/setup-node@v4
         with:
