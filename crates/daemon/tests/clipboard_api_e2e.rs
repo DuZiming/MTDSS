@@ -739,8 +739,20 @@ async fn capture_text_ingests_and_broadcasts() {
 /// 非 Linux = 固定「手动导入不可用」面。真 compositor 的成功面(含
 /// capture_get mode 字段)归实机轮(testvm PENDING-USER);装配面单测
 /// = clipwayland 决策表。
+///
+/// **活 compositor 主机守卫**(评审 Important#1):WAYLAND_DISPLAY 在场
+/// = 可能真读真机剪切板且系统板非空时 capture_now **真导入**(unwrap_err
+/// 必错假设翻车)——与「测试零机器副作用」纪律相抵,env 门跳过(与
+/// clipwayland 内联单测 wl_read_without_compositor 的同款守卫对齐);
+/// 无 WAYLAND_DISPLAY(WSL 裸 shell/CI)无此面,照常钉业务错。非 Linux
+/// 恒固定业务错面(零环境依赖),照常跑。
 #[tokio::test]
 async fn capture_now_without_assembled_layer_is_business_error() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        eprintln!("skip: WAYLAND_DISPLAY 在场(活 compositor),capture_now 会触真板读取/导入");
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
     let c = IpcClient::connect(home.path()).await.unwrap();

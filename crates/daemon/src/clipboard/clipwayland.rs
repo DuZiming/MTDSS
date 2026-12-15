@@ -239,8 +239,43 @@ mod linux {
     }
 
     // -----------------------------------------------------------------------
-    // 探测面(装配期一次性)
+    // 探测面(装配期一次性;有界——僵死 compositor/socket 不阻启动链)
     // -----------------------------------------------------------------------
+
+    /// 单探测死线(评审 Important#2):正常探测毫秒级;僵死 compositor
+    /// (socket 受理不应答)面收口在此——T8「headless 在线程内降级、不
+    /// 阻 daemon 主链」不变量的装配期对等面。两探测最坏 2×死线 = 4s 有
+    /// 界,只落在病态环境。
+    const PROBE_DEADLINE: Duration = Duration::from_secs(2);
+
+    /// 有界探测包裹(独立线程 + `recv_timeout` 死线):超时 = 返回保守
+    /// 降级值(data-control → NoWayland / X → 不可连,沿既有决策链自然
+    /// 落桥/Manual),探测线程**遗弃不 join**——泄漏有界且无害(连接随
+    /// 线程完成自灭,进程生命周期面);spawn 失败 = 直接保守降级值。
+    fn bounded<T: Send + 'static>(
+        probe: &str,
+        fallback: T,
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        match std::thread::Builder::new()
+            .name(format!("mtdss-clip-probe-{probe}"))
+            .spawn(move || {
+                let _ = tx.send(body());
+            }) {
+            Ok(_) => match rx.recv_timeout(PROBE_DEADLINE) {
+                Ok(v) => v,
+                Err(_) => {
+                    tracing::warn!(probe, secs = PROBE_DEADLINE.as_secs(), "探测超时,保守降级(不阻启动链)");
+                    fallback
+                }
+            },
+            Err(err) => {
+                tracing::warn!(probe, error = %err, "探测线程启动失败,保守降级");
+                fallback
+            }
+        }
+    }
 
     /// data-control 协议探测(wl-clipboard-rs 直驱:`get_mime_types_ordered`
     /// 的错误面即能力面;探测本身是一次真连接 + offer 往返,装配期一次性
@@ -288,8 +323,11 @@ mod linux {
             set_active_layer(LayerKind::X11);
             return crate::clipboard::clipx11::start(state);
         }
-        let probe = probe_data_control();
-        let x_ok = probe != DataControlProbe::Supported && x_reachable();
+        // 探测有界(评审 Important#2):僵死 compositor/X server 不无限
+        // 期阻塞启动链——超时保守降级沿决策链自然落桥/Manual。
+        let probe = bounded("data-control", DataControlProbe::NoWayland, probe_data_control);
+        let x_ok = probe != DataControlProbe::Supported
+            && bounded("x-reachable", false, x_reachable);
         match decide_strategy(StrategyEnv { data_control: probe, x_reachable: x_ok }) {
             Strategy::DataControl => {
                 tracing::info!("Wayland 剪切板:data-control 协议在场,起 DataControl 层");
