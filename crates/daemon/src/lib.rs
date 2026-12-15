@@ -773,9 +773,22 @@ impl Daemon {
             // 机器副作用纪律不变;门内 e2e clipx11_xvfb.rs 自带 env 门并
             // 经 doc(hidden) 缝显式起)。--no-tray 即 headless 形态,交互
             // 面(托盘/热键/捕获)一并缺席,api 命令缓冲/满弃无害空转
-            // (T7 cmd 注)。macOS 面归 T10。
+            // (T7 cmd 注)。macOS 面归 T10(下方 clipmac 臂)。
             #[cfg(target_os = "linux")]
             if !crate::clipboard::clipwayland::assemble_and_start(state.clone()) {
+                tracing::debug!("剪切板层接收端已被领走,跳过重复启动");
+            }
+            // 剪切板系统层(V4-3 T10,仅 macOS):与托盘同门。AppKit/
+            // Carbon 全量主线程亲和——start 恰一次领取 clip_cmd 接收端存
+            // 进程级槽,主线程托盘泵(macos_tray_body)每拍 pump_tick 消
+            // 费(命令缝/changeCount 500ms 档轮询/下载落箱回写/T11 同面
+            // 热键)。测试 daemon(e2e opts 恒 tray:false)不起层(零机
+            // 器副作用纪律不变);托盘宿主缺席(测试/嵌入形态)槽滞留,
+            // api 命令缓冲/满弃无害空转(T7 cmd 注)。文件臂:T0 尖刺裁
+            // 定退路——远端条目下载落收件箱后真 file URL 入板(M3 文件承
+            // 诺 Finder 不消费;spec §4 风险#2 预案,结构不变语义降级)。
+            #[cfg(target_os = "macos")]
+            if !crate::clipboard::clipmac::start(state.clone()) {
                 tracing::debug!("剪切板层接收端已被领走,跳过重复启动");
             }
         }

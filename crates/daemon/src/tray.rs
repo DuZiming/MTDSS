@@ -950,27 +950,30 @@ pub(crate) fn spawn_tray(
 /// 时挪后台线程(见 crates/daemon/src/main.rs macOS 入口注)。
 #[cfg(target_os = "macos")]
 pub fn macos_tray_main(rx: std::sync::mpsc::Receiver<TrayRequest>) -> ! {
-    while let Ok(req) = rx.recv() {
-        // 装配/运行期 panic(AppKit 异常面)= 降级无托盘:catch 后留痕,
-        // 守护进程照常服务(spec「托盘缺席不失败」口径)。
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Err(err) = macos_tray_body(req) {
-                tracing::error!(error = format!("{err:#}"), "macOS 托盘装配失败,无托盘模式继续");
-            }
-        }));
-        if let Err(panic) = outcome {
-            tracing::error!(
-                panic = format!("{panic:?}"),
-                "macOS 托盘宿主 panic,无托盘模式继续"
-            );
+    // 单请求形态(V4-3 T10 顺手收口:原 while-let 外环永不迭代——内环
+    // park 挂起至 process::exit,clippy never_loop deny 实红;语义不变
+    // 的直陈改写,发送端进程级单例,接收 Err 即不可达)。
+    let Ok(req) = rx.recv() else {
+        unreachable!("托盘请求通道发送端为进程级单例,不会先行消亡")
+    };
+    // 装配/运行期 panic(AppKit 异常面)= 降级无托盘:catch 后留痕,
+    // 守护进程照常服务(spec「托盘缺席不失败」口径)。
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Err(err) = macos_tray_body(req) {
+            tracing::error!(error = format!("{err:#}"), "macOS 托盘装配失败,无托盘模式继续");
         }
-        // 本请求已收尾(退出标志置位 → 泵环 break):守护侧主导退出,
-        // 本线程挂起至 process::exit
-        loop {
-            std::thread::park();
-        }
+    }));
+    if let Err(panic) = outcome {
+        tracing::error!(
+            panic = format!("{panic:?}"),
+            "macOS 托盘宿主 panic,无托盘模式继续"
+        );
     }
-    unreachable!("托盘请求通道发送端为进程级单例,不会先行消亡")
+    // 请求已收尾(退出标志置位 → 泵环 break):守护侧主导退出,
+    // 本线程挂起至 process::exit
+    loop {
+        std::thread::park();
+    }
 }
 
 /// macOS 托盘宿主主体:AppKit 会话(T0 模式)→ 菜单与图标 → runMode 泵
@@ -1053,6 +1056,27 @@ fn macos_tray_body(req: TrayRequest) -> anyhow::Result<()> {
         loop {
             if quit.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
+            }
+            // 剪切板系统层泵拍(V4-3 T10):AppKit/Carbon 全量主线程亲和,
+            // 托盘泵每拍复用——命令缝排干/changeCount 500ms 档轮询/下载落
+            // 箱回写(槽未置 = 启动竞窗/宿主缺席的空转面,clipmac 内收敛)。
+            #[cfg(target_os = "macos")]
+            crate::clipboard::clipmac::pump_tick();
+            // NSEvent 排干(V4-3 T10 实机返工):runMode 泵只跑 runloop 源
+            // 与定时器,不拉 NSApp 事件队列——Carbon RegisterEventHotKey 的
+            // 热键事件(HIToolbox 挂在 NSApp 事件流上)须由 nextEvent 泵出
+            // 再 sendEvent 派发,否则注册成功而事件永不到达(deadline =
+            // distantPast 非阻塞排干,与 Windows 泵排干同款纪律)。
+            #[cfg(target_os = "macos")]
+            {
+                while let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    objc2_app_kit::NSEventMask::KeyDown,
+                    Some(&NSDate::distantPast()),
+                    unsafe { NSDefaultRunLoopMode },
+                    true,
+                ) {
+                    app.sendEvent(&ev);
+                }
             }
             // 菜单事件:muda 在菜单 action 回调里转入全局通道,此处逐条消化
             while let Ok(event) = MenuEvent::receiver().try_recv() {

@@ -86,8 +86,10 @@ windows = { version = "0.62", features = [
 # V4-2 T8 capture 缩略图预算面:JPEG 解码+重编码(Shell q90 产物与远端
 # 字节超 64 KiB 帽时的步降收口;仅 jpeg 特性,免默认全家桶)。V4-1
 # 「Windows 依赖图零增」注的范畴是缩略图**生成**(Shell COM 不动);capture
-# 的字节面预算需要进程内 JPEG 重编,纯 Rust 零 C 依赖。
-image = { version = "0.25", default-features = false, features = ["jpeg", "bmp"] }
+# 的字节面预算需要进程内 JPEG 重编,纯 Rust 零 C 依赖。bmp = 位图条目归
+# 一/png = 剪切板位图纯缝(T10 起 clip_parse 的 PNG↔DIB 归一跨平台编译
+# ——clipmac 消费面经三平台共用模块入图,Windows 特性面随动)。
+image = { version = "0.25", default-features = false, features = ["jpeg", "bmp", "png"] }
 # 文档目录解析(V3-2):收件箱默认落点 文档\MTDSS
 dirs.workspace = true
 # 托盘线程的 win32 消息泵(与 tray-icon 内部实现同源,版本对齐其依赖)
@@ -159,16 +161,36 @@ wl-clipboard-rs = "0.9.5"
 # (NSRunLoop runMode:beforeDate 截短 + AppKit Accessory 政策;托盘本体
 # 仍走 tray-icon,objc2 直依仅为泵环)。0.6/0.3 与 tray-icon 传递依赖
 # 同版(特性并集),零新增下载;纯 Rust 绑定,零系统依赖。
+# T10 剪贴板系统层(clipmac)同节扩特性:NSPasteboard(捕获/写回)、
+# NSBitmapImageRep(TIFF→PNG 归一,AppKit API)、NSBundle(toast 身份
+# )及 Foundation 面的 NSData/NSURL/NSArray/NSString/NSDictionary
+# (板面字节/file URL/串表)。版本沿 T0 尖刺裁定(尖刺 Cargo.toml 同
+# 0.6/0.3 实证形态)。
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSDate",
     "NSRunLoop",
+    "NSData",
+    "NSURL",
+    "NSArray",
+    "NSString",
+    "NSDictionary",
+    "NSBundle",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication",
     "NSRunningApplication",
+    "NSPasteboard",
+    "NSBitmapImageRep",
+    "NSImageRep",
+    "NSEvent",
 ] }
+# macOS 系统通知(V4-3 T10;T0 尖刺同版 0.6,M4 判据实证 .app 形态身份
+# 正确):远端文件拉取退路的「正在拉取 N 个文件…」/失败 toast 卡面。
+# 两坑已录(T0 报告 §三.1):调用须后台线程 + asynchronous(true)——
+# 消费面 clipmac::toast 已按此形态封装。
+mac-notification-sys = "0.6"
 
 # 托盘/自启测试直读 HKCU Run 键(集成测试是独立 crate,须自带 dev-dep)
 [target.'cfg(windows)'.dev-dependencies]

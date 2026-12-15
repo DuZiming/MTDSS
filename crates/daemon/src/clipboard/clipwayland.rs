@@ -487,7 +487,7 @@ mod linux {
         }
         if has(cp::T_PNG) {
             if let Some(bytes) = receive_offer_mime(offer, cp::T_PNG) {
-                if let Some(dib) = x11::png_to_dib(&bytes) {
+                if let Some(dib) = cp::png_to_dib(&bytes) {
                     if let Some(entry) = capture::build_image_entry(&store, &device, dib, now) {
                         return Some(entry);
                     }
@@ -601,7 +601,7 @@ mod linux {
                     tracing::warn!("文字写回失败(data-control copy;不覆写现行板)");
                 }
             }
-            ClipCmd::SetImage(dib) => match x11::dib_to_png(&dib) {
+            ClipCmd::SetImage(dib) => match cp::dib_to_png(&dib) {
                 Some(png) => {
                     let echo_id = crate::clipboard::image_entry_id(&dib);
                     if wl_copy_png(&png).is_ok() {
@@ -960,7 +960,7 @@ mod linux {
             }
         }
         if let Some(png) = &snap.png {
-            if let Some(dib) = x11::png_to_dib(png) {
+            if let Some(dib) = cp::png_to_dib(png) {
                 if let Some(entry) = capture::build_image_entry(&store, &device, dib, now) {
                     return Some(entry);
                 }

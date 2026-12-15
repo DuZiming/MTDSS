@@ -200,11 +200,9 @@ pub(crate) fn build_files_entry_with_thumbs(
 /// R5 位图条目捕获帽:DIB 原始字节上限(4K 全屏 RGBA ≈ 32 MiB 超帽
 /// 跳过;常规窗口截图/画图拷图 1-8 MiB 远在帽内)。同步批量熔断 32 MiB
 /// 同量级,单条目不破面。
-// 位图捕获岛(R5):生产消费面=clipwin CF_DIB 臂(Windows 消息窗),
-// 非 Windows lib 面零消费者——测试虽跨平台用,但 clippy 按 lib 单元
-// 验死码,故岛成员挂 not(windows) allow(dead_code) 门(build_text_entry
-// v4p2m 得跨平台生产消费后摘门的镜像处置)。
-#[cfg_attr(not(windows), allow(dead_code))]
+// 位图捕获岛(R5 起,T10 扩全量):生产消费面 = clipwin CF_DIB 臂 +
+// clipx11/clipwayland PNG 归一臂 + clipmac(T10)同臂——三平台 lib 面
+// 皆有消费者。
 pub(crate) const IMAGE_DIB_CAP: usize = 24 * 1024 * 1024;
 
 /// R5 位图条目装配(CF_DIB 捕获;纯函数 + store 落缩略/DIB blob(终审
@@ -213,7 +211,6 @@ pub(crate) const IMAGE_DIB_CAP: usize = 24 * 1024 * 1024;
 /// bpp 未压缩/RLE 均解),缩略走既有 encode_budgeted 管线(≤64 KiB 恒
 /// 收口);id=sha256(DIB) 同图幂等。解不开/超帽 = None(不入库,按
 /// 「无可捕获」落空)。
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_image_entry(
     store: &std::sync::Arc<crate::clipboard::ClipboardStore>,
     origin_device: &str,
@@ -301,9 +298,8 @@ pub(crate) async fn remote_thumbs(
 /// `capture_and_notify` 原语义抽出):跨端回声抑制(远端应用 3s 窗内同
 /// id = 远端桌面工具转写,跳过 upsert 入库不翻归属)→ store.upsert(hash
 /// 去重/max-wins)→ 本地捕获记账(R4b 双向抑制)→ 变更才通知四连。
-/// 返回条目 id(抑制面亦回 id 供调试,不计变更通知)。macOS 构建暂无
-/// 消费面(T10 层落地即摘门)。
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+/// 返回条目 id(抑制面亦回 id 供调试,不计变更通知)。消费面 =
+/// clipwin/clipx11/clipwayland/clipmac 三平台层(V4-3 T10 起全量)。
 pub(crate) fn capture_commit(
     state: &Arc<DaemonState>,
     rt: &Handle,
@@ -333,9 +329,7 @@ pub(crate) fn capture_commit(
 /// 同步完成,排程任务只做通知面;来源标 `LocalCapture`(autosync 豁免
 /// 臂:内容刚从系统剪切板读出,自动同步不回写,只入账 newest)。daemon
 /// 收尾瞬窗内运行时已拆台时 spawn 会 panic,catch_unwind 吞掉留痕(不让
-/// 泵线程带 panic 溅 stderr;变更已落 store,丢的只是一次通知)。macOS
-/// 构建暂无消费面(T10 层落地即摘门)。
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+/// 泵线程带 panic 溅 stderr;变更已落 store,丢的只是一次通知)。
 pub(crate) fn notify_changed(rt: &Handle, state: &Arc<DaemonState>, id: &str) {
     let st = Arc::clone(state);
     let id = id.to_string();
@@ -358,8 +352,7 @@ pub(crate) fn notify_changed(rt: &Handle, state: &Arc<DaemonState>, id: &str) {
 }
 
 /// 本机时钟(Unix 毫秒;时钟回拨退 0。api::clipboard_now_ms 同款口径,
-/// 平台泵层共用的小工具)。macOS 构建暂无消费面(T10 层落地即摘门)。
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+/// 平台泵层共用的小工具)。
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -417,9 +410,7 @@ fn budget_thumb(bytes: Vec<u8>) -> Option<Vec<u8>> {
 /// 的倍率面;位图卡居中渲染 ~500px+,256px 源被拉伸 = 「模糊」根因)。
 /// 1280 宽 + 384KiB 在卡面观感与同步体量间取衡(走同一 thumbs 通道,
 /// proto 帽注释随改)。
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const IMAGE_RENDER_WIDTH: u32 = 1280;
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const IMAGE_RENDER_MAX_BYTES: usize = 384 * 1024;
 
 /// 像素面预算编码(见模块注):质量步降 + 0.75× 降采样重试。恒 ≤ 帽

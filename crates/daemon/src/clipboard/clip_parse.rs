@@ -1,8 +1,9 @@
-//! 剪切板 X11 域纯解析(V4-3 T8;三平台共用:Linux clipx11 本波消费、
-//! T10 macOS 层同源复用,内联单测跨平台跑):gnome-copied-files 的
-//! copy-only 门、text/uri-list 的路径往返、TARGETS 偏好序(files →
-//! image → text,与 Windows 三序 CF_HDROP→DIB→TEXT 同构)与写回载荷的
-//! target→字节应答面。
+//! 剪切板 X11 域纯解析(V4-3 T8;三平台共用:Linux clipx11/clipwayland
+//! 本波消费、T10 macOS 层同源复用,内联单测跨平台跑):gnome-copied-files
+//! 的 copy-only 门、text/uri-list 的路径往返、TARGETS 偏好序(files →
+//! image → text,与 Windows 三序 CF_HDROP→DIB→TEXT 同构)、写回载荷的
+//! target→字节应答面与位图形态归一(PNG↔DIB,T10 自 clipx11 上移——
+//! 三平台剪贴板层的共用纯缝)。
 //!
 //! **约定与来源**:
 //! - `x-special/gnome-copied-files`:首行 = 动作(`copy` / `cut`),
@@ -18,6 +19,7 @@
 //!   (恒 copy 动作——我们只会发起复制)。未知 target = None(调用方
 //!   按协议拒绝应答)。
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 /// GNOME 文件复制意图原子(携 copy/cut 动作行)。
@@ -230,13 +232,51 @@ fn uri_list_bytes(uris: &[String]) -> Vec<u8> {
     s.into_bytes()
 }
 
+// ---------------------------------------------------------------------------
+// 位图形态归一(纯缝 + image 后端;T10 自 clipx11 上移三平台共用:位图
+// 条目模型恒 DIB,线上写回恒 PNG。消费面 = clipx11/clipwayland(Linux)
+// 与 clipmac(macos)捕获/写回两侧)
+// ---------------------------------------------------------------------------
+
+/// PNG → DIB(捕获面;image 解码 → BMP 编码 → 剥 14 字节文件头——位图
+/// 条目模型 `image_dib` 恒 DIB,Windows CF_DIB 同域)。解不开 = None
+/// (落空前进偏好序,不造坏条目)。V4-3 T8 起 Linux 层消费,T10 起
+/// macOS 层(clipmac)同缝——自 clipx11 上移本模块(三平台共用域)。
+pub(crate) fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(png).ok()?;
+    let mut bmp = Cursor::new(Vec::new());
+    img.write_to(&mut bmp, image::ImageFormat::Bmp).ok()?;
+    bmp.into_inner().get(14..).map(<[u8]>::to_vec)
+}
+
+/// DIB → PNG(写回归一;BM 头合成 → 解码 → PNG 编码——spec 写入语义
+/// 「图片=image/png(PNG 归一)」;合成面与 clipwin `build_image_entry`
+/// 的 BM 头同构)。解不开 = None(写回跳过,不覆写用户现行板)。T10 起
+/// 自 clipx11 上移本模块(三平台共用域,clipmac 写回同缝)。
+pub(crate) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let mut bmp = Vec::with_capacity(dib.len() + 14);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    let img = image::load_from_memory(&bmp).ok()?;
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        file_uri_to_path, parse_copied_files, path_to_file_uri, percent_decode,
-        target_preference, uri_list_paths, ClipPayload, TargetKind, T_COPIED_FILES, T_PNG,
-        T_STRING, T_TEXT, T_TEXT_PLAIN, T_URI_LIST, T_UTF8,
+        dib_to_png, file_uri_to_path, parse_copied_files, path_to_file_uri, percent_decode,
+        png_to_dib, target_preference, uri_list_paths, ClipPayload, TargetKind, T_COPIED_FILES,
+        T_PNG, T_STRING, T_TEXT, T_TEXT_PLAIN, T_URI_LIST, T_UTF8,
     };
+    use std::io::Cursor;
     use std::path::{Path, PathBuf};
 
     fn names(prefs: &[(TargetKind, &'static str)]) -> Vec<&'static str> {
@@ -463,5 +503,31 @@ mod tests {
             "gnome 面 = copy 动作行 + 换行表(写回恒 copy)"
         );
         assert_eq!(f.data_for_target(T_UTF8), None);
+    }
+
+    /// 位图形态归一往返(T10 自 clipx11 迁入):2x2 RGB 图经 png→dib→
+    /// png 像素保真(dib 直造 BM 头可解;畸形 = None)。Linux 层(T8 起
+    /// 消费)与 mac 层(T10)同缝,测试跨平台跑。
+    #[test]
+    fn png_dib_roundtrip() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(2, 2, |x, y| {
+            image::Rgb([(x * 100) as u8, (y * 120) as u8, 77])
+        }));
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).expect("编 PNG");
+        let png = png.into_inner();
+        let dib = png_to_dib(&png).expect("png→dib");
+        assert!(dib.len() >= 40, "DIB 至少 40 字节头");
+        let png2 = dib_to_png(&dib).expect("dib→png");
+        let back = image::load_from_memory(&png2).expect("往返 PNG 可解");
+        assert_eq!((back.width(), back.height()), (2, 2), "尺寸保真");
+        assert_eq!(
+            back.to_rgb8().into_raw(),
+            img.to_rgb8().into_raw(),
+            "像素保真"
+        );
+        // 畸形 DIB = None(写回跳过面)
+        assert!(dib_to_png(&[0u8; 8]).is_none());
+        assert!(png_to_dib(b"not a png").is_none());
     }
 }

@@ -66,7 +66,6 @@
 //!   单 target 拒应答,应用自退常规请求路径;
 //! - PRIMARY selection 不订阅(Windows 单剪切板对等;中键粘贴域不入)。
 
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -115,39 +114,9 @@ fn display_available(display_env: Option<&str>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 图片形态归一(纯缝 + image 后端;位图条目模型恒 DIB,线上写回恒 PNG)
+// 图片形态归一(纯缝,T10 起住 [`super::clip_parse`]:png_to_dib /
+// dib_to_png 三平台共用,本层经 cp:: 消费)
 // ---------------------------------------------------------------------------
-
-/// PNG → DIB(捕获面;image 解码 → BMP 编码 → 剥 14 字节文件头——位图
-/// 条目模型 `image_dib` 恒 DIB,Windows CF_DIB 同域)。解不开 = None
-/// (落空前进偏好序,不造坏条目)。V4-3 T9 起 pub(crate):DataControl
-/// 层(clipwayland)同缝复用。
-pub(crate) fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(png).ok()?;
-    let mut bmp = Cursor::new(Vec::new());
-    img.write_to(&mut bmp, image::ImageFormat::Bmp).ok()?;
-    bmp.into_inner().get(14..).map(<[u8]>::to_vec)
-}
-
-/// DIB → PNG(写回归一;BM 头合成 → 解码 → PNG 编码——spec 写入语义
-/// 「图片=image/png(PNG 归一)」;合成面与 clipwin `build_image_entry`
-/// 的 BM 头同构)。解不开 = None(写回跳过,不覆写用户现行板)。T9 起
-/// pub(crate):DataControl 层写回(image/png)同缝复用。
-pub(crate) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < 40 {
-        return None;
-    }
-    let mut bmp = Vec::with_capacity(dib.len() + 14);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&54u32.to_le_bytes());
-    bmp.extend_from_slice(dib);
-    let img = image::load_from_memory(&bmp).ok()?;
-    let mut out = Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
-}
 
 /// 自挂载回声过滤(纯函数,单测直驱):路径全落 clipfuse 根下 = 自家写
 /// 回被剪贴板管理器转写/回读,整批不捕(条目本体在 store,转写物只指
@@ -720,7 +689,7 @@ fn build_entry_from_data(
             build_text_entry(&device, &text, now)
         }
         cp::TargetKind::Image => {
-            let dib = png_to_dib(data)?;
+            let dib = cp::png_to_dib(data)?;
             crate::clipboard::capture::build_image_entry(&store, &device, dib, now)
         }
         cp::TargetKind::Files => {
@@ -842,7 +811,7 @@ fn dispatch_cmd(ctx: &mut ClipCtx, cmd: ClipCmd) {
                 tracing::debug!("剪切板确认:文字已写 X11 剪贴板(成为属主)");
             }
         }
-        ClipCmd::SetImage(dib) => match dib_to_png(&dib) {
+        ClipCmd::SetImage(dib) => match cp::dib_to_png(&dib) {
             Some(png) => {
                 let echo_id = crate::clipboard::image_entry_id(&dib);
                 if own_with_payload(ctx, ClipPayload::Png(png)) {
@@ -1171,10 +1140,9 @@ fn oneshot_read_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        cp, dib_to_png, display_available, expected_reply_target, filter_fuse_echo, png_to_dib,
-        Atoms, PendingRead, Phase,
+        cp, display_available, expected_reply_target, filter_fuse_echo, Atoms, PendingRead,
+        Phase,
     };
-    use std::io::Cursor;
     use std::path::{Path, PathBuf};
 
     /// 迟到应答归属守卫决策表(T8 评审 Important 对抗性单测):槽被新
@@ -1262,30 +1230,7 @@ mod tests {
         assert!(display_available(Some(":99")));
     }
 
-    /// PNG↔DIB 归一往返:2x2 RGB 图经 png→dib→png 像素保真(dib 直造
-    /// BM 头可解;畸形 dib = None)。
-    #[test]
-    fn png_dib_roundtrip() {
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(2, 2, |x, y| {
-            image::Rgb([(x * 100) as u8, (y * 120) as u8, 77])
-        }));
-        let mut png = Cursor::new(Vec::new());
-        img.write_to(&mut png, image::ImageFormat::Png).expect("编 PNG");
-        let png = png.into_inner();
-        let dib = png_to_dib(&png).expect("png→dib");
-        assert!(dib.len() >= 40, "DIB 至少 40 字节头");
-        let png2 = dib_to_png(&dib).expect("dib→png");
-        let back = image::load_from_memory(&png2).expect("往返 PNG 可解");
-        assert_eq!((back.width(), back.height()), (2, 2), "尺寸保真");
-        assert_eq!(
-            back.to_rgb8().into_raw(),
-            img.to_rgb8().into_raw(),
-            "像素保真"
-        );
-        // 畸形 DIB = None(写回跳过面)
-        assert!(dib_to_png(&[0u8; 8]).is_none());
-        assert!(png_to_dib(b"not a png").is_none());
-    }
+    // PNG↔DIB 归一往返单测随 T8→T10 上移住 clip_parse(三平台共用域)。
 
     /// 自挂载回声过滤:全挂载路径 = 不捕(自写回声);混合 = 剔挂载继续
     /// ;剔空 = None;空表 = None。

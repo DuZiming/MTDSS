@@ -73,17 +73,17 @@ pub mod clipfuse;
 pub(crate) mod clipx11;
 /// X11 域纯解析(V4-3 T8;三平台共用):gnome-copied-files copy-only
 /// 门、text/uri-list 往返、TARGETS 偏好序(files → image → text,与
-/// Windows 三序同构)与写回 serve 面的 target→字节装配。Linux clipx11
-/// 本波消费,T10 macOS 层同源复用;内联单测跨平台跑(不 cfg 门)。
-/// 非 Linux 构建暂无消费者,挂豁免门(T10 落地即摘)。
+/// Windows 三序同构)、写回 serve 面的 target→字节装配与位图形态归一
+/// (PNG↔DIB,T10 上移)。Linux clipx11/clipwayland 全量消费;macOS
+/// clipmac 消费位图归一双缝(T10);内联单测跨平台跑(不 cfg 门)。
+/// 非 Linux 构建挂豁免门(原子/解析面仅 Linux 生产域;豁免只罩模块,
+/// mac 消费的归一双缝在 mac 侧本就不是死码)。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod clip_parse;
 /// 自写回声表纯模块(V4-3 T8,自 clipwin 16 深语义抽出):剪切板平台层
 /// 「写系统剪切板 → 系统回声事件 → 不得再捕获」的有界记账面。Windows
-/// clipwin(u32 seq 键)与 Linux clipx11(String 条目 id 键)共用,T10
-/// macOS 同源复用;内联单测跨平台跑。macOS 构建暂无消费者,挂豁免门
-/// (T10 落地即摘)。
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+/// clipwin(u32 seq 键)、Linux clipx11/clipwayland(String 条目 id 键)
+/// 与 macOS clipmac(同 id 键,T10)共用;内联单测跨平台跑。
 pub(crate) mod echo_local;
 /// Wayland 尽力档与手动导入降级(V4-3 T9,仅 Linux):三层策略决策表
 /// (纯面跨平台单测)+ DataControl 层(wl-clipboard-rs 捕获/写回)+
@@ -91,6 +91,14 @@ pub(crate) mod echo_local;
 /// 装配门(替代 T8 的 clipx11 直起)与 api.rs capture_now/capture_get
 /// (mode 字段)。非 Linux 构建仅纯决策面编入(内联单测跨平台跑)。
 pub(crate) mod clipwayland;
+/// macOS 剪贴板系统层(V4-3 T10,仅 macOS 执行面):NSPasteboard 捕获
+/// (changeCount 500ms 档+去抖+回声)/写回三臂(文字/位图 PNG 归一/
+/// 文件双源:本机真 file URL 即刻、远端下载落收件箱 T0 退路)+ Carbon
+/// Alt+Shift+V 热键 + mac-notification-sys toast;托盘宿主泵复用
+/// (tray.rs macos_tray_body 每拍 pump_tick)。纯面(去抖/读取序/源判
+/// 定/落箱收集/回声过滤)无条件编入,内联单测跨平台跑(T10 brief
+/// Step 1)。
+pub(crate) mod clipmac;
 
 // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
 // 与存储常量(DibBlob 终审修:位图 DIB blob 引用面,store/capture/serve

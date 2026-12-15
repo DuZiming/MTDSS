@@ -2443,6 +2443,7 @@ dependencies = [
  "interprocess",
  "jpeg-encoder",
  "libc",
+ "mac-notification-sys",
  "mtdss-core",
  "mtdss-ipc",
  "mtdss-proto",
