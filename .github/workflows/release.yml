@@ -199,13 +199,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # V4-3 起 daemon Linux 编译面(演练实证,沿 ci.yml test job T3 裁定):
+      # V4-3 起 daemon Linux 编译面(演练三轮实证,沿 ci.yml T2/T3 裁定):
       # 托盘 gtk-sys 构建探针需 libgtk-3-dev;fuser 0.15 default=libfuse 特性
-      # 探针需 libfuse3-dev(WSL 门有 fuse3.pc 故本地绿,bare runner 无 → 红两连)。
-      - name: Install Linux system deps (gtk3 dev for tray, fuse3 for fuser)
+      # 探针需 libfuse3-dev(WSL 门有 fuse3.pc 故本地绿,bare runner 无 → 红);
+      # tray-icon→muda 链接 -lxdo 需 libxdo-dev(T2 ui 集 explicit,build-linux
+      # 本轮 link 阶段红出)。
+      - name: Install Linux system deps (gtk3 dev for tray, fuse3 for fuser, xdo for muda)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libfuse3-dev
+          sudo apt-get install -y libgtk-3-dev libfuse3-dev libxdo-dev
 
       # tar 平台无自动更新能力:不注入 MTDSS_UPDATE_PUBKEY,daemon 更新侧 fail-closed
       - name: 构建 mtdss / mtdssd(release)
