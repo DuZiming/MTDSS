@@ -212,6 +212,8 @@ struct Atoms {
     utf8: Atom,
     string: Atom,
     text: Atom,
+    /// 写回 serve 兼容别名(评审 minor#3;捕获偏好序不用)。
+    text_plain: Atom,
     png: Atom,
     uri_list: Atom,
     copied_files: Atom,
@@ -230,6 +232,7 @@ impl Atoms {
             utf8: one(b"UTF8_STRING")?,
             string: one(b"STRING")?,
             text: one(b"TEXT")?,
+            text_plain: one(b"text/plain")?,
             png: one(b"image/png")?,
             uri_list: one(b"text/uri-list")?,
             copied_files: one(b"x-special/gnome-copied-files")?,
@@ -238,6 +241,8 @@ impl Atoms {
     }
 
     /// 原子名 → id(clip_parse 的 `&'static str` 原子名域;未知 = None)。
+    /// text/plain 为写回 serve 兼容别名(评审 minor#3;捕获偏好序不含,
+    /// 此处仅供 serve 面 TARGETS 表/直讨译名)。
     fn atom_for(&self, name: &str) -> Option<Atom> {
         match name {
             cp::T_COPIED_FILES => Some(self.copied_files),
@@ -246,6 +251,7 @@ impl Atoms {
             cp::T_UTF8 => Some(self.utf8),
             cp::T_STRING => Some(self.string),
             cp::T_TEXT => Some(self.text),
+            cp::T_TEXT_PLAIN => Some(self.text_plain),
             _ => None,
         }
     }
@@ -285,10 +291,12 @@ fn find_v_keycodes(conn: &RustConnection) -> anyhow::Result<Vec<Keycode>> {
 // ---------------------------------------------------------------------------
 
 /// 在途捕获读(去抖单槽):TARGETS → 数据两相;遇新属主事件整槽置换
-/// (latest-wins),迟到旧应答以槽耗散丢弃。
+/// (latest-wins),迟到旧应答以 target 归属守卫耗散丢弃(见
+/// `expected_reply_target`)。
 struct PendingRead {
-    /// 读序目标属主(重启判定域)。
-    #[allow(dead_code)] // 守卫面:应答属主域恒自窗,owner 留诊断
+    /// 读序目标属主(诊断域;应答归属守卫走 target 相位校验,T8 评审
+    /// Important——SelectionNotify 无 owner 字段可校)。
+    #[allow(dead_code)]
     owner: Window,
     phase: Phase,
     /// 偏好序(TARGETS 应答后装配;[idx] = 在途请求)。
@@ -369,23 +377,27 @@ fn clipx11_thread(
     conn.xfixes_select_selection_input(win, atoms.clipboard, masks)?
         .check()
         .context("XFixes SelectionNotify 订阅失败")?;
-    // Alt+Shift+V 热键(root grab;失败仅 warn,组合键被占是常态)
+    // Alt+Shift+V 热键(root grab;失败仅 warn,组合键被占是常态)。
+    // 修饰变体四枚(评审 minor#4):精确基组 + NumLock(M2)/CapsLock
+    // (LOCK)各组合——锁位开态下照常命中;不用 AnyModifier(劫持无辜
+    // 组合)。变体逐个尽力 grab,部分被占不影响其余。
     let v_keycodes = find_v_keycodes(&conn)?;
+    let grab_masks = [
+        ModMask::M1 | ModMask::SHIFT,
+        ModMask::M1 | ModMask::SHIFT | ModMask::M2,
+        ModMask::M1 | ModMask::SHIFT | ModMask::LOCK,
+        ModMask::M1 | ModMask::SHIFT | ModMask::M2 | ModMask::LOCK,
+    ];
     let mut grab_ok = 0usize;
     for kc in &v_keycodes {
-        if conn
-            .grab_key(
-                false,
-                root,
-                ModMask::M1 | ModMask::SHIFT,
-                *kc,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )?
-            .check()
-            .is_ok()
-        {
-            grab_ok += 1;
+        for mask in grab_masks {
+            if conn
+                .grab_key(false, root, mask, *kc, GrabMode::ASYNC, GrabMode::ASYNC)?
+                .check()
+                .is_ok()
+            {
+                grab_ok += 1;
+            }
         }
     }
     if grab_ok == 0 {
@@ -455,7 +467,7 @@ fn handle_event(ctx: &mut ClipCtx, ev: Event) {
         Event::SelectionNotify(n)
             if n.selection == ctx.atoms.clipboard && n.requestor == ctx.win =>
         {
-            on_selection_reply(ctx, n.property);
+            on_selection_reply(ctx, n.target, n.property);
         }
         Event::SelectionRequest(r)
             if r.selection == ctx.atoms.clipboard && r.owner == ctx.win =>
@@ -521,12 +533,46 @@ fn start_capture(ctx: &mut ClipCtx, owner: Window) {
     });
 }
 
+/// 迟到应答归属守卫核(纯;Connection 无关,单测钉死决策表):在途槽
+/// 按相位期望的应答 target——WaitTargets 只认 targets 原子,WaitData 只
+/// 认队首数据原子(X 协议:SelectionNotify 恒回显请求 target)。槽空
+/// (去抖收口/读序完成后的残余)= None;WaitData 队首越界 = 不变量破
+/// (防御 None,调用方按丢弃面处理)。
+fn expected_reply_target(atoms: &Atoms, pending: Option<&PendingRead>) -> Option<Atom> {
+    let pending = pending?;
+    match pending.phase {
+        Phase::WaitTargets => Some(atoms.targets),
+        Phase::WaitData => pending
+            .queue
+            .get(pending.idx)
+            .and_then(|(_, name)| atoms.atom_for(name)),
+    }
+}
+
 /// ConvertSelection 应答落件(自窗属性):WaitTargets = 装配偏好序发数
 /// 据请求;WaitData = 产条目提交(落空前进偏好序)。property=None =
 /// 属主拒答/目标缺席,前进偏好序。
-fn on_selection_reply(ctx: &mut ClipCtx, property: Atom) {
+///
+/// **迟到应答归属守卫**(T8 评审 Important):槽被新属主读序置换后,旧
+/// 代应答仍会到达(requestor 恒自窗,selection/requestor 双守卫分不出
+/// 代际)——按相位校验 `n.target`(X 协议:应答恒回显请求 target;
+/// WaitTargets 只认 targets 原子,WaitData 只认队首数据原子)不匹配即
+/// 整封耗散丢弃(槽原位不动)。否则旧属主的数据应答会落进新读序的
+/// WaitData 相位 = 捕获**旧属主内容**(违反 latest-wins;Klipper 类高
+/// 频抢属主时窗口真实)。残窗(同 target 跨代重叠,如两代队首同为
+/// UTF8_STRING)窄于相位错配窗且自愈(新代应答随后照常落件入板),
+/// 面台账。
+fn on_selection_reply(ctx: &mut ClipCtx, target: Atom, property: Atom) {
+    // 归属守卫先行(槽空/不匹配 = 旧代残余,耗散丢弃,槽不消费)
+    let Some(expected) = expected_reply_target(&ctx.atoms, ctx.pending.as_ref()) else {
+        return; // 槽空:去抖收口/读序完成后的残余迟到应答,耗散丢弃
+    };
+    if target != expected {
+        tracing::debug!(target, expected, "迟到旧代应答(target 不匹配),耗散丢弃");
+        return; // 槽原位不动:新读序不被旧代应答扰动(latest-wins)
+    }
     let Some(mut pending) = ctx.pending.take() else {
-        return; // 去抖置换后的迟到旧应答:槽耗散丢弃
+        return; // 守卫已保证有槽(防御臂)
     };
     if property == x11rb::NONE {
         advance_preference(ctx, pending);
@@ -963,9 +1009,87 @@ fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{dib_to_png, display_available, filter_fuse_echo, png_to_dib};
+    use super::{
+        cp, dib_to_png, display_available, expected_reply_target, filter_fuse_echo, png_to_dib,
+        Atoms, PendingRead, Phase,
+    };
     use std::io::Cursor;
     use std::path::{Path, PathBuf};
+
+    /// 迟到应答归属守卫决策表(T8 评审 Important 对抗性单测):槽被新
+    /// 属主读序置换后,旧代应答按 target 相位校验——相位错配整封耗散丢
+    /// 弃、槽不消费(latest-wins);匹配面照常通过。Connection 无关纯核
+    /// (x11rb Atom = u32,测试内直造 Atoms/PendingRead)。
+    #[test]
+    fn late_reply_target_guard_matrix() {
+        let atoms = Atoms {
+            clipboard: 9,
+            targets: 1,
+            utf8: 2,
+            string: 3,
+            text: 4,
+            text_plain: 10,
+            png: 5,
+            uri_list: 6,
+            copied_files: 7,
+            prop: 8,
+        };
+        let slot = |phase, queue, idx| PendingRead {
+            owner: 0,
+            phase,
+            queue,
+            idx,
+            started: std::time::Instant::now(),
+        };
+        // 槽空(去抖收口/读序完成后残余)→ None = 耗散丢弃
+        assert_eq!(expected_reply_target(&atoms, None), None);
+        // WaitTargets 相位:只认 targets 原子(1)
+        let wait_targets = slot(Phase::WaitTargets, Vec::new(), 0);
+        assert_eq!(
+            expected_reply_target(&atoms, Some(&wait_targets)),
+            Some(1),
+            "TARGETS 相位只认 targets 原子"
+        );
+        // WaitData idx0:只认队首数据原子(utf8=2)
+        let wait_data0 = slot(
+            Phase::WaitData,
+            vec![
+                (cp::TargetKind::Text, "UTF8_STRING"),
+                (cp::TargetKind::Image, "image/png"),
+            ],
+            0,
+        );
+        assert_eq!(
+            expected_reply_target(&atoms, Some(&wait_data0)),
+            Some(2),
+            "WaitData 只认队首数据原子"
+        );
+        // **对抗面(置换后迟到旧应答不消费)**:新属主读序已进 WaitData,
+        // 旧代 TARGETS 应答(target=1)与旧代异 target 数据应答(target=
+        // png=5)皆不匹配期望 → 调用方整封丢弃,槽不被 take(否则旧属主
+        // 数据落进新读序 = 捕获陈旧内容,违反 latest-wins)
+        assert_ne!(
+            expected_reply_target(&atoms, Some(&wait_data0)),
+            Some(1),
+            "旧代 TARGETS 应答不得落进新读序 WaitData 相位"
+        );
+        assert_ne!(
+            expected_reply_target(&atoms, Some(&wait_data0)),
+            Some(5),
+            "旧代异 target 数据应答不得被新读序消费"
+        );
+        // 前进 idx1 后期望随队首推进(png=5)
+        let mut wait_data1 = wait_data0;
+        wait_data1.idx = 1;
+        assert_eq!(
+            expected_reply_target(&atoms, Some(&wait_data1)),
+            Some(5),
+            "偏好序前进后期望随队首推进"
+        );
+        // 防御臂:idx 越界(不变量破)→ None = 丢弃面
+        wait_data1.idx = 9;
+        assert_eq!(expected_reply_target(&atoms, Some(&wait_data1)), None);
+    }
 
     /// headless 探测(brief Step 3 钉面):DISPLAY 缺席/空 = 降级,在值
     /// = 可用。

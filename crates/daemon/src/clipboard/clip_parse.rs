@@ -32,6 +32,10 @@ pub(crate) const T_UTF8: &str = "UTF8_STRING";
 pub(crate) const T_STRING: &str = "STRING";
 /// 文字原子别名(传统读方兜底)。
 pub(crate) const T_TEXT: &str = "TEXT";
+/// 别名文字原子(serve 面;部分客户端(常见 Qt/浏览器系)直讨
+/// `text/plain`,同携 UTF-8 字节应答。不在捕获偏好序表(捕获面仍
+/// UTF8_STRING/STRING/TEXT 三序)——纯写回兼容别名。
+pub(crate) const T_TEXT_PLAIN: &str = "text/plain";
 
 /// 目标类别(与 Windows 读取三序同构:files → image → text)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,19 +196,19 @@ impl ClipPayload {
     /// 声明的 TARGETS(serve 面;TARGETS 应答的原子表来源)。
     pub(crate) fn serveable_targets(&self) -> &'static [&'static str] {
         match self {
-            Self::Text(_) => &[T_UTF8, T_STRING, T_TEXT],
+            Self::Text(_) => &[T_UTF8, T_STRING, T_TEXT, T_TEXT_PLAIN],
             Self::Png(_) => &[T_PNG],
             Self::Files(_) => &[T_URI_LIST, T_COPIED_FILES],
         }
     }
 
     /// target 原子名 → 应答字节(未知/不支持 = None,调用方按协议拒绝
-    /// 应答:SelectionNotify 回 property=None)。STRING/TEXT 同携 UTF-8
-    /// 字节(现代客户端无碍;latin1 严格读取方为极边角)。
+    /// 应答:SelectionNotify 回 property=None)。STRING/TEXT/text/plain
+    /// 同携 UTF-8 字节(现代客户端无碍;latin1 严格读取方为极边角)。
     pub(crate) fn data_for_target(&self, target: &str) -> Option<Vec<u8>> {
         match self {
             Self::Text(t) => match target {
-                T_UTF8 | T_STRING | T_TEXT => Some(t.as_bytes().to_vec()),
+                T_UTF8 | T_STRING | T_TEXT | T_TEXT_PLAIN => Some(t.as_bytes().to_vec()),
                 _ => None,
             },
             Self::Png(b) => (target == T_PNG).then(|| b.clone()),
@@ -231,7 +235,7 @@ mod tests {
     use super::{
         file_uri_to_path, parse_copied_files, path_to_file_uri, percent_decode,
         target_preference, uri_list_paths, ClipPayload, TargetKind, T_COPIED_FILES, T_PNG,
-        T_STRING, T_TEXT, T_URI_LIST, T_UTF8,
+        T_STRING, T_TEXT, T_TEXT_PLAIN, T_URI_LIST, T_UTF8,
     };
     use std::path::{Path, PathBuf};
 
@@ -406,8 +410,8 @@ mod tests {
         let t = ClipPayload::Text("回声 text".into());
         assert_eq!(
             t.serveable_targets(),
-            &[T_UTF8, T_STRING, T_TEXT],
-            "文字声明三原子"
+            &[T_UTF8, T_STRING, T_TEXT, T_TEXT_PLAIN],
+            "文字声明四原子(三经典序 + text/plain 兼容别名)"
         );
         for tgt in [T_UTF8, T_STRING, T_TEXT] {
             assert_eq!(
@@ -416,6 +420,22 @@ mod tests {
                 "{tgt} 同携 UTF-8 字节"
             );
         }
+        // text/plain 兼容别名(serve 面;同携 UTF-8 字节)
+        assert_eq!(
+            t.data_for_target(T_TEXT_PLAIN).as_deref(),
+            Some("回声 text".as_bytes()),
+            "text/plain 别名同携 UTF-8 字节"
+        );
+        // 捕获偏好序不含别名(仅 serve 兼容面;文字族取首个在场)
+        let with_alias: Vec<String> = [T_UTF8, T_TEXT_PLAIN, T_TEXT, T_STRING]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            names(&target_preference(&with_alias)),
+            vec![T_UTF8],
+            "text/plain 不入捕获偏好序(捕获仍三经典序,族内取首个在场)"
+        );
         assert_eq!(t.data_for_target("MULTIPLE"), None, "未知原子拒");
         assert_eq!(t.data_for_target("TIMESTAMP"), None);
         // 位图
