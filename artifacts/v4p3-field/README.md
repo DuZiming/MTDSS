@@ -1,6 +1,6 @@
 # V4-3 实机场产物(v4p3 波,1.7.0 线;2026-12-15)
 
-**单源=release 派跑 run [49691594361](https://github.com/DuZiming/MTDSS/actions/runs/49691594361)(linux 两件 2026-12-16 换源:产物产线钉 ubuntu-24.04 重建——首版 linuxdeploy 捆 ubuntu-latest≈26.04 系库,glibc 地板 2.4x 在 24.04 启动即崩;钉 24.04 后地板=GLIBC_2.39 恰合验收环境,win/dmg/macos-tar 三件仍系 49552697909)**
+**单源=release 派跑 run [49691594361](https://github.com/DuZiming/MTDSS/actions/runs/49691594361)(linux AppImage 2026-12-16 二次换源:钉 24.04 后再捆 gstreamer 媒体框架(bundleMediaFramework,109 插件,免 apt 开箱播放;实机场 R1 轮,testvm 24.04 X11 全实证)。此前:产物产线钉 ubuntu-24.04 重建——首版 linuxdeploy 捆 ubuntu-latest≈26.04 系库,glibc 地板 2.4x 在 24.04 启动即崩;钉 24.04 后地板=GLIBC_2.39 恰合验收环境,win/dmg/macos-tar/linux-tar 仍系 49691594361)**
 (`gh workflow run release.yml --ref v4p3` @ `4bebf50`,七 job 全绿:check /
 build-windows / build-linux / build-macos / build-ui-linux / build-ui-macos /
 publish;dispatch 不建 GH Release(tag 门未触发),publish 的 VPS 臂因 deploy
@@ -16,7 +16,7 @@ committed)。本 README+sha256 侧车入库。冒烟手册=`docs/smoke-v4p3.md`
 | 文件 | 大小 (B) | sha256 | 用途/面 |
 |---|---|---|---|
 | `Synshu_1.7.0_x64-setup.exe` | 10,553,871 | `ad4d9e97b0684e8f03419d6bf97d379a3cf67218b87ee1d42e1aeddbba46326a` | Windows NSIS 安装包(内嵌 mtdssd.exe 22,047,232 B) |
-| `Synshu_1.7.0_amd64.AppImage` | 92,768,760 | `d3d5077bf70bd96cf2075a1f20e1e96d2b932cf89b262ade889a6610d3779c10` | Linux 图形(linuxdeploy 全量捆依赖;内嵌 mtdssd 31,755,209 B @ `usr/lib/Synshu/`) |
+| `Synshu_1.7.0_amd64.AppImage` | 102,230,520 | `526d06bd7501a7d3ce88aa6a44cbd64c5e62e03328637f5f4a6b315507da598c` | Linux 图形(linuxdeploy 全量捆依赖;内嵌 mtdssd 31,755,209 B @ `usr/lib/Synshu/`) |
 | `Synshu_1.7.0_aarch64.dmg` | 12,682,404 | `89d8aa48fb420fa434856ffb1d234337053aa9636e38fa3daecaf1c53a18f68c` | macOS 图形(Apple Silicon;内嵌 mtdssd 23,084,368 B @ `Contents/Resources/`) |
 | `mtdss-1.7.0-x86_64-linux.tar.gz` | 12,115,078 | `f253c0281778920580443f1438baf5ee597ba2efa3ff29df2ce063c8968b2fea` | Linux CLI tar(mtdss 4,108,736 B + mtdssd 31,736,736 B) |
 | `mtdss-1.7.0-aarch64-macos.tar.gz` | 9,834,610 | `9166697aecb9eaf7c0cbce9c4930ade30e830ba92aa39d76f37677d383f5a1d4` | macOS CLI tar(aarch64) |
