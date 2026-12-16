@@ -4,6 +4,11 @@
     "targets": ["appimage"],
     "resources": {
       "../../target/release/mtdssd": "mtdssd"
+    },
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      }
     }
   }
 }
