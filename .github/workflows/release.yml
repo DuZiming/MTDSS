@@ -289,7 +289,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            libgtk-3-dev libfuse3-dev libssl-dev libxdo-dev librsvg2-dev zsync
+            libgtk-3-dev libfuse3-dev libssl-dev libxdo-dev librsvg2-dev zsync \
+            gstreamer1.0-libav
+          # gstreamer1.0-libav(R1 实机场):linuxdeploy 媒体框架精选集不含
+          # libav(ffmpeg 许可),H.264 无解——appimage.files 直拷 libgstlibav
+          # + libav 五件进镜像(源文件由本包提供;Ubuntu 24.04 ffmpeg 6.1
+          # soname .60/.60/.58/.4/.7)。
 
       # 双 env 烤入(文件头纪律):UI 壳 daemon 更新面指 /dl/synshu 段。
       # dl_base 单一拼写:烤入值与 manifest --url-base 同取 job 级 DL_BASE
