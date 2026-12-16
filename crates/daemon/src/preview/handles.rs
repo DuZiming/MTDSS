@@ -111,6 +111,12 @@ impl Entry {
             KeyStamp::FallbackSize(_) => (self.key.device.clone(), self.key.path.clone(), 0),
         }
     }
+
+    /// 源路径只读投影(R1 实机修:loopback /raw 的 Content-Type 推导消费。
+    /// 纯读,不 touch)。
+    pub(crate) fn path(&self) -> &str {
+        &self.key.path
+    }
 }
 
 /// 预览句柄注册表(std 锁不跨 await;open 的源构造在调用方,本表全同步)。
