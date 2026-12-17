@@ -1,0 +1,13 @@
+{
+  "version": "1.7.0",
+  "notes": "Synshu 1.7.0\n",
+  "pubdate": "2026-12-17T07:44:23Z",
+  "platforms": {
+    "macos-aarch64": {
+      "url": "https://www.mtdss.top/dl/synshu/macos/1.7.0/Synshu_1.7.0_aarch64.dmg",
+      "sha256": "348f8c249921863d429ef1b1624a8e270ef7ac9d1db7e861e9cfa8ce141cb084",
+      "size": 12752702
+    }
+  },
+  "signature": "b97eaeebcec7380eab114ae3282fcf49bc7852f4503c5d9ba85e7b497ffbc321a74ea472b6970af5fe48119568a684637f13776782e739203443e3ea8c1c6c08"
+}
