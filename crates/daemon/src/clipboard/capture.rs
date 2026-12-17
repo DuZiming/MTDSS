@@ -220,21 +220,15 @@ pub(crate) fn build_image_entry(
     if dib.len() < 40 || dib.len() > IMAGE_DIB_CAP {
         return None;
     }
-    // R2 实机修:先过规范式(恒 RGBA32)——Windows 应用 CF_DIB 任意形态
-    // 与 Linux/mac 归一形态对同图字节不同,id=sha256(DIB) 逐跳漂移成
+    // R2 实机修:先过规范式(恒 24bpp 经典 40 头)——Windows 应用 CF_DIB
+    // 任意形态与 Linux/mac 归一形态对同图字节不同,id=sha256(DIB) 逐跳漂移成
     // 跨端乒乓循环(见 clip_parse::canonical_dib 注)。规范式后同图同
     // 字节同 id,回声抑制(同 id)重新生效;幂等(Linux/mac 已是规范式,
     // 再过一次不变)。解不开 = None 语义不动。
     let dib = crate::clipboard::clip_parse::canonical_dib(&dib)?;
-    // BMP 合成:BM 头 + 大小 + 保留 0 + 像素偏移 54(40 头 + 14 文件头,
-    // 无调色板形——现代 24/32bpp 主流;带调色板的 8bpp DIB 偏移在头内
-    // 而文件头不可得,该形态解不开按 None,诚实落空)。
-    let mut bmp = Vec::with_capacity(dib.len() + 14);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&54u32.to_le_bytes());
-    bmp.extend_from_slice(&dib);
+    // BMP 合成(共享面:像素偏移随头型动态,R2 第二现场 V5/V4 头修)→
+    // 解码出真图供缩略;载荷已恒规范式(40 头无调色板),偏移 54。
+    let bmp = crate::clipboard::clip_parse::bmp_file_wrap(&dib)?;
     let img = image::load_from_memory(&bmp).ok()?;
     let thumb = encode_budgeted_within(
         img.thumbnail(IMAGE_RENDER_WIDTH, u32::MAX),

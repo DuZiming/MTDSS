@@ -244,8 +244,8 @@ fn uri_list_bytes(uris: &[String]) -> Vec<u8> {
 /// 条目模型 `image_dib` 恒 DIB,Windows CF_DIB 同域)。解不开 = None
 /// (落空前进偏好序,不造坏条目)。V4-3 T8 起 Linux 层消费,T10 起
 /// macOS 层(clipmac)同缝——自 clipx11 上移本模块(三平台共用域)。
-/// R2 实机修:输出过 [`canonical_dib`](恒 RGBA32 规范式)——三平台对
-/// 同图必须产出**同字节** DIB,否则 id 逐跳漂移(见该函数注)。
+/// R2 实机修:输出过 [`canonical_dib`](恒 24bpp 经典 40 头规范式)——
+/// 三平台对同图必须产出**同字节** DIB,否则 id 逐跳漂移(见该函数注)。
 pub(crate) fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(png).ok()?;
     let mut bmp = Cursor::new(Vec::new());
@@ -276,6 +276,44 @@ pub(crate) fn canonical_dib(dib: &[u8]) -> Option<Vec<u8>> {
     bmp.into_inner().get(14..).map(<[u8]>::to_vec)
 }
 
+/// DIB 像素区字节偏移(相对 DIB 起点即 BITMAPINFOHEADER 起点):已知
+/// 头型 biSize ∈ {40,52,56,64,108,124} → 14+biSize 基准,再叠 8bpp 及
+///以下调色板(clrUsed×4,0 视为 2^bpp 全表)与 40 头 + BI_BITFIELDS(3)
+/// 的 12 字节通道掩码;未知头型 = None(落空语义,不造坏条目)。R2 第二
+/// 现场根修:WinForms/GDI+ 写 CF_DIB 带 V5/V4 头,合成面硬编码 54 会把
+/// 头尾零段当像素读成黑图。
+fn dib_pixel_offset(dib: &[u8]) -> Option<usize> {
+    let hdr = u32::from_le_bytes(dib.get(0..4)?.try_into().ok()?) as usize;
+    if !matches!(hdr, 40 | 52 | 56 | 64 | 108 | 124) || dib.len() < hdr {
+        return None;
+    }
+    let bpp = u16::from_le_bytes(dib.get(14..16)?.try_into().ok()?) as usize;
+    let comp = u32::from_le_bytes(dib.get(16..20)?.try_into().ok()?) as usize;
+    let mut off = hdr;
+    if comp == 3 && hdr == 40 {
+        off += 12; // 掩码随 40 头外置
+    }
+    if bpp <= 8 {
+        let clr = u32::from_le_bytes(dib.get(32..36)?.try_into().ok()?) as usize;
+        off += clr.max(1 << bpp) * 4; // clrUsed=0 → 全表
+    }
+    Some(off)
+}
+
+/// DIB → BMP 文件字节(BM 头合成;像素偏移随头型动态——见
+/// [`dib_pixel_offset`])。三平台共用合成面:capture 缩略、dib_to_png
+/// 写回。解不开(短读/未知头型)= None。
+pub(crate) fn bmp_file_wrap(dib: &[u8]) -> Option<Vec<u8>> {
+    let off = dib_pixel_offset(dib)?;
+    let mut bmp = Vec::with_capacity(dib.len() + 14);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&((off + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
 /// DIB → PNG(写回归一;BM 头合成 → 解码 → PNG 编码——spec 写入语义
 /// 「图片=image/png(PNG 归一)」;合成面与 clipwin `build_image_entry`
 /// 的 BM 头同构)。解不开 = None(写回跳过,不覆写用户现行板)。T10 起
@@ -284,12 +322,7 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     if dib.len() < 40 {
         return None;
     }
-    let mut bmp = Vec::with_capacity(dib.len() + 14);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&54u32.to_le_bytes());
-    bmp.extend_from_slice(dib);
+    let bmp = bmp_file_wrap(dib)?;
     let img = image::load_from_memory(&bmp).ok()?;
     let mut out = Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).ok()?;
@@ -341,6 +374,43 @@ mod tests {
         assert!(dib_to_png(&d_rgb).is_some(), "规范式可解(写回面)");
         // 畸形:None(不造坏条目)
         assert!(canonical_dib(&[1u8; 8]).is_none());
+    }
+
+    /// R2 第二现场(WinForms/GDI+ 写 CF_DIB 带 BITMAPV5HEADER 124 字节 /
+    /// V4 108 字节头):BM 合成像素偏移必须随头型走——硬编码 54 会把
+    /// 头尾零段当像素读成黑图(实锚:公司电脑回捕自广播图全黑 4773/4800
+    /// 字节差异,裸 CF_DIB 字节完好 4334/4800 非零)。跨头型同像素 →
+    /// 同规范式 → 同 id(残环根修:旧端 V5 裸形态进板去重)。
+    #[test]
+    fn dib_to_png_v5_v4_header_pixels_follow_offset() {
+        let (w, h) = (3u32, 2u32);
+        let px = |x: u32, y: u32| image::Rgb([(x * 70 + 5) as u8, (y * 90 + 7) as u8, 200]);
+        let img = image::RgbImage::from_fn(w, h, px);
+        let mut bmp = Cursor::new(Vec::new());
+        super::DynamicImage::ImageRgb8(img)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        let canonical = canonical_dib(&bmp.get_ref()[14..]).expect("40 头规范式前提");
+
+        // 以同一像素区重排成 V5(124)/V4(108) 头 DIB:前 40 字段照抄,余零
+        let pixels = &canonical[40..];
+        for hdr_sz in [124usize, 108] {
+            let mut v = vec![0u8; hdr_sz];
+            v[..40].copy_from_slice(&canonical[..40]);
+            v[0..4].copy_from_slice(&(hdr_sz as u32).to_le_bytes());
+            v.extend_from_slice(pixels);
+            let got = canonical_dib(&v).unwrap_or_else(|| panic!("{hdr_sz} 头 DIB 解不开"));
+            assert_eq!(
+                got, canonical,
+                "{hdr_sz} 头同像素 → 同规范式(偏移 14+{hdr_sz})"
+            );
+        }
+        // 未知头型(如 66):落空 None,不造坏条目
+        let mut odd = vec![0u8; 66];
+        odd[..40].copy_from_slice(&canonical[..40]);
+        odd[0..4].copy_from_slice(&66u32.to_le_bytes());
+        odd.extend_from_slice(pixels);
+        assert!(canonical_dib(&odd).is_none(), "未知头型按落空语义");
     }
 
     fn names(prefs: &[(TargetKind, &'static str)]) -> Vec<&'static str> {
