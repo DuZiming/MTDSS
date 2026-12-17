@@ -200,6 +200,19 @@ pub(crate) fn filter_clip_echo(
     )
 }
 
+/// 远端路径取基名(跨分隔符):Unix `Path::file_name` 不认 `\`,Windows
+/// 源路径(如 `C:\Users\…\报告.txt`)整串被当文件名 → 落箱件按整串寻址
+/// 恒 miss。R2 第二现场 M3 根修(mac 复制远端文件:拉取完成但「落箱文
+/// 件不可见」板不动,Finder 粘贴恒空)。`/` 与 `\` 双分隔取末段;尾分
+/// 隔剥离后空串 = None。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn remote_path_basename(s: &str) -> Option<&str> {
+    let t = s.trim_end_matches(['/', '\\']);
+    let start = t.rfind(['/', '\\']).map(|p| p + 1).unwrap_or(0);
+    let name = &t[start..];
+    (!name.is_empty()).then_some(name)
+}
+
 /// 下载落箱收集(纯 fs 面,单测跨平台直驱):源路径表 → 各自基名在落
 /// 箱目录的本地落盘件(存在性过滤;skip 命中的旧件同内容等效在列);
 /// 保源序;全缺席 = None(拉取完成但产物不可见,调用方 toast 明示)。
@@ -210,7 +223,7 @@ pub(crate) fn collect_landed(
 ) -> Option<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     for s in source_paths {
-        let Some(name) = std::path::Path::new(s).file_name() else {
+        let Some(name) = remote_path_basename(s) else {
             continue;
         };
         let local = dir.join(name);
@@ -232,7 +245,8 @@ pub(crate) fn collect_landed(
 mod tests {
     use super::{
         capture_arm, capture_gate_open, clip_download_dir, collect_landed, debounce_tick,
-        filter_clip_echo, is_local_origin, CaptureArm, DebounceOutcome, CLIP_DOWNLOAD_SUBDIR,
+        filter_clip_echo, is_local_origin, remote_path_basename, CaptureArm, DebounceOutcome,
+        CLIP_DOWNLOAD_SUBDIR,
     };
     use std::path::{Path, PathBuf};
 
@@ -379,6 +393,24 @@ mod tests {
         let b = dir.path().join("照片.png");
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"bb").unwrap();
+        // R2 第二现场 M3:Windows 源路径(反斜杠)在 Unix 宿主上
+        // Path::file_name 整串不拆 → 落箱恒「不可见」;跨分隔基名修复。
+        let win_sources = vec!["C:\\Users\\x\\AppData\\Local\\Temp\\报告.txt".to_string()];
+        assert_eq!(
+            collect_landed(dir.path(), &win_sources),
+            Some(vec![dir.path().join("报告.txt")]),
+            "Windows 反斜杠源路径 → 基名映射(R2 M3 根修)"
+        );
+        // 混合盘符形态与尾分隔
+        assert_eq!(
+            remote_path_basename("C:\\报告.txt"),
+            Some("报告.txt"),
+            "盘符裸路径基名"
+        );
+        assert_eq!(remote_path_basename("/posix/dir/文件/"), Some("文件"));
+        assert_eq!(remote_path_basename("裸名.txt"), Some("裸名.txt"));
+        assert_eq!(remote_path_basename("/"), None, "纯分隔无基名");
+        assert_eq!(remote_path_basename(""), None, "空串无基名");
         // 源序保真 + 基名映射落箱
         let sources = vec![
             "/remote/deep/报告.txt".to_string(),
