@@ -6,9 +6,11 @@
 //! mtdssd:MTDSS 常驻守护进程入口。
 //!
 //! 解析旗标与 MTDSS_HOME,初始化日志(缺省 stderr;指定文件则按行 JSON
-//! 落盘),起 `Daemon`(Windows 且未 --no-tray 时含系统托盘)后等待收尾
-//! 信号:Ctrl-C 或托盘「退出」(经 quit_watch 与 Ctrl-C 同台 select),
-//! 随后走完整 `daemon.shutdown`(任务收尾 + 启动锁删除)。
+//! 落盘),起 `Daemon`(桌面三平台且未 --no-tray 时含系统托盘;V4-3 T3)
+//! 后等待收尾信号:Ctrl-C 或托盘「退出」(经 quit_watch 与 Ctrl-C 同台
+//! select),随后走完整 `daemon.shutdown`(任务收尾 + 启动锁删除)。
+//! macOS 例外形态(V4-3 T3,T0 模式):NSStatusItem 托盘必须主线程,入口
+//! 把 tokio 运行时挪后台线程、主线程做 AppKit 托盘宿主(见 main() 注)。
 
 use clap::Parser;
 use mtdss_daemon::{Daemon, DaemonOpts};
@@ -25,13 +27,67 @@ struct Args {
     /// 日志文件;缺省输出到 stderr,指定则按行 JSON 落盘
     #[arg(long)]
     log_file: Option<PathBuf>,
-    /// 不启用系统托盘(仅 Windows 有托盘面;非 Windows 本就无)
+    /// 不启用系统托盘(桌面三平台有托盘面:Windows/Linux/macOS;headless
+    /// 服务形态与测试用;macOS 下主线程宿主照常在,只是不装配托盘)
     #[arg(long)]
     no_tray: bool,
 }
 
+#[cfg(not(target_os = "macos"))]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    daemon_run(prelude()?).await
+}
+
+/// macOS 入口(V4-3 T3;T0 尖刺模式):NSStatusItem/NSApp runloop 必须
+/// 进程主线程(objc2 MainThreadMarker 硬约束,tray-icon 文档同),tokio
+/// 主运行时整体挪后台线程——主线程在此做托盘宿主(`tray::macos_tray_
+/// main`),守护侧收尾完毕经 `process::exit` 整体出清(runloop 无常规返
+/// 回路径)。`--no-tray`/装配降级时主线程空等装配请求,行为不变(退出
+/// 仍由守护线程主导)。
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    let pre = prelude()?;
+    // 托盘通道先行(T3 fix:评审 minor①)——TRAY_REQ_TX 必须在守护线程
+    // 存在之前就位,否则 Daemon::start 抢跑撞上未置位的发送端,托盘静默
+    // 降级。发送端由 TRAY_REQ_TX 持有(此处克隆即弃),接收端交主线程宿主。
+    let (_tx, rx) = mtdss_daemon::tray::macos_tray_channel();
+    let bg = std::thread::Builder::new()
+        .name("mtdssd-main".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio 运行时构建失败");
+            let code = match rt.block_on(daemon_run(pre)) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("Error: {err:?}");
+                    1
+                }
+            };
+            // 守护侧收尾完毕(shutdown 全套 + 启动锁删除):进程整体出清,
+            // 主线程的 NSApp runloop 不走常规返回
+            std::process::exit(code);
+        })
+        .expect("守护主线程启动失败");
+    let _ = bg;
+    // 主线程 = AppKit 托盘宿主:等装配请求 → NSStatusItem + runMode 泵
+    mtdss_daemon::tray::macos_tray_main(rx)
+}
+
+/// 启动前置(sync 段,运行时无关;macOS 在分线程前跑,其余在
+/// `#[tokio::main]` 线程内首段——顺序与原形态逐行等价):rustls provider
+/// 兜底、android 父死信号、旗标/日志/home/收件目录/信任根解析。
+/// [`daemon_run`] 消费。
+struct Prelude {
+    home: PathBuf,
+    recv_dir: PathBuf,
+    tray: bool,
+    authorized_roots: Option<Vec<PathBuf>>,
+}
+
+fn prelude() -> anyhow::Result<Prelude> {
     // 进程级 rustls 默认 provider 兜底(2026-10-30 域名切换公共 CA 首踩
     // provider 歧义 panic):workspace 特性统一后 ring 与 aws-lc-rs 并存,
     // 任何残余的惰性 rustls builder(默认路径自动检测 process 默认
@@ -84,13 +140,25 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    Ok(Prelude {
+        home,
+        recv_dir,
+        tray: !args.no_tray,
+        authorized_roots,
+    })
+}
 
+/// 守护主体(原 main 内联段):起 `Daemon`(桌面平台且未 --no-tray 时含
+/// 系统托盘)后等待收尾信号:Ctrl-C 或托盘「退出」(经 quit_watch 与
+/// Ctrl-C 同台 select),随后走完整 `daemon.shutdown`(任务收尾 + 启动锁
+/// 删除)。
+async fn daemon_run(pre: Prelude) -> anyhow::Result<()> {
     let daemon = Daemon::start(
-        &home,
+        &pre.home,
         DaemonOpts {
-            recv_dir,
-            tray: !args.no_tray,
-            authorized_roots,
+            recv_dir: pre.recv_dir,
+            tray: pre.tray,
+            authorized_roots: pre.authorized_roots,
             inbox_staging: None,
             // 收件箱发布面随编译目标(v2-P5 T5b Ruling J):android/iOS 哨兵
             // 路由 InboxDestIo;桌面哨兵回退默认收件目录。
@@ -105,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
         },
     )
     .await?;
-    tracing::info!(home = %home.display(), "守护进程已启动,等待收尾信号");
+    tracing::info!(home = %pre.home.display(), "守护进程已启动,等待收尾信号");
 
     let mut quit_rx = daemon.quit_watch();
     tokio::select! {

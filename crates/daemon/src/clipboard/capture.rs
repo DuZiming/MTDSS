@@ -46,6 +46,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tokio::runtime::Handle;
+
 use super::{
     files_entry_id, text_entry_id, ClipEntry, ClipFile, DibBlob, ThumbRef,
     FILES_PER_ENTRY_CAP, TEXT_CAPTURE_CAP, THUMB_MAX_BYTES, THUMB_WIDTH, THUMBS_PER_ENTRY,
@@ -198,11 +200,9 @@ pub(crate) fn build_files_entry_with_thumbs(
 /// R5 位图条目捕获帽:DIB 原始字节上限(4K 全屏 RGBA ≈ 32 MiB 超帽
 /// 跳过;常规窗口截图/画图拷图 1-8 MiB 远在帽内)。同步批量熔断 32 MiB
 /// 同量级,单条目不破面。
-// 位图捕获岛(R5):生产消费面=clipwin CF_DIB 臂(Windows 消息窗),
-// 非 Windows lib 面零消费者——测试虽跨平台用,但 clippy 按 lib 单元
-// 验死码,故岛成员挂 not(windows) allow(dead_code) 门(build_text_entry
-// v4p2m 得跨平台生产消费后摘门的镜像处置)。
-#[cfg_attr(not(windows), allow(dead_code))]
+// 位图捕获岛(R5 起,T10 扩全量):生产消费面 = clipwin CF_DIB 臂 +
+// clipx11/clipwayland PNG 归一臂 + clipmac(T10)同臂——三平台 lib 面
+// 皆有消费者。
 pub(crate) const IMAGE_DIB_CAP: usize = 24 * 1024 * 1024;
 
 /// R5 位图条目装配(CF_DIB 捕获;纯函数 + store 落缩略/DIB blob(终审
@@ -211,7 +211,6 @@ pub(crate) const IMAGE_DIB_CAP: usize = 24 * 1024 * 1024;
 /// bpp 未压缩/RLE 均解),缩略走既有 encode_budgeted 管线(≤64 KiB 恒
 /// 收口);id=sha256(DIB) 同图幂等。解不开/超帽 = None(不入库,按
 /// 「无可捕获」落空)。
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_image_entry(
     store: &std::sync::Arc<crate::clipboard::ClipboardStore>,
     origin_device: &str,
@@ -221,15 +220,15 @@ pub(crate) fn build_image_entry(
     if dib.len() < 40 || dib.len() > IMAGE_DIB_CAP {
         return None;
     }
-    // BMP 合成:BM 头 + 大小 + 保留 0 + 像素偏移 54(40 头 + 14 文件头,
-    // 无调色板形——现代 24/32bpp 主流;带调色板的 8bpp DIB 偏移在头内
-    // 而文件头不可得,该形态解不开按 None,诚实落空)。
-    let mut bmp = Vec::with_capacity(dib.len() + 14);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&54u32.to_le_bytes());
-    bmp.extend_from_slice(&dib);
+    // R2 实机修:先过规范式(恒 24bpp 经典 40 头)——Windows 应用 CF_DIB
+    // 任意形态与 Linux/mac 归一形态对同图字节不同,id=sha256(DIB) 逐跳漂移成
+    // 跨端乒乓循环(见 clip_parse::canonical_dib 注)。规范式后同图同
+    // 字节同 id,回声抑制(同 id)重新生效;幂等(Linux/mac 已是规范式,
+    // 再过一次不变)。解不开 = None 语义不动。
+    let dib = crate::clipboard::clip_parse::canonical_dib(&dib)?;
+    // BMP 合成(共享面:像素偏移随头型动态,R2 第二现场 V5/V4 头修)→
+    // 解码出真图供缩略;载荷已恒规范式(40 头无调色板),偏移 54。
+    let bmp = crate::clipboard::clip_parse::bmp_file_wrap(&dib)?;
     let img = image::load_from_memory(&bmp).ok()?;
     let thumb = encode_budgeted_within(
         img.thumbnail(IMAGE_RENDER_WIDTH, u32::MAX),
@@ -291,6 +290,76 @@ pub(crate) async fn remote_thumbs(
     out
 }
 
+// ---------------------------------------------------------------------------
+// 捕获提交管线(V4-3 T8 起 clipwin/clipx11 两平台层共用;T10 mac 层同缝)
+// ---------------------------------------------------------------------------
+
+/// 捕获提交(平台层读系统剪切板产得条目后的共享尾段;clipwin
+/// `capture_and_notify` 原语义抽出):跨端回声抑制(远端应用 3s 窗内同
+/// id = 远端桌面工具转写,跳过 upsert 入库不翻归属)→ store.upsert(hash
+/// 去重/max-wins)→ 本地捕获记账(R4b 双向抑制)→ 变更才通知四连。
+/// 返回条目 id(抑制面亦回 id 供调试,不计变更通知)。消费面 =
+/// clipwin/clipx11/clipwayland/clipmac 三平台层(V4-3 T10 起全量)。
+pub(crate) fn capture_commit(
+    state: &Arc<DaemonState>,
+    rt: &Handle,
+    entry: ClipEntry,
+) -> Option<String> {
+    let store = state.clipboard();
+    // 跨端回声抑制(R4,用户钦定 3s)
+    if state.clipboard_echo().is_remote_echo(&entry.id) {
+        tracing::debug!(id = %entry.id, "捕获与远端应用同窗同 id,按同步回声跳过(归属不翻)");
+        return Some(entry.id);
+    }
+    let changed = store.upsert(&entry);
+    // 本地捕获记账(R4b 归属双向抑制:应用侧采纳的原料)
+    state
+        .clipboard_echo()
+        .note_local_captured(std::slice::from_ref(&entry.id));
+    if changed {
+        notify_changed(rt, state, &entry.id);
+    }
+    Some(entry.id)
+}
+
+/// 变更通知四连(api::clip_notify_changed 同形:note_dirty →
+/// broadcast_mutation → emit_changed → autosync 入账)在 **daemon 运行
+/// 时**上排程——平台泵线程无 tokio 上下文,broadcast_mutation 内部
+/// tokio::spawn 会 panic,必须经 Handle::spawn 投回。upsert 已在泵线程
+/// 同步完成,排程任务只做通知面;来源标 `LocalCapture`(autosync 豁免
+/// 臂:内容刚从系统剪切板读出,自动同步不回写,只入账 newest)。daemon
+/// 收尾瞬窗内运行时已拆台时 spawn 会 panic,catch_unwind 吞掉留痕(不让
+/// 泵线程带 panic 溅 stderr;变更已落 store,丢的只是一次通知)。
+pub(crate) fn notify_changed(rt: &Handle, state: &Arc<DaemonState>, id: &str) {
+    let st = Arc::clone(state);
+    let id = id.to_string();
+    let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.spawn(async move {
+            let ids = [id];
+            crate::clipboard::sync::note_dirty(&st, &ids);
+            crate::clipboard::sync::broadcast_mutation(&st);
+            crate::clipboard::cmd::emit_changed(&st, &ids);
+            crate::clipboard::autosync::note_store_change(
+                &st,
+                crate::clipboard::autosync::ClipChangeOrigin::LocalCapture,
+                &ids,
+            );
+        });
+    }));
+    if scheduled.is_err() {
+        tracing::debug!("剪切板变更通知排程失败(运行时已收口)");
+    }
+}
+
+/// 本机时钟(Unix 毫秒;时钟回拨退 0。api::clipboard_now_ms 同款口径,
+/// 平台泵层共用的小工具)。
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// 图片类路径挑选(扩展名表;输入序前 [`THUMBS_PER_ENTRY`] 张)。
 fn pick_thumb_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
@@ -341,9 +410,7 @@ fn budget_thumb(bytes: Vec<u8>) -> Option<Vec<u8>> {
 /// 的倍率面;位图卡居中渲染 ~500px+,256px 源被拉伸 = 「模糊」根因)。
 /// 1280 宽 + 384KiB 在卡面观感与同步体量间取衡(走同一 thumbs 通道,
 /// proto 帽注释随改)。
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const IMAGE_RENDER_WIDTH: u32 = 1280;
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const IMAGE_RENDER_MAX_BYTES: usize = 384 * 1024;
 
 /// 像素面预算编码(见模块注):质量步降 + 0.75× 降采样重试。恒 ≤ 帽
@@ -407,12 +474,16 @@ mod tests {
                 let (r, g, b) = (row * 80, col * 60, 128);
                 dib.extend_from_slice(&[b as u8, g as u8, r as u8]);
             }
-            dib.extend_from_slice(&[0u8; 4 - 3]); // 行尾对齐垫
+            // 4px×3B = 12B 恰 4 对齐,零行垫(旧夹具多写 1 垫字节,与
+            // biSizeImage=24 矛盾,解码器步长歧义,R2 规范式化后显红)
         }
         let e1 = build_image_entry(&store, "dev-a", dib.clone(), 42).expect("合成 DIB 必出条目");
         assert!(e1.is_image && !e1.is_files);
-        assert_eq!(e1.id, crate::clipboard::image_entry_id(&dib), "id=sha256(DIB)");
-        assert_eq!(e1.total_size, dib.len() as u64);
+        // R2 实机修:入库存的是**规范式 DIB**(恒 RGBA32)——id/载荷/total
+        // 都按规范式计(同像素跨平台同字节,回声抑制同 id 生效)。
+        let canon = crate::clipboard::clip_parse::canonical_dib(&dib).expect("合成 DIB 必可规范化");
+        assert_eq!(e1.id, crate::clipboard::image_entry_id(&canon), "id=sha256(规范式 DIB)");
+        assert_eq!(e1.total_size, canon.len() as u64);
         assert_eq!(e1.thumbs.len(), 1, "渲染缩略图恰一张");
         // 终审修:DIB 载荷住 blob(引用形态),写回取面读回同字节
         assert!(
@@ -420,9 +491,38 @@ mod tests {
             "DIB 须引用形态: {:?}",
             e1.image_dib
         );
-        assert_eq!(store.entry_dib_bytes(&e1).unwrap(), dib, "blob 字节保真");
+        assert_eq!(store.entry_dib_bytes(&e1).unwrap(), canon, "blob 字节保真(规范式)");
         let e2 = build_image_entry(&store, "dev-b", dib.clone(), 99).expect("再建");
         assert_eq!(e1.id, e2.id, "同字节幂等同 id");
+        // **R2 跨平台同图同 id 钉面**:同像素经 PNG 路径(Linux/mac 捕获
+        // 形态)与 24bpp DIB 路径(Windows 应用形态)产出**同 id**——
+        // 实机「29 条同图两 origin 交替循环」的根修判据。
+        let mut rgba = image::RgbaImage::new(w, h);
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                // 合成 DIB = 底上行序(正高):文件首行 = 图底行——PNG 侧
+                // 按图像坐标翻转 y 对齐同一张图(否则镜像图,断言假红)。
+                let (r, g, b) = (row * 80, col * 60, 128);
+                rgba.put_pixel(
+                    col as u32,
+                    (h as usize - 1 - row) as u32,
+                    image::Rgba([r as u8, g as u8, b as u8, 255]),
+                );
+            }
+        }
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let png_dib = crate::clipboard::clip_parse::png_to_dib(&png_bytes.into_inner())
+            .expect("PNG 必可归一");
+        let e3 = build_image_entry(&store, "dev-c", png_dib, 7).expect("PNG 路径必出条目");
+        assert_eq!(
+            store.entry_dib_bytes(&e1).unwrap(),
+            store.entry_dib_bytes(&e3).unwrap(),
+            "跨形态同像素必须同规范式字节(循环根修)"
+        );
+        assert_eq!(e1.id, e3.id, "跨形态同像素必须同 id(循环根修)");
         // 超帽:None(不放大为错误)
         let mut big = dib.clone();
         big.resize(IMAGE_DIB_CAP + 1, 0);
@@ -785,14 +885,11 @@ mod tests {
     /// 测试态(独立临时 home;preview/thumb.rs tests 同款装配面)。
     fn test_state(home: &Path) -> Arc<DaemonState> {
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         Arc::new(
             DaemonState::load(
                 home,

@@ -1,0 +1,13 @@
+{
+  "version": "1.7.0",
+  "notes": "Synshu 1.7.0\n",
+  "pubdate": "2026-12-17T07:38:44Z",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "https://www.mtdss.top/dl/win/1.7.0/Synshu_1.7.0_x64-setup.exe",
+      "sha256": "da78029612d4ce91042600ecc41b52084ac34de43d480e9285bbd09b60e1eb3e",
+      "size": 10617711
+    }
+  },
+  "signature": "24f53cce5654e397afb84292f65109a333818c15619d36df8c7239fcb344b283ba4f586d932b5d42a75e9170edba2ec7ec11558300fd95d8e9ef65a0732db601"
+}

@@ -89,15 +89,26 @@ mod taskstore;
 // 预热器(V3-5 Stage A,spec §3.1(2)):登录/回前台批量暖连,presence 补打,
 // 断连退避重打 + 冷却;单侧主动由公钥字节序破缺(小者主动)。
 mod warm;
-#[cfg(windows)]
+// 更新核心(V4-3 T5 拆三平台公共核 + 平台臂):桌面三平台编入
+// (Windows 安装臂 + unix check-only,spec §8);mobile 剔除(update.*
+// RPC 在 api 层回 UNSUPPORTED_PLATFORM 薄垫片)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod update;
 // 托盘与 ui 唤起:桌面专属模块(设计 §4.1 cfg 门;P5 iOS 门禁收敛,
-// mobile 目标整体编译剔除),android/ios 目标整体编译剔除;模块内
-// Windows 专属件另受 cfg(windows) 门,Linux 桌面行为不变。
+// mobile 目标整体编译剔除),android/ios 目标整体编译剔除;模块内平台
+// 专属件另受逐平台 cfg 门(V4-3 T3 起:Windows win32 泵 / Linux SNI /
+// macOS NSStatusItem 三装配,共用纯函数与菜单真源)。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod tray;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod uilaunch;
+// unix 开机自启(V4-3 T4):XDG .desktop(Linux,AppImage 抽取稳定路径
+// + 版本戳)+ LaunchAgent(macOS)+ 失效清扫。写动作仅 unix 桌面构建且
+// 测试构建剔除(副作用不进测试进程);windows 编入只为纯函数面——集成
+// 测试 tests/autostart_unix.rs 跨平台消费,pub 外可达故无 dead_code;
+// mobile 剔除(移动端无自启面)。
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod autostart_unix;
 // 剪切板消息窗(V4-2 T9,仅 Windows):WM_CLIPBOARDUPDATE 自动捕获(
 // seq 去重 + 自写防回声)+ Alt+Shift+V 热键拉剪切板页 + CF_HDROP 延迟
 // 渲染壳(WM_RENDERFORMAT,Task 10 挂真渲染体)。命令缝消费面:
@@ -105,6 +116,14 @@ pub mod uilaunch;
 // (opts.tray,见 start_inner 注)。
 #[cfg(windows)]
 mod clipwin;
+
+// clipfuse(V4-3 T7,FUSE 按需挂载;仅 Linux 编入):doc(hidden) 公开仅
+// 为门内 e2e(tests/clipfuse_e2e.rs 直驱探测/卸载/自愈面;`pub mod` 为再
+// 导出面要求,clipboard 模块私有仍不外泄)。生产消费面 = 剪贴板系统层
+// (T8)与 lib.rs 生命周期挂点。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use clipboard::clipfuse;
 
 use anyhow::{bail, Context, Result};
 use mtdss_ipc::{socket_path, Dispatcher, EventFrame, IpcClient};
@@ -123,12 +142,13 @@ use crate::state::DaemonState;
 #[doc(hidden)]
 pub const ANDROID_SET_RECV_DIR_ERR: &str = "安卓端收件箱固定";
 
-/// 更新配置的跨平台别名(Task 11):Windows = 真配置;其余 = 单元占位
-/// (M4 更新仅 Windows——update.rs 整体 `#![cfg(windows)]` 门住,update.*
-/// RPC 在 api 层回 UNSUPPORTED_PLATFORM,占位不被调用)。
-#[cfg(windows)]
+/// 更新配置的跨平台别名(Task 11;V4-3 T5 扩桌面三平台):桌面三平台 =
+/// 真配置(Windows 安装臂 + unix check-only 同一公共核);mobile = 单元
+/// 占位(update 模块整体剔除,update.* RPC 在 api 层回 UNSUPPORTED_
+/// PLATFORM,占位不被调用)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 type UpdateCfg = crate::update::UpdateConfig;
-#[cfg(not(windows))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 type UpdateCfg = ();
 
 /// 守护进程事件广播容量(慢消费者由 ipc 层按连接断开,不拖垮他人)。
@@ -354,9 +374,11 @@ pub struct Daemon {
     /// [`Self::shutdown`] 即刻回收——App 侧转码资源随 daemon 退场释放;
     /// 桌面 v1 后端缺席 = 空表空转)。
     rendition_sweeper: JoinHandle<()>,
-    /// 更新后台任务句柄(Task 11;shutdown 时中止;启动即首查 + 24h 定时 +
-    /// pending_install 的作业终态/定时重试;仅 Windows)。
-    #[cfg(windows)]
+    /// 更新后台任务句柄(Task 11;V4-3 T5 扩桌面三平台:Windows 全量安装
+    /// 臂 / unix check-only 定时自动检查;shutdown 时中止;启动即首查 +
+    /// 24h 定时 + Windows 侧 pending_install 的作业终态/定时重试;mobile
+    /// 剔除)。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     update_task: JoinHandle<()>,
     /// 常驻接收任务句柄(shutdown 先发协作信号,宽限后 abort 兜底)。
     recv_task: JoinHandle<()>,
@@ -391,21 +413,23 @@ impl Daemon {
     /// 直接上线/开轮。更新服务(Task 11)以生产配置(env 推导)装配;
     /// 测试注入走 [`Daemon::start_with_update`]。
     pub async fn start(home: &Path, opts: DaemonOpts) -> Result<Daemon> {
-        #[cfg(windows)]
+        // 桌面三平台 = 生产配置(env 推导);mobile = 单元占位(update 面
+        // 整体剔除)。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_cfg = crate::update::UpdateConfig::production();
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let update_cfg = ();
         Self::start_inner(home, opts, update_cfg, false, false).await
     }
 
-    /// 显式携带更新配置启动(Task 11 测试注入面,零 env 依赖;仅 Windows
-    /// ——M4 更新仅 Windows)。生产入口 [`Daemon::start`] 以
-    /// `UpdateConfig::production()`(env 推导)走同一装配。
-    #[cfg(windows)]
+    /// 显式携带更新配置启动(Task 11 测试注入面,零 env 依赖;V4-3 T5 起
+    /// 桌面三平台可用——unix B 档 e2e `update_btier_e2e.rs` 消费)。生产
+    /// 入口 [`Daemon::start`] 以 `UpdateConfig::production()`(env 推导)
+    /// 走同一装配;mobile 无 update 面(占位签名保持统一)。
     pub async fn start_with_update(
         home: &Path,
         opts: DaemonOpts,
-        update_cfg: crate::update::UpdateConfig,
+        update_cfg: UpdateCfg,
     ) -> Result<Daemon> {
         Self::start_inner(home, opts, update_cfg, false, false).await
     }
@@ -416,9 +440,9 @@ impl Daemon {
     /// 回环直连必通,不注错测不到中继路径)。
     #[doc(hidden)]
     pub async fn start_with_force_relay(home: &Path, opts: DaemonOpts) -> Result<Daemon> {
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_cfg = crate::update::UpdateConfig::production();
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let update_cfg = ();
         Self::start_inner(home, opts, update_cfg, true, false).await
     }
@@ -431,22 +455,21 @@ impl Daemon {
     /// `MTDSS_TEST_DISABLE_WARM_XFER=1`(apply_test_env 注入路径)。
     #[doc(hidden)]
     pub async fn start_with_warm_xfer_disabled(home: &Path, opts: DaemonOpts) -> Result<Daemon> {
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_cfg = crate::update::UpdateConfig::production();
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let update_cfg = ();
         Self::start_inner(home, opts, update_cfg, false, true).await
     }
 
-    /// start 的共用装配体(update_cfg:Windows = 注入/生产配置,其余 =
+    /// start 的共用装配体(update_cfg:桌面三平台 = 注入/生产配置,mobile =
     /// 单元占位,见 [`UpdateCfg`];force_relay:双侧编排选项的中继强制注
     /// 错;disable_warm_xfer:send 侧编排选项的暖复用禁用,生产恒 false)。
-    // 参数 update_cfg/force_relay 仅 Windows 侧或测试注入路径消费(下方
-    // cfg(windows) 块与 force_relay 覆写);非 Windows 编译单元里 update_cfg
-    // 的 cfg 块不存在,绑定永不被读——unix 下静默 unused-variables(否则
-    // clippy -D warnings 红,Windows 本机编译不可见;同款口径见下方
-    // allow(unused_mut))。
-    #[cfg_attr(not(windows), allow(unused_variables))]
+    // 参数 force_relay/disable_warm_xfer 仅测试注入路径消费(下方 force_
+    // relay 覆写);mobile 编译单元里 update_cfg 的消费块不存在,绑定永不
+    // 被读——mobile 下静默 unused-variables(否则 clippy -D warnings 红,
+    // 桌面本机编译不可见;同款口径见下方 allow(unused_mut))。
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_variables))]
     async fn start_inner(
         home: &Path,
         opts: DaemonOpts,
@@ -460,11 +483,14 @@ impl Daemon {
         // 只在测试机存在(直发未上架无存量用户)——不做迁移(spec §2 非
         // 目标),装新版自然清;尽力而为,失败不拦启动。
         crate::inbox_dest::sweep_legacy_records(home);
-        // V3-2 自启值更名迁移:Run 值名 MTDSS→Synshu,启动即清扫旧名残留
-        // (best-effort,失败不拦启动;见 api::sweep_legacy_autostart_registry)。
-        // 测试构建门掉(final review minor 8):无快照恢复纪律的注册表副作用
-        // 不进测试进程——开发机上跑测试不得真删其自启值。(2026-11-05 排查注:
-        // 本机 e2e 偶红与 sweep 无关——base 提交同机同态复现同败,环境性。)
+        // V3-2 自启值更名迁移(Windows:Run 值名 MTDSS→Synshu,清扫旧名
+        // 残留)+ V4-3 T4 unix 臂:自启条目失效清扫(AppImage 被移动/卸载
+        // → 删条目+warn)+ 换版重抽稳定路径。两者均 best-effort,失败不拦
+        // 启动(见 api::sweep_legacy_autostart_registry)。测试构建门掉
+        // (final review minor 8):无快照恢复纪律的系统面副作用不进测试
+        // 进程——开发机上跑测试不得真删其自启值/自启条目。(2026-11-05
+        // 排查注:本机 e2e 偶红与 sweep 无关——base 提交同机同态复现同败,
+        // 环境性。)
         #[cfg(not(test))]
         crate::api::sweep_legacy_autostart_registry();
         // toast AUMID 注册(R4i 通知卡归属面):幂等写 HKCU
@@ -490,18 +516,21 @@ impl Daemon {
         // 安装器已 spawn)共用一条源;main 在任一翻转即走 `Daemon::shutdown`
         // 全套收尾(event.quit 广播、任务收尾、锁删除)。
         let (quit_tx, quit_rx) = watch::channel(false);
-        // 更新服务(Task 11/12):配置注入(测试)或生产 env 推导;携带
-        // 退出请求发送端(Installing 收尾用);非 Windows 为单元占位,不进
+        // 更新服务(Task 11/12;V4-3 T5 扩桌面三平台):配置注入(测试)
+        // 或生产 env 推导;携带退出请求发送端(Windows Installing 收尾用;
+        // unix check-only 不退场,构造器内即弃)。mobile 为单元占位,不进
         // update 模块依赖图。
+        // boot_current(Windows 安装臂):开机标记消费的「当前版本」基准
+        // (update_cfg 在下方 move 进 UpdateService,先拷出)。
         #[cfg(windows)]
         let boot_current = update_cfg.current.clone();
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_svc = std::sync::Arc::new(crate::update::UpdateService::new(
             update_cfg,
             events.clone(),
             quit_tx.clone(),
         ));
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let update_svc = ();
         let state = Arc::new(DaemonState::load(
             home,
@@ -559,10 +588,11 @@ impl Daemon {
         // 预热器(V3-5 T5,spec §3.1(2)):登录/回前台后对全部在线小 pk 侧
         // 设备常驻预热(direct-only 打洞 + 断连退避重打);未登录自挂起。
         let warm_task = tokio::spawn(warm::warmer_loop(state.clone()));
-        // 更新后台任务(Task 11,仅 Windows):启动即首查 + 24h 定时
-        // (auto_check 门 + auto_install 档 + 通知档),pending_install 的
-        // 作业终态/定时重试。未配置(无公钥)静默不查。
-        #[cfg(windows)]
+        // 更新后台任务(Task 11,V4-3 T5 扩桌面三平台):启动即首查 + 24h
+        // 定时(auto_check 门 + Windows auto_install 档 / unix 通知档 +
+        // Windows pending_install 的作业终态/定时重试)。未配置(无公钥)
+        // 静默不查。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let update_task = {
             let svc = state.update();
             tokio::spawn(svc.run(state.clone()))
@@ -625,6 +655,29 @@ impl Daemon {
         ));
 
 
+        // FUSE 残留自愈 + 退路门探测(V4-3 T7,spec §6.4;仅 Linux):
+        // 崩溃残留的 clipfuse 挂载 fusermount3 -u -z 强卸自愈(T0 spike
+        // F3 实证 ~1s 清空,总时有界不拦启动);探测结果 OnceLock 缓存并
+        // 留痕(退路门,T8 文件入板消费)。尽力而为,失败仅留痕。
+        // 位置=serve 绑定前(V4-3 T12 跟进,ci 实证):fusermount3 在场时
+        // 探测耗时数百 ms——原位在 serve 就绪确认后、Daemon::start 返回前,
+        // 嵌入宿主(ios-bridge 引擎)的 started 标志尚未置位而 socket 已
+        // 服,start→status→stop 快速序列会撞上该窗口(stop 假「未运行」);
+        // 先探测后绑定,恢复「start 返回 ⇒ 全量就绪」契约。
+        #[cfg(target_os = "linux")]
+        {
+            let fuse_home = home.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                crate::clipboard::clipfuse::startup_heal(&fuse_home);
+                tracing::info!(
+                    available = crate::clipboard::clipfuse::file_paste_available(),
+                    "FUSE 文件粘贴退路门探测完成"
+                );
+            })
+            .await
+            .ok();
+        }
+
         // 根卷预热(2026-11-16):多盘慢机的逐盘探测在后台先行,首次
         // list 本机根卷即命中缓存——探测墙钟从不占任何 RPC(连接并发
         // 分发之下也不占帧序)
@@ -647,7 +700,7 @@ impl Daemon {
                 online_task.abort();
                 ctrl_task.abort();
                 warm_task.abort();
-                #[cfg(windows)]
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 update_task.abort();
                 #[cfg(unix)]
                 fdpass_task.abort();
@@ -666,16 +719,22 @@ impl Daemon {
         // 守卫读的就是该标记)。
         #[cfg(windows)]
         crate::update::consume_boot_markers(home, &boot_current);
-        // 托盘(Task 9):Windows 且未关时,监听就绪后起专属线程(失败不拦
-        // 启动,降级无托盘并留痕);「退出」请求经 watch 交回调用方。非
-        // Windows / --no-tray 下 quit_tx 无接收方,quit_rx 置 None。
-        // Windows 侧按 opts.tray 条件赋值才需要 mut;非 Windows 编译单元里
-        // cfg 块不存在,绑定永不写入——unix 下静默 unused-mut(否则 clippy
-        // -D warnings 红,Windows 本机编译不可见)。mobile:tray 模块整体
-        // 剔除(设计 §4.1 cfg 门,P5 iOS 收敛同款),绑定不存在,has_tray
-        // 恒 false。
+        // FUSE 残留自愈 + 退路门探测已前移至 serve 绑定前(V4-3 T12 跟进:
+        // 探测在 fusermount3 在场时耗时数百 ms,原位卡在「socket 已服、
+        // start 未返」窗口内,嵌入宿主 stop 假死;见 serve 绑定前块注)。
+        // 托盘(Task 9 → V4-3 T3 桌面三平台):桌面平台且未关时,监听
+        // 就绪后起托盘(失败不拦启动,降级无托盘并留痕);「退出」请求经
+        // watch 交回调用方。Linux headless/SNI 缺席在托盘线程内 catch 降
+        // 级(warn);macOS 托盘宿主在进程主线程(spawn_tray 投递装配请求
+        // 给 macos_tray_main,宿主缺席 = 测试/嵌入形态,Err 降级)。
+        // --no-tray / mobile 下 quit_tx 无接收方,quit_rx 置 None。
+        // 桌面三平台按 opts.tray 条件赋值才需要 mut;其余编译单元里 cfg
+        // 块不存在,绑定永不写入——unix 其他目标下静默 unused-mut(否则
+        // clippy -D warnings 红,Windows 本机编译不可见)。mobile:tray 模
+        // 块整体剔除(设计 §4.1 cfg 门,P5 iOS 收敛同款),绑定不存在,
+        // has_tray 恒 false。
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        #[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(unused_mut))]
         let mut tray_handle: Option<tray::TrayHandle> = None;
         #[cfg(windows)]
         if opts.tray {
@@ -694,12 +753,55 @@ impl Daemon {
             // 作用,上方 #[cfg(not(test))] 注册表清扫同款顾虑);生产
             // --no-tray 即 headless 形态,交互面(托盘/热键/捕获窗)一并
             // 缺席,捕获默认关(settings §1#12),api 七臂命令缓冲/满弃
-            // 无害空转(T7 cmd 注)。
+            // 无害空转(T7 cmd 注)。clipwin 启动门仍 Windows(V4-3 T3
+            // 裁定:unix 剪切板集成走 T8/T10 专用面,不经此窗)。
             if !clipwin::start(state.clone()) {
                 tracing::debug!("clipwin 接收端已被领走,跳过重复启动");
             }
         }
-        #[cfg(not(windows))]
+        // Linux/macOS(V4-3 T3):同一 spawn_tray 签名。Linux SNI 缺席
+        // (libayatana 缺库/headless)在托盘线程内降级;macOS 请求投递给
+        // 主线程宿主(mtdssd 形态才在),失败即无托盘模式继续。
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if opts.tray {
+            match tray::spawn_tray(state.clone(), quit_tx) {
+                Ok(handle) => tray_handle = Some(handle),
+                Err(err) => {
+                    tracing::warn!(error = format!("{err:#}"), "托盘启动失败,以无托盘模式继续");
+                }
+            }
+            // 剪切板系统层装配(V4-3 T9 三层策略择一;仅 Linux):与托盘
+            // 同门(opts.tray)。装配序 = X11 会话优先判断(无 WAYLAND_
+            // DISPLAY → clipx11 直起,T8 既有);Wayland 会话探测
+            // data-control + X 可连性 → clipwayland::decide_strategy 三层
+            // 择一:DataControl 层(wl-clipboard-rs 捕获/写回)/ Xwayland
+            // 桥(clipx11 整体复用)/ Manual(自动捕获降级手动导入,不领
+            // 命令槽)。恰一次领取 clip_cmd 接收端(单槽;false = 已领走
+            // 跳过重复启动);裁定记活动层表,capture_now/capture_get mode
+            // 消费。测试 daemon(e2e opts 恒 tray:false)不起任何层(零
+            // 机器副作用纪律不变;门内 e2e clipx11_xvfb.rs 自带 env 门并
+            // 经 doc(hidden) 缝显式起)。--no-tray 即 headless 形态,交互
+            // 面(托盘/热键/捕获)一并缺席,api 命令缓冲/满弃无害空转
+            // (T7 cmd 注)。macOS 面归 T10(下方 clipmac 臂)。
+            #[cfg(target_os = "linux")]
+            if !crate::clipboard::clipwayland::assemble_and_start(state.clone()) {
+                tracing::debug!("剪切板层接收端已被领走,跳过重复启动");
+            }
+            // 剪切板系统层(V4-3 T10,仅 macOS):与托盘同门。AppKit/
+            // Carbon 全量主线程亲和——start 恰一次领取 clip_cmd 接收端存
+            // 进程级槽,主线程托盘泵(macos_tray_body)每拍 pump_tick 消
+            // 费(命令缝/changeCount 500ms 档轮询/下载落箱回写/T11 同面
+            // 热键)。测试 daemon(e2e opts 恒 tray:false)不起层(零机
+            // 器副作用纪律不变);托盘宿主缺席(测试/嵌入形态)槽滞留,
+            // api 命令缓冲/满弃无害空转(T7 cmd 注)。文件臂:T0 尖刺裁
+            // 定退路——远端条目下载落收件箱后真 file URL 入板(M3 文件承
+            // 诺 Finder 不消费;spec §4 风险#2 预案,结构不变语义降级)。
+            #[cfg(target_os = "macos")]
+            if !crate::clipboard::clipmac::start(state.clone()) {
+                tracing::debug!("剪切板层接收端已被领走,跳过重复启动");
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = quit_tx;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let has_tray = tray_handle.is_some();
@@ -713,7 +815,7 @@ impl Daemon {
             ctrl_task,
             warm_task,
             rendition_sweeper,
-            #[cfg(windows)]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             update_task,
             recv_task,
             #[cfg(unix)]
@@ -1090,6 +1192,105 @@ impl Daemon {
         self.state.set_clipboard_old_peer_fault(on);
     }
 
+    /// X11 剪切板层启动直驱缝(V4-3 T8 门内 e2e,仅 Linux):生产启动门
+    /// 在 start_inner 的 opts.tray 块(e2e daemon 恒 tray:false 不会触碰
+    /// ),本缝供 clipx11_xvfb e2e 在 xvfb 环境显式起线程(恰一次领取命
+    /// 令接收端,false = 已领走)。T9 起 start 内含活动层记账(X11),
+    /// capture_now 的读取分派随之落 X11 臂。不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clipx11_start_for_test(&self) -> bool {
+        crate::clipboard::clipx11::start(Arc::clone(&self.state))
+    }
+
+    /// 手动导入(capture_now)直驱缝(V4-3 T9 门内 e2e,仅 Linux):活动
+    /// 层同步读当前系统板 → 捕获纯核入板 → 变更四连。**阻塞读**(X11
+    /// 往返/wl 连接),调用方在异步上下文自担(测试面直接调用可接受);
+    /// 生产面 = api `clipboard.capture_now`(读半程经 spawn_blocking 隔
+    /// 离)。Err = 读失败/无可导入的明确词面。不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clip_capture_now_for_test(&self) -> Result<String, String> {
+        let snapshot = crate::clipboard::clipwayland::read_snapshot_via_active_layer()
+            .map_err(|e| format!("{e:#}"))?;
+        crate::clipboard::clipwayland::capture_commit_snapshot(&self.state, snapshot)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// 剪切板写回命令直驱缝(V4-3 T8 门内 e2e,仅 Linux):SetText 写系
+    /// 统剪切板(生产面 = clipboard.copy / autosync 引擎同缝;ClipCmd 是
+    /// pub(crate) 不跨 crate,故立本缝)。回声面/SelectionRequest 应答面
+    /// 的断言驱动端。不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clipboard_write_text_for_test(&self, text: &str) {
+        self.state
+            .clip_cmd_send(crate::clipboard::ClipCmd::SetText(text.to_string()));
+    }
+
+    /// FUSE 按需挂载直驱缝(V4-3 T7 门内 e2e,仅 Linux):文件元组
+    /// `(path, name, size, mtime)` → 构建 ClipEntry → ensure_mounted。
+    /// None = 挂载拒(退路门缺席/源不可开)。不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clipfuse_ensure_mounted(
+        &self,
+        device: &str,
+        ts_ms: u64,
+        files: &[(&str, &str, u64, i64)],
+    ) -> Option<Vec<PathBuf>> {
+        let files: Vec<crate::clipboard::ClipFile> = files
+            .iter()
+            .map(|(p, n, s, m)| crate::clipboard::ClipFile {
+                path: p.to_string(),
+                name: n.to_string(),
+                size: *s,
+                mtime: *m,
+            })
+            .collect();
+        let total = files.iter().map(|f| f.size).sum();
+        let entry = crate::clipboard::ClipEntry {
+            id: crate::clipboard::files_entry_id(device, &files),
+            is_files: true,
+            files,
+            total_size: total,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        crate::clipboard::clipfuse::ensure_mounted(&self.state, &entry)
+    }
+
+    /// FUSE 条目即刻摘除直驱缝(V4-3 T7 门内 e2e,仅 Linux):同法重建
+    /// 条目 id → evict(墓碑/轮出接线的生产原语,faces 同 end_mount)。
+    /// 不进 RPC 契约。
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn clipfuse_evict(&self, device: &str, ts_ms: u64, files: &[(&str, &str, u64, i64)]) -> bool {
+        let files: Vec<crate::clipboard::ClipFile> = files
+            .iter()
+            .map(|(p, n, s, m)| crate::clipboard::ClipFile {
+                path: p.to_string(),
+                name: n.to_string(),
+                size: *s,
+                mtime: *m,
+            })
+            .collect();
+        let entry = crate::clipboard::ClipEntry {
+            id: crate::clipboard::files_entry_id(device, &files),
+            is_files: true,
+            files,
+            origin_device: device.into(),
+            last_device: device.into(),
+            last_copied_ms: ts_ms,
+            origin_ms: ts_ms,
+            ..Default::default()
+        };
+        crate::clipboard::clipfuse::evict(&entry.id)
+    }
+
     /// 剪切板同步 actor 计数与跳过集快照(测试直驱面,V4-2 T6 e2e:
     /// reconciles/pushSends/pushSkips 计数 + skipped 在册直读——无重试
     /// 风暴与跳过集生效的可断言面)。不进 RPC 契约。
@@ -1371,6 +1572,11 @@ impl Daemon {
         // serve 与清扫两任务——不留泄漏任务/残留监听(在途预览连接随
         // daemon 收口一并断,整个 daemon 都在收口,无半程态面)。
         self.state.preview_gate().shutdown();
+        // FUSE 挂载随 daemon 收口(V4-3 T7,spec §6.4 退出 lazy unmount):
+        // 全部活挂载 fusermount3 -u;崩溃/被杀不经过此处,残留由下次启动
+        // 自愈(startup_heal,-u -z)。
+        #[cfg(target_os = "linux")]
+        crate::clipboard::clipfuse::shutdown_unmount();
         // 源端转码会话随 daemon 收口(V4-1 T12):清扫 ticker abort +
         // 全会话即刻回收(App 侧转码资源即释;桌面 v1 空表空转,T13/T14
         // 后端挂入后承载真资源)。
@@ -1423,9 +1629,10 @@ impl Daemon {
                 tracing::warn!(%err, "预热器任务收尾异常");
             }
         }
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            // 更新后台任务(Task 11):中止语义同上;panic 异常收尾留痕。
+            // 更新后台任务(Task 11;V4-3 T5 扩桌面三平台):中止语义同上;
+            // panic 异常收尾留痕。
             self.update_task.abort();
             if let Err(err) = self.update_task.await {
                 if !err.is_cancelled() {

@@ -1359,9 +1359,15 @@ impl Jobs {
 
     /// 非终态作业计数 watch 接收端(Task 13):托盘线程同步轮询「N 个
     /// 传输中」,与 login watch 同一样板。消费者(托盘)与单测各自存活:
-    /// 托盘仅 Windows,单测双平台——any(windows, test) 门住,Linux 正式
+    /// 托盘桌面三平台(V4-3 T3 起),单测双平台——any(windows,
+    /// target_os = "linux", target_os = "macos", test) 门住,其余目标正式
     /// 构建不编译(否则 dead_code)。
-    #[cfg(any(windows, test))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        test
+    ))]
     pub(crate) fn count_rx(&self) -> watch::Receiver<usize> {
         self.count.tx.subscribe()
     }
@@ -6115,14 +6121,11 @@ mod tests {
         let (events, _) = tokio::sync::broadcast::channel(16);
         // 更新服务(Task 11):缺省失败安全配置(.invalid/无钥)——jobs
         // 测试不触更新面,占位即可;非 Windows 为单元占位。
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = DaemonState::load(
             home,
             home.join("inbox"),
@@ -9160,14 +9163,11 @@ mod roots_guard_tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join("inbox")).unwrap();
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = DaemonState::load(
             home.path(),
             home.path().join("inbox"),

@@ -12,6 +12,7 @@
 /// 命令面(ipc_bridge.rs 透传;R1 双开关模型):clipboard_list /
 /// clipboard_get / clipboard_thumb / clipboard_copy / clipboard_make_newest /
 /// clipboard_delete / clipboard_capture_get / clipboard_capture_set /
+/// clipboard_capture_now(V4-3 T9 手动导入,Manual 模式导入钮) /
 /// clipboard_sync_get / clipboard_sync_set,另加剪切板独立窗三命令
 /// (open_clipboard_window / close_clipboard_window /
 /// take_clipboard_page_request,lib.rs `--clipboard-page` 路由标记)。
@@ -129,9 +130,19 @@ export async function deleteEntry(id: string): Promise<{ ok: boolean }> {
   return invoke<{ ok: boolean }>("clipboard_delete", { id });
 }
 
-/// `clipboard.capture_get {}` → {enabled}(settings 权威,R1 默认开)。
-export async function captureGet(): Promise<{ enabled: boolean }> {
-  return invoke<{ enabled: boolean }>("clipboard_capture_get", undefined);
+/// capture_get 响应(V4-3 T9 增可选 mode 键;未装配/非 Linux = 整键缺省
+/// ——前端按 undefined = 非手动形态,不显导入钮)。
+export interface CaptureState {
+  enabled: boolean;
+  /// 剪切板层形态:"auto" = 自动捕获层在场(X11/桥/DataControl),
+  /// "manual" = Wayland 降级形态(自动捕获缺席)。缺省 = 未装配/非 Linux。
+  mode?: "auto" | "manual";
+}
+
+/// `clipboard.capture_get {}` → {enabled, mode?}(settings 权威,R1 默认
+/// 开;mode 见 CaptureState)。
+export async function captureGet(): Promise<CaptureState> {
+  return invoke<CaptureState>("clipboard_capture_get", undefined);
 }
 
 /// `clipboard.capture_set {enabled}` → {ok:true}(落 settings 持久化 +
@@ -144,6 +155,13 @@ export async function captureSet(enabled: boolean): Promise<{ ok: boolean }> {
 /// settings 权威,默认关)。
 export async function syncGet(): Promise<{ enabled: boolean }> {
   return invoke<{ enabled: boolean }>("clipboard_sync_get", undefined);
+}
+
+/// `clipboard.capture_now {}` → {ok, id}(V4-3 T9 手动导入;经活动层同步
+/// 读当前系统板入板,事件刷新两页签)。读失败/无可导入抛业务错(词面直
+/// 显——Manual 模式读不中的主呈现面)。仅 Manual 模式的导入钮调达。
+export async function captureNow(): Promise<{ ok: boolean; id: string }> {
+  return invoke<{ ok: boolean; id: string }>("clipboard_capture_now", undefined);
 }
 
 /// `clipboard.sync_set {enabled}` → {ok:true}(R1 新增;落 settings 持久

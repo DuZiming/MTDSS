@@ -58,12 +58,13 @@ pub(crate) struct PendingLogin {
     pub(crate) expires_at: Option<i64>,
 }
 
-/// 更新服务句柄的跨平台别名(Task 11):Windows = 真服务(Arc<UpdateService>);
-/// 其余平台 = 单元占位(M4 更新仅 Windows——update.rs 整体 `#![cfg(windows)]`
-/// 门住,update.* RPC 在 api 层回 UNSUPPORTED_PLATFORM,占位永不被调用)。
-#[cfg(windows)]
+/// 更新服务句柄的跨平台别名(Task 11;V4-3 T5 扩桌面三平台):桌面 =
+/// 真服务(Arc<UpdateService>,Windows 安装臂 + unix check-only 同一公共
+/// 核);mobile = 单元占位(update 模块整体剔除,update.* RPC 在 api 层回
+/// UNSUPPORTED_PLATFORM,占位永不被调用)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) type UpdateSvc = std::sync::Arc<crate::update::UpdateService>;
-#[cfg(not(windows))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) type UpdateSvc = ();
 
 /// 守护进程共享状态:IPC 分派层经 `Arc<DaemonState>` 访问。
@@ -556,8 +557,16 @@ impl DaemonState {
 
     /// 设置更新自动安装:仅持久化。耦合方向单向(关检查 ⇒ 关安装),开启
     /// 安装不反向拉起检查——UI 只在检查开启时暴露该开关,RPC 面的矛盾组合
-    /// 由 api 层先拒(update.prefs.set)。
+    /// 由 api 层先拒(update.prefs.set)。unix check-only(V4-3 B 档,
+    /// spec §8:无应用内安装面)= 幂等 no-op + warn(不落盘不生效,RPC
+    /// 不 Err——设置面单一消费面;托盘 unix 菜单本就无此项)。
     pub(crate) fn set_update_install(&self, enabled: bool) -> Result<()> {
+        // 运行时门(cfg! 不触发 unreachable_code;mobile 编译单元整块剔除)
+        #[cfg(unix)]
+        if !cfg!(any(target_os = "android", target_os = "ios")) {
+            tracing::warn!(enabled, "unix 平台无应用内安装面,auto_install 偏好按 no-op 忽略");
+            return Ok(());
+        }
         let mut settings = self.settings.lock().unwrap();
         settings.update_auto_install = enabled;
         settings.save(&self.home)?;
@@ -800,9 +809,10 @@ impl DaemonState {
         self.clipboard_old_peer_fault.store(on, Ordering::SeqCst);
     }
 
-    /// 更新服务句柄(Task 11;仅 Windows 有真实现——后台循环经它 run,
-    /// api 层 update.* 臂经它 check/state/apply;非 Windows 无调用方)。
-    #[cfg(windows)]
+    /// 更新服务句柄(Task 11;V4-3 T5 扩桌面三平台——后台循环经它 run,
+    /// api 层 update.* 臂与托盘「检查更新」经它 check/state/apply;mobile
+    /// 无调用方)。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(crate) fn update(&self) -> std::sync::Arc<crate::update::UpdateService> {
         self.update.clone()
     }
@@ -953,9 +963,9 @@ impl DaemonState {
     }
 
     /// 非终态传输作业计数 watch(Task 13,托盘 tooltip「N 个传输中」数据
-    /// 源):建队 +1 / 终态 -1,jobs 注册表内 CountWatch 广播。唯一消费者
-    /// 是 Windows 托盘线程——非 Windows 编译无消费点,按平台门住。
-    #[cfg(windows)]
+    /// 源):建队 +1 / 终态 -1,jobs 注册表内 CountWatch 广播。消费者 =
+    /// 桌面托盘线程(V4-3 T3 起三平台)——非桌面编译无消费点,按平台门住。
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn jobs_count_rx(&self) -> tokio::sync::watch::Receiver<usize> {
         self.jobs.count_rx()
     }
@@ -1049,5 +1059,21 @@ impl DaemonState {
         {
             d["online"] = Value::from(online);
         }
+    }
+
+    /// 设备在线查询(V4-3 终审 Important#2 复制离线门读取面):目录快照
+    /// 里该设备的 online 标志(写面 = set_device_online presence 增量与
+    /// set_devices 全量投影同一存储)。快照缺席/设备不在册/键缺 =
+    /// false——无目录即无路由,按离线口径(读面与门判定纯函数同口径)。
+    /// 消费面 = clipboard_copy 离线门(linux cfg 臂独占),非 linux 构建
+    /// dead-code 豁免(仓库跨平台 cfg 门同款,clipmac 纯面口径)。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn device_online(&self, device_id: &str) -> bool {
+        self.devices()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d["device_id"].as_str() == Some(device_id))
+            .and_then(|d| d.get("online").and_then(Value::as_bool))
+            .unwrap_or(false)
     }
 }

@@ -755,6 +755,51 @@ fn raw_headers(status: StatusCode, content_range: Option<String>) -> Response {
     resp
 }
 
+/// 源路径 → raw 面 Content-Type(R1 实机修:moov 在尾的 MP4 经
+/// souphttpsrc(GStreamer/WebKitGTK 媒体面)播放时,应答缺
+/// Content-Length → 流被判不可 seek → qtdemux 线性读 10MB 放弃
+/// (「no 'moov' atom within the first 10 MB」)→ 前端兜底误报「视频
+/// 加载失败」。修 = 200/206 一律携带真实 Content-Length(Content-Range
+/// 已有)+ 本表按扩展名给 Content-Type(未知兜底
+/// application/octet-stream;映射面仅覆盖预览族媒体/文档扩展,不追求
+/// 全量 IANA)。扩展名提取口径与前端 previewKindOf 同款(最后一点之
+/// 后、小写)。
+fn raw_content_type(path: &str) -> &'static str {
+    let ext = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "ts" => "video/mp2t",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
 /// 分块产流状态(unfold;permit 随流终了归还——请求在途即占并发帽)。
 struct RawStreamState {
     /// handle 串(盘缓存键;V4-1b T3 全量 tee 落账面)。
@@ -870,6 +915,14 @@ impl RawStreamState {
                 tracing::warn!(%e, handle = %self.handle, "全量 tee 写失败(禁 tee,流不受损)");
                 self.tee = None;
             }
+        }
+        // R1 实机修伴随面:raw 应答现携真实 Content-Length,hyper 在收满
+        // CL 字节即取消流——「下轮 poll 走终结分支」不再必然发生,挂在
+        // 终结 poll 的 tee 落账会被取消竞态吞掉(二取丢盘缓存)。tee 只在
+        // Full 形接线:此处 start 抵 size 即中转件已写整文件,先把落账
+        // (读回入缓存)做完再交末字节——store 完成先于客户端收满取消。
+        if self.tee.is_some() && self.start >= self.entry.size && !self.entry.is_closed() {
+            self.finish_tee(true).await;
         }
         Some((Ok(chunk), self))
     }
@@ -1006,6 +1059,12 @@ async fn raw(
             }
         }
     }
+    // R1 实机修(远端 moov-at-end 视频全灭根因):200/206 一律携带真实
+    // Content-Length(206 = end-start+1;200 = size;size==0 = 0)与
+    // Content-Type(按源路径扩展名)——缺 CL 时 GStreamer/WebKitGTK 的
+    // souphttpsrc 判流不可 seek,qtdemux 无法跳尾读 moov。mime 于 move
+    // 前取好(entry 随 state 移交流体)。
+    let content_type = raw_content_type(entry.path());
     let state = RawStreamState {
         handle: h,
         entry,
@@ -1021,13 +1080,77 @@ async fn raw(
     };
     let content_range =
         (status == StatusCode::PARTIAL_CONTENT).then(|| format!("bytes {start}-{end}/{size}"));
+    let content_length = if size == 0 { 0 } else { end - start + 1 };
     let mut resp = raw_headers(status, content_range);
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_LENGTH,
+        HeaderValue::from_str(&content_length.to_string()).expect("长度串合法 header"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type),
+    );
     let body = Body::from_stream(futures_util::stream::unfold(
         state,
         RawStreamState::next_chunk,
     ));
     *resp.body_mut() = body;
     resp
+}
+
+/// handle 级 Range 读(V4-3 T7 抽出的第四消费者缝;仅 Linux——唯一消费
+/// 面 = clipboard::clipfuse 的 FUSE 读):resolve → 并发帽 → 块缓存拼段,
+/// 与 `/f/{h}/raw` 同底座([`Readahead::block`]/`Entry.source`/
+/// `range_permits` 全复用既有原语;`raw` 本体与流式机器零改动——行为与
+/// 测试不动)。本缝为单次整读(无逐块背压面),不做 r44 防抖重试(上层
+/// clipfuse 有 30s 有界超时→EIO,重试会越过界)。
+/// - handle 未知/已过期/已关 = `ErrorKind::NotFound`(调用方据此重开);
+/// - `offset ≥ size` 或 `len == 0` = Ok(空)(EOF);
+/// - 拼段至 `[offset, offset+len) ∩ [0, size)`;源短读(实际 < 快照)
+///   诚实短返。
+#[cfg(target_os = "linux")]
+pub(crate) async fn ranged_read(
+    registry: &HandleRegistry,
+    cache: &Readahead,
+    handle: &str,
+    offset: u64,
+    len: u32,
+) -> io::Result<Vec<u8>> {
+    let Some(entry) = registry.resolve(handle) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "handle 不存在或已过期",
+        ));
+    };
+    if entry.is_closed() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "handle 已关闭"));
+    }
+    if len == 0 || offset >= entry.size {
+        return Ok(Vec::new()); // EOF(空读)
+    }
+    // 并发帽(与 raw 同面:第 5 路排队;permit 随本缝返回即还)
+    let Ok(_permit) = Arc::clone(&entry.range_permits).acquire_owned().await else {
+        return Err(io::Error::other("并发帽信号量已闭"));
+    };
+    let end = entry.size.min(offset.saturating_add(len as u64).saturating_sub(1));
+    let mut out = Vec::new();
+    let mut pos = offset;
+    while pos <= end {
+        let block_idx = pos / READAHEAD_BLOCK;
+        // 跨块拼段;块读失败单发上抛(重试归上层有界超时面,见模块注)
+        let block = cache
+            .block(entry.id, block_idx, Arc::clone(&entry.source), entry.size)
+            .await?;
+        let boff = pos - block_idx * READAHEAD_BLOCK;
+        if boff >= block.len() as u64 {
+            break; // 源短读尽(实际 < 快照,诚实短返)
+        }
+        let take = ((block.len() as u64 - boff).min(end - pos + 1)) as usize;
+        out.extend_from_slice(&block[boff as usize..boff as usize + take]);
+        pos += take as u64;
+        entry.touch(); // 逐块记账(空闲回收不拦读程)
+    }
+    Ok(out)
 }
 
 /// `/f/{h}/thumb?w=` 默认宽(spec §2 路由示例 256;缺省/非法值同归此)。
@@ -1834,14 +1957,11 @@ mod tests {
     ) {
         let home = tempfile::tempdir().expect("临时 home");
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = std::sync::Arc::new(
             crate::state::DaemonState::load(
                 home.path(),
@@ -2215,6 +2335,132 @@ mod tests {
         assert_eq!(r.status(), StatusCode::GONE, "close 后 raw = 410");
     }
 
+    /// raw_content_type 纯函数面:扩展名归一(大写/反斜杠路径/无扩展/点
+    /// 文件)与代表映射锚。
+    #[test]
+    fn raw_content_type_edges() {
+        assert_eq!(raw_content_type("/home/u/a.MP4"), "video/mp4", "大写扩展归一");
+        assert_eq!(raw_content_type("C:\\Users\\u\\v.mov"), "video/mp4", "反斜杠路径");
+        assert_eq!(raw_content_type("C:/Users/u/a.MKV"), "video/x-matroska");
+        assert_eq!(raw_content_type("/tmp/noext"), "application/octet-stream", "无扩展");
+        assert_eq!(raw_content_type("/tmp/.hidden"), "application/octet-stream", "点文件无扩展");
+        assert_eq!(raw_content_type("/tmp/a.jpeg"), "image/jpeg");
+        assert_eq!(raw_content_type("/tmp/a.heic"), "image/heic");
+        assert_eq!(raw_content_type("/tmp/a.pdf"), "application/pdf");
+        assert_eq!(raw_content_type("/tmp/a.txt"), "text/plain; charset=utf-8");
+    }
+
+    /// R1 实机修钉面:raw 200/206 一律携真实 Content-Length + 按扩展名
+    /// Content-Type——缺 CL 时 GStreamer/WebKitGTK(souphttpsrc)判流不可
+    /// seek,moov 在尾的 MP4 直接「视频加载失败」(远端实机全灭根因)。
+    /// 200 = size;206 = 段长;mp4 → video/mp4;未知扩展 → octet-stream;
+    /// size==0 全量 = CL 0(空体不得声明 1 字节挂死客户端)。
+    #[tokio::test]
+    async fn raw_route_content_length_and_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        let data: Vec<u8> = (0..1000u64).map(pattern).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let (srv, reg) = test_server().await;
+        let base = format!("http://127.0.0.1:{}", srv.port());
+        let tok = reqwest::header::HeaderValue::from_str(&bearer(&srv)).unwrap();
+        let client = reqwest::Client::new();
+        let h = reg
+            .open(
+                "local",
+                path.to_string_lossy().as_ref(),
+                Some(1),
+                Some(1000),
+                CountingSource::open(&path),
+            )
+            .unwrap_or_else(|e| panic!("开句柄: {e:?}"));
+        let raw_url = format!("{base}/f/{h}/raw");
+
+        // 200 全量:CL = size,CT = video/mp4
+        let r = client
+            .get(&raw_url)
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers().get("Content-Length").and_then(|v| v.to_str().ok()),
+            Some("1000"),
+            "200 全量 CL = size"
+        );
+        assert_eq!(
+            r.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
+            Some("video/mp4"),
+            "mp4 扩展 → video/mp4"
+        );
+
+        // 206 三形:CL = 段长(闭区间/开放尾/后缀)
+        for (spec, len) in [("bytes=0-99", "100"), ("bytes=500-", "500"), ("bytes=-100", "100")] {
+            let r = client
+                .get(&raw_url)
+                .header("Authorization", &tok)
+                .header("Range", spec)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT, "{spec}");
+            assert_eq!(
+                r.headers().get("Content-Length").and_then(|v| v.to_str().ok()),
+                Some(len),
+                "{spec} CL = 段长"
+            );
+        }
+
+        // 未知扩展 → octet-stream
+        let bin_path = dir.path().join("blob.unknownext");
+        std::fs::write(&bin_path, &data).unwrap();
+        let hb = reg
+            .open(
+                "local",
+                bin_path.to_string_lossy().as_ref(),
+                Some(1),
+                Some(1000),
+                CountingSource::open(&bin_path),
+            )
+            .unwrap();
+        let r = client
+            .get(format!("{base}/f/{hb}/raw"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream"),
+            "未知扩展 → octet-stream"
+        );
+
+        // size==0 全量:CL = 0(空体不挂死)
+        let h0 = reg
+            .open("local", "empty.mp4", Some(1), Some(0), Arc::new(FailingSource(0)))
+            .unwrap_or_else(|e| panic!("开空源句柄: {e:?}"));
+        let r = client
+            .get(format!("{base}/f/{h0}/raw"))
+            .header("Authorization", &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "空源全量 200");
+        assert_eq!(
+            r.headers().get("Content-Length").and_then(|v| v.to_str().ok()),
+            Some("0"),
+            "空源 CL = 0"
+        );
+        assert_eq!(
+            r.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
+            Some("video/mp4"),
+            "空源 CT 仍按扩展名"
+        );
+    }
+
     /// 查询令牌等价 Bearer(V4-1 T20 控制器裁定②):回环 GET 面增
     /// `?t=<token>` 缝——previewer bundle 内 fetch 不带头、`<img>`/`<video>`
     /// 直连更无法携 Authorization,凭据改走查询串。正确 t= → 200;错 t/
@@ -2435,12 +2681,16 @@ mod tests {
             }
         }
         assert_eq!(reg.close(&h), CloseOutcome::Removed, "close 即关");
-        // 排干剩余:closed 旗标在块界即停,总量必须远小于请求区间
+        // 排干剩余:closed 旗标在块界即停,总量必须远小于请求区间(块装
+        // 货 20ms/块 = 生产端步调,不可能事先跑完 16MiB)。R1 实机修后
+        // 应答携真实 Content-Length——提前收口的流在 hyper 面表现为 body
+        // 不完整错(Err)或干净 EOF(None),两者皆为「提前停」的合法形。
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             match tokio::time::timeout_at(deadline, stream.chunk()).await {
                 Err(_) => panic!("流体未在限期收口(close 即停失守)"),
-                Ok(Err(e)) => panic!("排干读败: {e}"),
+                // CL 已声明:提前收口 = body 不完整错(合法早停形)
+                Ok(Err(_)) => break,
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(c))) => got += c.len(),
             }
@@ -3038,14 +3288,11 @@ mod tests {
     ) {
         let home = tempfile::tempdir().expect("临时 home");
         let (events, _) = tokio::sync::broadcast::channel(16);
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         let state = std::sync::Arc::new(
             crate::state::DaemonState::load(
                 home.path(),

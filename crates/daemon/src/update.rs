@@ -1,11 +1,14 @@
-#![cfg(windows)]
-//! daemon 更新核心(M4b Task 11/12):状态机/检查/下载/验签/空闲门/
-//! Installing 序列(标记 + 原子契约 + detached spawn)与开机标记消费。
+//! daemon 更新核心(M4b Task 11/12 起;V4-3 T5 拆三平台公共核 + 平台臂):
+//! 配置/清单拉取/ed25519 验签/版本比对/状态 JSON/事件契约/后台检查循环为
+//! **桌面三平台公共核**(Windows/Linux/macOS);下载复核/Installing 序列/
+//! 开机标记消费为 **Windows 安装臂**(`cfg(windows)`,语义零变);unix =
+//! **check-only**(V4-3 B 档,spec §8:同一 check 面,无下载/无安装/
+//! 无标记,apply 一律 Err 引导「请到下载页手动更新」)。
 //!
 //! 信任模型:清单为 canonical ed25519 签名(core::update::UpdateManifest),
 //! 验签公钥是唯一信任锚;验签通过后清单内字段(含资产 URL)即为受信,
-//! 不另设 URL 白名单。下载落 `{home}/downloads/mtdss-setup-<ver>.exe`,
-//! 临时名 `.part`,SHA-256 与字节数复核通过后才 rename 就位。
+//! 不另设 URL 白名单。Windows 下载落 `{home}/downloads/mtdss-setup-<ver>.exe`,
+//! 临时名 `.part`,SHA-256 与字节数复核通过后才 rename 就位(unix 无下载面)。
 //!
 //! fail-closed 口径(错误分类三分):
 //! - **未配置拒绝**(公钥 None):check/apply 一律 Err「更新未配置」,状态
@@ -13,16 +16,18 @@
 //! - **操作失败**(清单拉取/解析/验签/版本非法/下载/复核/rename/标记写
 //!   失败):一律 state=failed + `event.update` 广播 + 临时文件即删,系统
 //!   零改动(标记未写 = 未进入 Installing,可重试);
-//! - **空闲门拒绝**(有传输作业,含已暂停):code 1 + `data.kind=
-//!   JOBS_ACTIVE` + 文案精确,转 pending_install(非 failed),作业终态
-//!   事件或下轮定时重试([`UpdateService::run`])。
+//! - **空闲门拒绝**(有传输作业,含已暂停;仅 Windows 安装臂):code 1 +
+//!   `data.kind=JOBS_ACTIVE` + 文案精确,转 pending_install(非 failed),
+//!   作业终态事件或下轮定时重试([`UpdateService::run`])。
 //!
-//! 状态机:`idle → available → downloading → ready → installing`(Task 12:
-//! apply 在下载复核成功后接 Installing 序列,ready 是序列内的短暂翻转);
-//! 分支 failed / pending_install。下载/挂起/就绪/安装期 check 不改写状态
-//! (404/网络错误不得打翻进行中的下载、已就绪的包或正在收尾的安装)。
-//! 钉扎语义:定时检查拉 `{base}/win/{current}/manifest.json`,404 = 该版本
-//! 无更新(常态)→ idle 而非失败;force 检查(RPC update.check)拉
+//! 状态机(Windows 安装臂全量):`idle → available → downloading → ready →
+//! installing`(Task 12:apply 在下载复核成功后接 Installing 序列,ready
+//! 是序列内的短暂翻转);分支 failed / pending_install。unix check-only 只
+//! 走 `idle ↔ available` 与 failed(检查面同核)。下载/挂起/就绪/安装期
+//! check 不改写状态(404/网络错误不得打翻进行中的下载、已就绪的包或正在
+//! 收尾的安装)。钉扎语义:定时检查拉 `{base}/{段}/{current}/manifest.json`
+//! (段 = win|linux|macos,[`url_segment`]),404 = 该版本无更新(常态)→
+//! idle 而非失败;force 检查(RPC update.check / 托盘「检查更新」)拉
 //! `{base}/manifest.json`。apply(显式 version)同走钉扎 URL,M4 无防回滚。
 //!
 //! Installing 序列(Task 12,见 [`UpdateService::installing_sequence`]):
@@ -35,23 +40,37 @@
 //! 不等 → 未完成告警 + 清除;restart-ui 在场 → 清除 + 唤回主窗。
 //!
 //! 事件契约:`event.update` 帧 = 状态 JSON 同形(state/current/latest/notes/
-//! progress/error);状态翻转即发,进度帧沿 jobs 的 [`PROGRESS_EVENT_MIN_GAP`]
-//! (≥400ms)节流:首条即发,状态翻转帧不受限。
+//! progress/error + V4-3 T5 增 `download_page`(平台下载页锚点,由
+//! [`url_segment`] 推导;前端零嗅探)/`url`(当前平台键资产 URL,清单缓存
+//! 在场即有值));状态翻转即发,进度帧沿 jobs 的
+//! [`PROGRESS_EVENT_MIN_GAP`](≥400ms)节流:首条即发,状态翻转帧不受限。
 //!
-//! 平台门:M4 更新仅 Windows——本模块 `#![cfg(windows)]` 整体门住;api.rs
-//! 的 update.* 臂在非 Windows 回 UNSUPPORTED_PLATFORM(薄垫片),state/lib
-//! 以单元占位别名装配,非 Windows 构建不进本模块依赖图。
+//! 平台门:T4 前仅 Windows(整模块 `#![cfg(windows)]`);V4-3 T5 起
+//! windows/linux/macos 编入公共核 + 各自臂,android/ios 整体剔除(api.rs
+//! update.* 臂在移动端仍回 UNSUPPORTED_PLATFORM 薄垫片)。
 
-use crate::jobs::{lock_ok, PROGRESS_EVENT_MIN_GAP};
+// 导入面随臂拆(三平台公共核最小集;windows 专属项随安装臂编译剔除,
+// unix 构建零未用导入)。
+use crate::jobs::lock_ok;
 use crate::state::DaemonState;
 use ed25519_dalek::VerifyingKey;
-use mtdss_core::update::{version_cmp, PlatformAsset, UpdateManifest};
+use mtdss_core::update::{version_cmp, UpdateManifest};
 use mtdss_ipc::{EventFrame, RpcError};
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+// 安装臂(Windows)专属:进度节流口径/平台资产形/流式 SHA-256/下载临时
+// 件路径/apply 串行锁。
+#[cfg(windows)]
+use crate::jobs::PROGRESS_EVENT_MIN_GAP;
+#[cfg(windows)]
+use mtdss_core::update::PlatformAsset;
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::path::Path;
+#[cfg(windows)]
 use tokio::sync::Mutex as AsyncMutex;
 
 /// 事件方法名:更新状态翻转(即发)与节流进度(≥400ms)。
@@ -59,30 +78,65 @@ pub(crate) const EV_UPDATE: &str = "event.update";
 
 /// 业务失败错误码(与 api.rs ERR_BUSINESS 同码位;模块内自持免跨引)。
 const ERR_BUSINESS: i64 = 1;
-/// 参数非法错误码(update.apply 的 version 白名单校验)。
+/// 参数非法错误码(update.apply 的 version 白名单校验;安装臂消费)。
+#[cfg(windows)]
 const ERR_INVALID_PARAMS: i64 = -32602;
-/// 清单平台键(M4 仅 Windows;core::update 清单的键形态)。
-const PLATFORM_KEY: &str = "windows-x86_64";
 /// 清单请求超时(小 JSON;与登录 REST 面同口径)。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
-/// 下载请求超时(整包上界;远大于典型安装包传输时长)。
+/// 下载请求超时(整包上界;远大于典型安装包传输时长;安装臂消费)。
+#[cfg(windows)]
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// 连接建立超时(挂起连接不占调用面)。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 自动检查周期(D7:24h;tokio interval 首拍即发 = 启动即查)。
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Installing 序列等已连客户端归零的上界(超时不候:安装器必须走,
-/// 不能被一个挂死的客户端拖住)。
+/// 不能被一个挂死的客户端拖住;安装臂消费)。
+#[cfg(windows)]
 const INSTALL_DRAIN: Duration = Duration::from_secs(5);
-/// 归零轮询间隔。
+/// 归零轮询间隔(安装臂消费)。
+#[cfg(windows)]
 const INSTALL_DRAIN_POLL: Duration = Duration::from_millis(250);
+
+/// 清单平台键/URL 段的判定核(纯函数可测面;platform_key/url_segment
+/// 以编译期 cfg! 注入委托)。T8 顺手修 ③:原三平台分支仅 linux 臂在 CI
+/// 可达,macos/win 臂零测试覆盖——纯核注入后三臂跨平台全测。
+fn platform_pair_for(is_windows: bool, is_macos: bool) -> (&'static str, &'static str) {
+    if is_windows {
+        ("windows-x86_64", "win")
+    } else if is_macos {
+        ("macos-aarch64", "macos")
+    } else {
+        ("linux-x86_64", "linux")
+    }
+}
+
+/// 清单平台键(core::update 清单的键形态;编译目标三选一,spec §8):
+/// Windows=`windows-x86_64`、Linux=`linux-x86_64`、macOS=`macos-aarch64`。
+pub fn platform_key() -> &'static str {
+    platform_pair_for(cfg!(windows), cfg!(target_os = "macos")).0
+}
+
+/// 清单 URL 段(更新源目录名;钉扎/定时检查 URL 与下载页锚点共用):
+/// Windows=`win`(既有布局兼容)、Linux=`linux`、macOS=`macos`
+/// (spec §8:VPS 增 `/dl/synshu/{linux,macos}/<ver>/`)。
+fn url_segment() -> &'static str {
+    platform_pair_for(cfg!(windows), cfg!(target_os = "macos")).1
+}
+
+/// 下载页锚点(B 档 UI 单一消费面,前端零嗅探):`https://www.mtdss.top/
+/// dl/#{段}`——daemon 按 platform 推导塞进 state/check 响应,UI 只管开。
+fn download_page() -> String {
+    format!("https://www.mtdss.top/dl/#{}", url_segment())
+}
 
 /// 更新服务配置(base/CA/验签公钥/当前版本/installer spawn 注入面)。
 /// `pub` 仅为集成测试注入面(`Daemon::start_with_update` 携带;与 flow/ops
 /// 的 pub 模块同款口径),其余构造面(UpdateService、run)保持 pub(crate)。
 #[derive(Clone)]
 pub struct UpdateConfig {
-    /// 更新通道基址(拼 `/manifest.json` 与 `/win/{ver}/manifest.json`)。
+    /// 更新通道基址(拼 `/manifest.json` 与 `/{段}/{ver}/manifest.json`,
+    /// 段 = [`url_segment`])。
     pub base_url: String,
     /// 自签 https 场景的 CA 证书路径;None 用默认 webpki 根。
     pub ca: Option<std::path::PathBuf>,
@@ -90,7 +144,8 @@ pub struct UpdateConfig {
     pub pubkey: Option<VerifyingKey>,
     /// 当前守护进程版本(严格 X.Y.Z;钉扎 URL 与新旧判定的基准)。
     pub current: String,
-    /// 安装器 spawn 注入面(Task 12):Some 时 Installing 序列以它代替真实
+    /// 安装器 spawn 注入面(Task 12,仅 Windows 安装臂消费;unix check-only
+    /// 不读——传入恒被忽略):Some 时 Installing 序列以它代替真实
     /// detached Command(实参 = 已验签 setup 路径);生产 None → 真实
     /// Command(`/S` 静默安装,DETACHED_PROCESS|CREATE_NO_WINDOW)。
     pub spawner: Option<Arc<dyn Fn(PathBuf) + Send + Sync>>,
@@ -181,11 +236,15 @@ pub(crate) struct UpdateService {
     cfg: UpdateConfig,
     st: Mutex<UpdateSt>,
     events: tokio::sync::broadcast::Sender<EventFrame>,
-    /// apply/下载串行化:并发第二请求在锁上排队,醒来看到 ready 即幂等返回。
+    /// apply/下载串行化:并发第二请求在锁上排队,醒来看到 ready 即幂等返回
+    /// (仅 Windows 安装臂;unix check-only 无 apply 序列,字段随臂剔除)。
+    #[cfg(windows)]
     apply_lock: AsyncMutex<()>,
     /// 退出请求(与托盘「退出」同一条 watch):Installing 序列 spawn 完
     /// 安装器后置位,main 在两条源上任一翻转即走 `Daemon::shutdown` 全套
     /// 收尾(--no-tray 且无接收方时置位被忽略,安装序列照常完成)。
+    /// 仅 Windows 安装臂消费(unix check-only 不退场,字段随臂剔除)。
+    #[cfg(windows)]
     quit: tokio::sync::watch::Sender<bool>,
 }
 
@@ -195,6 +254,10 @@ impl UpdateService {
         events: tokio::sync::broadcast::Sender<EventFrame>,
         quit: tokio::sync::watch::Sender<bool>,
     ) -> Self {
+        // unix check-only:安装序列缝(apply 串行锁/退场 watch)随臂剔除,
+        // 入参占位即弃(构造签名跨平台统一,lib.rs 单点传参)。
+        #[cfg(not(windows))]
+        let _ = quit;
         Self {
             cfg,
             st: Mutex::new(UpdateSt {
@@ -207,14 +270,19 @@ impl UpdateService {
                 last_progress_emit: None,
             }),
             events,
+            #[cfg(windows)]
             apply_lock: AsyncMutex::new(()),
+            #[cfg(windows)]
             quit,
         }
     }
 
     // ---------- 状态投影 ----------
 
-    /// 状态 JSON(事件与 update.state 同形;字段面钉死)。
+    /// 状态 JSON(事件与 update.state 同形;字段面钉死)。V4-3 T5 增两
+    /// 字段(B 档 UI 单一消费面,前端零嗅探):`download_page` = 平台下载
+    /// 页锚点([`download_page`],恒在);`url` = 当前平台键
+    /// ([`platform_key`])资产 URL(清单缓存在场即有值,缺省 null)。
     fn state_json(&self, st: &UpdateSt) -> serde_json::Value {
         serde_json::json!({
             "state": st.state,
@@ -223,6 +291,10 @@ impl UpdateService {
             "notes": st.notes,
             "progress": st.progress,
             "error": st.error,
+            "download_page": download_page(),
+            "url": st.manifest.as_ref()
+                .and_then(|m| m.platforms.get(platform_key()))
+                .map(|a| a.url.clone()),
         })
     }
 
@@ -277,6 +349,8 @@ impl UpdateService {
         self.emit(&st);
     }
 
+    /// 空闲门拒绝落定(安装臂)。
+    #[cfg(windows)]
     fn settle_pending_install(&self, m: &UpdateManifest) {
         let mut st = lock_ok(&self.st);
         let changed = st.state != "pending_install";
@@ -292,6 +366,8 @@ impl UpdateService {
         }
     }
 
+    /// 下载中落定(安装臂)。
+    #[cfg(windows)]
     fn settle_downloading(&self, m: &UpdateManifest) {
         let mut st = lock_ok(&self.st);
         st.state = "downloading";
@@ -306,6 +382,8 @@ impl UpdateService {
         self.emit(&st);
     }
 
+    /// 下载复核就绪落定(安装臂)。
+    #[cfg(windows)]
     fn settle_ready(&self, m: &UpdateManifest) {
         let mut st = lock_ok(&self.st);
         st.state = "ready";
@@ -318,8 +396,10 @@ impl UpdateService {
         self.emit(&st);
     }
 
-    /// Installing 终段翻转(Task 12):Installing 序列的标记已落盘后广播;
-    /// daemon 随安装器 spawn 与退出请求收尾,状态不再离开 installing。
+    /// Installing 终段翻转(Task 12,安装臂):Installing 序列的标记已落
+    /// 盘后广播;daemon 随安装器 spawn 与退出请求收尾,状态不再离开
+    /// installing。
+    #[cfg(windows)]
     fn settle_installing(&self, m: &UpdateManifest) {
         let mut st = lock_ok(&self.st);
         st.state = "installing";
@@ -350,6 +430,8 @@ impl UpdateService {
 
     /// 下载进度:锁内更新比例 + 节流广播(首条即发,其后 ≥400ms)。
     /// 终态后迟到的回调静默丢弃(与 jobs track_common 同口径)。
+    /// (安装臂;unix check-only 无下载进度面。)
+    #[cfg(windows)]
     fn track_progress(&self, done: u64, total: u64) {
         let mut st = lock_ok(&self.st);
         if st.state != "downloading" {
@@ -373,10 +455,12 @@ impl UpdateService {
 
     // ---------- 检查 ----------
 
-    /// 检查更新:force 拉 `{base}/manifest.json`,否则钉扎
-    /// `{base}/win/{current}/manifest.json`(404 = 无更新 → idle)。
-    /// 验签失败/版本非法 → failed + Err;较新 → available + 事件;旧/等 →
-    /// idle。下载/挂起/就绪期间不改写状态(进行中的下载不得被网络错误打翻)。
+    /// 检查更新(桌面三平台公共核):force 拉 `{base}/manifest.json`,
+    /// 否则钉扎 `{base}/{段}/{current}/manifest.json`(段 =
+    /// [`url_segment`];404 = 无更新 → idle)。验签失败/版本非法 →
+    /// failed + Err;较新 → available + 事件;旧/等 → idle。下载/挂起/
+    /// 就绪期间不改写状态(进行中的下载不得被网络错误打翻)。
+    /// unix check-only 同一面(B 档:状态照翻,无下载/安装下游)。
     pub(crate) async fn check(&self, force: bool) -> Result<serde_json::Value, RpcError> {
         // 未配置:拒绝但不翻状态(配置缺失不是操作失败;后台循环同样静默)
         let Some(vk) = self.cfg.pubkey.as_ref() else {
@@ -392,8 +476,9 @@ impl UpdateService {
             format!("{}/manifest.json", self.cfg.base_url.trim_end_matches('/'))
         } else {
             format!(
-                "{}/win/{}/manifest.json",
+                "{}/{}/{}/manifest.json",
                 self.cfg.base_url.trim_end_matches('/'),
+                url_segment(),
                 self.cfg.current
             )
         };
@@ -428,7 +513,7 @@ impl UpdateService {
         Ok(self.state())
     }
 
-    // ---------- 应用(下载复核 → Installing 序列收尾) ----------
+    // ---------- 应用(下载复核 → Installing 序列收尾;仅 Windows 安装臂) ----------
 
     /// 应用更新:idle 门(有传输作业[含已暂停] → JOBS_ACTIVE 拒绝并转
     /// pending_install)→ downloading(节流进度)→ SHA-256/字节数复核 →
@@ -436,6 +521,7 @@ impl UpdateService {
     /// 记/installing 事件/等客户端归零/detached spawn/退出请求)。version
     /// 缺省用已检得的清单缓存;显式 version 走钉扎 URL(M4 无防回滚,降级
     /// 被接受)。ready/installing 幂等返回;并发 apply 经锁串行。
+    #[cfg(windows)]
     pub(crate) async fn apply(
         &self,
         version: Option<String>,
@@ -458,8 +544,9 @@ impl UpdateService {
             },
             Some(v) => self.fetch_pinned_manifest(&v, &vk).await?,
         };
-        let Some(asset) = manifest.platforms.get(PLATFORM_KEY) else {
-            return Err(self.fail(&format!("清单缺少 {PLATFORM_KEY} 资产")));
+        let key = platform_key();
+        let Some(asset) = manifest.platforms.get(key) else {
+            return Err(self.fail(&format!("清单缺少 {key} 资产")));
         };
         // 空闲门:有传输(含已暂停)→ 拒绝 + pending_install(非 failed),
         // 作业终态事件或下轮定时重试
@@ -515,6 +602,7 @@ impl UpdateService {
     /// ⑥ detached spawn 已验签 setup(`/S`;测试注入桩,生产真实 Command);
     /// ⑦ 发退出请求(与托盘「退出」同一条 watch;main 汇入
     ///    `Daemon::shutdown` 全套收尾)——spawn 与退出请求间零等待。
+    #[cfg(windows)]
     async fn installing_sequence(
         &self,
         m: &UpdateManifest,
@@ -545,7 +633,8 @@ impl UpdateService {
     }
 
     /// 作业快照冲刷:注册表内每个作业广播一帧 event.transfer(与翻转/进度
-    /// 帧同字段面),让已连 UI 在退出前拿到全部作业的终态/现状。
+    /// 帧同字段面),让已连 UI 在退出前拿到全部作业的终态/现状。(安装臂。)
+    #[cfg(windows)]
     fn flush_job_frames(&self, state: &DaemonState) {
         for j in state.jobs().snapshot() {
             let _ = self.events.send(EventFrame {
@@ -571,6 +660,7 @@ impl UpdateService {
     /// [`INSTALL_DRAIN`],超时不候(安装器必须走,不能被挂死客户端拖住;
     /// 自身调用方的读半工正分发本 apply,连接死亡要等下一帧事件写失败才
     /// 被冲走——安静期即落到超时路径,属设计内)。
+    #[cfg(windows)]
     async fn wait_clients_gone(&self) {
         let deadline = Instant::now() + INSTALL_DRAIN;
         while mtdss_ipc::connected_clients() > 0 && Instant::now() < deadline {
@@ -582,6 +672,8 @@ impl UpdateService {
     /// stdout/stderr 置空 + `DETACHED_PROCESS|CREATE_NO_WINDOW`(安装器
     /// 自带 UI/重启语义,脱离本进程生命周期,不等子进程)。失败仅 warn:
     /// 标记已在盘,下次开机消费按「未完成」自愈,不在此引入更多分支。
+    /// (安装臂;`use std::os::windows::...` 门住编译单元。)
+    #[cfg(windows)]
     fn spawn_installer(&self, setup: &Path) {
         if let Some(spawn) = self.cfg.spawner.as_ref() {
             spawn(setup.to_path_buf());
@@ -600,10 +692,12 @@ impl UpdateService {
         }
     }
 
-    /// 钉扎拉取(apply 的显式 version 臂):`{base}/win/{v}/manifest.json`,
-    /// 验签 + 版本形态校验 + 版本一致校验。URL 路径只接受严格 X.Y.Z(协议面
-    /// 白名单,顺带封路径注入);清单 version ≠ 请求 v(钉扎位被塞错版本)
-    /// 按操作失败拒绝——不得静默安装别的版本而调用面仍显示请求版本。
+    /// 钉扎拉取(apply 的显式 version 臂):`{base}/{段}/{v}/manifest.json`
+    /// (段 = [`url_segment`]),验签 + 版本形态校验 + 版本一致校验。URL
+    /// 路径只接受严格 X.Y.Z(协议面白名单,顺带封路径注入);清单 version
+    /// ≠ 请求 v(钉扎位被塞错版本)按操作失败拒绝——不得静默安装别的版本
+    /// 而调用面仍显示请求版本。
+    #[cfg(windows)]
     async fn fetch_pinned_manifest(
         &self,
         v: &str,
@@ -615,7 +709,11 @@ impl UpdateService {
                 format!("版本非法(须为严格 X.Y.Z): {v}"),
             ));
         }
-        let url = format!("{}/win/{v}/manifest.json", self.cfg.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/{}/{v}/manifest.json",
+            self.cfg.base_url.trim_end_matches('/'),
+            url_segment()
+        );
         let client = self.http_client().map_err(|m| self.fail(&m))?;
         let resp = client
             .get(&url)
@@ -646,7 +744,8 @@ impl UpdateService {
     }
 
     /// 流式下载到临时文件,逐块记账 SHA-256 与字节数并更新节流进度。
-    /// 返回 Err 时调用方负责删临时件。
+    /// 返回 Err 时调用方负责删临时件。(安装臂。)
+    #[cfg(windows)]
     async fn download_asset(&self, asset: &PlatformAsset, tmp: &Path) -> Result<(), String> {
         use tokio::io::AsyncWriteExt as _;
         let client = self.http_client()?;
@@ -716,10 +815,11 @@ impl UpdateService {
 
     // ---------- 后台循环 ----------
 
-    /// 后台循环:24h 定时(首拍即发 = 启动即查)+ 作业终态事件监听。
-    /// 定时臂:未配置静默;auto_check 门内钉扎检查;auto_install 档静默
-    /// 直装(仍守空闲门),仅 auto_check 档系统通知。pending_install 在
-    /// 两条臂都会重试(空闲门可能已开)。
+    /// 后台循环(桌面三平台):24h 定时(首拍即发 = 启动即查)+ 作业终态
+    /// 事件监听。定时臂:未配置静默;auto_check 门内钉扎检查;Windows
+    /// auto_install 档静默直装(仍守空闲门)/ 仅 auto_check 档系统通知,
+    /// unix check-only 恒通知档(文案引导下载页)。pending_install 重试
+    /// 仅 Windows(空闲门可能已开;unix 无 pending 态)。
     pub(crate) async fn run(self: Arc<Self>, state: Arc<DaemonState>) {
         let mut rx = self.events.subscribe();
         let mut tick = tokio::time::interval(CHECK_INTERVAL);
@@ -729,7 +829,8 @@ impl UpdateService {
                 _ = tick.tick() => self.on_tick(&state).await,
                 frame = rx.recv() => {
                     // 作业终态(done/failed/cancelled)→ 空闲门可能已开,
-                    // pending_install 重试(非 pending 态静默无操作)
+                    // pending_install 重试(仅 Windows 安装臂;unix
+                    // check-only 无 pending 态,帧照常消费即弃)
                     if let Ok(f) = frame {
                         if f.method == crate::jobs::EV_TRANSFER
                             && matches!(
@@ -737,6 +838,7 @@ impl UpdateService {
                                 Some("done" | "failed" | "cancelled")
                             )
                         {
+                            #[cfg(windows)]
                             self.retry_pending_install(&state).await;
                         }
                     }
@@ -753,24 +855,39 @@ impl UpdateService {
             let _ = self.check(false).await; // 失败已落 failed + 事件,循环继续
             let post = self.current_state();
             if post == "available" && pre != "available" {
+                // Windows:静默直装档(auto_install,仍守空闲门——门内拒绝
+                // 自动转 pending_install)vs 仅自动检查档(系统通知)。
+                #[cfg(windows)]
                 if state.update_auto_install() {
-                    // 静默直装档:仍守空闲门(门内拒绝自动转 pending_install)
                     let _ = self.apply(None, state).await;
                 } else {
-                    // 仅自动检查档:系统通知 + 事件(事件已在翻转时广播)
                     let latest = lock_ok(&self.st).latest.clone().unwrap_or_default();
                     crate::notify::notify_one(
                         "Synshu 更新可用",
                         &format!("新版本 {latest} 已发布,可在更新设置中安装"),
                     );
                 }
+                // unix check-only(B 档 spec §8):通知是唯一自动面——
+                // 静默直装档不进 unix(托盘菜单无「自动安装」项,spec §5),
+                // 文案引导下载页。
+                #[cfg(unix)]
+                {
+                    let latest = lock_ok(&self.st).latest.clone().unwrap_or_default();
+                    crate::notify::notify_one(
+                        "Synshu 更新可用",
+                        &format!("新版本 {latest} 已发布,请到下载页手动更新"),
+                    );
+                }
             }
         }
+        // pending_install 重试(仅 Windows;unix 无 pending 态)
+        #[cfg(windows)]
         self.retry_pending_install(state).await;
     }
 
     /// pending_install 重试:非 pending 态无操作;apply 内部重走空闲门,
-    /// 失败由状态机自然落定(failed/仍 pending),不向外传播。
+    /// 失败由状态机自然落定(failed/仍 pending),不向外传播。(安装臂。)
+    #[cfg(windows)]
     async fn retry_pending_install(&self, state: &Arc<DaemonState>) {
         if self.current_state() == "pending_install" {
             let _ = self.apply(None, state).await;
@@ -778,11 +895,31 @@ impl UpdateService {
     }
 }
 
-// ---------- 开机标记消费(Task 12) ----------
+// ---------- 应用(unix check-only 臂;V4-3 B 档 spec §8) ----------
+
+/// unix:应用内无安装面(无下载/无安装/无标记),apply 一律 Err——词面
+/// 引导「请到下载页手动更新」(UI 据此呈现;设置页/更新页的「前往下载页」
+/// 按钮消费 daemon 推导的 `download_page` 锚点,前端零嗅探)。
+#[cfg(unix)]
+impl UpdateService {
+    pub(crate) async fn apply(
+        &self,
+        _version: Option<String>,
+        _state: &Arc<DaemonState>,
+    ) -> Result<serde_json::Value, RpcError> {
+        Err(RpcError::new(
+            ERR_BUSINESS,
+            "当前平台暂不支持应用内自动安装,请到下载页手动更新",
+        ))
+    }
+}
+
+// ---------- 开机标记消费(Task 12;仅 Windows 安装臂) ----------
 
 /// 开机标记消费的决策面(纯函数,可测):读标记、比对版本,返回应执行的
 /// 动作,**不执行**(不清盘、不通知、不 spawn)。[`consume_boot_markers`]
 /// 据此执行——决策与执行分离,两个版本分支与 restart-ui 的判定可单测。
+#[cfg(windows)]
 pub(crate) struct BootMarkerActions {
     /// update-in-progress 标记在场(Some(标记版本));None = 不在场。
     pub update_seen: Option<String>,
@@ -794,6 +931,7 @@ pub(crate) struct BootMarkerActions {
 
 /// 读盘并决策(见 [`BootMarkerActions`])。`current` 为运行中 daemon 版本
 /// (生产 = UpdateConfig::production().current,测试 = 注入值)。
+#[cfg(windows)]
 pub(crate) fn boot_marker_actions(home: &Path, current: &str) -> BootMarkerActions {
     let update_seen = mtdss_ipc::update_in_progress(home);
     let updated_ok = update_seen.as_deref() == Some(current);
@@ -809,6 +947,7 @@ pub(crate) fn boot_marker_actions(home: &Path, current: &str) -> BootMarkerActio
 /// 调用时序由 `Daemon::start` 保证:IPC 已就绪、托盘/唤起面之前;须先清
 /// update 标记再唤窗——唤起守卫读的就是该标记。全程 best-effort:删除
 /// 失败仅留痕,绝不拦启动(残留标记下次开机再消费)。
+#[cfg(windows)]
 pub(crate) fn consume_boot_markers(home: &Path, current: &str) {
     let actions = boot_marker_actions(home, current);
     if let Some(target) = actions.update_seen {
@@ -830,7 +969,34 @@ pub(crate) fn consume_boot_markers(home: &Path, current: &str) {
     }
 }
 
+/// 平台键/URL 段/下载页锚点三平台分支单测(T8 顺手修 ③:纯核注入面,
+/// macos/win 臂跨平台可达——原三臂仅 host 臂可达;host 委托面与矩阵行
+/// 一致性、锚点拼接一并钉死)。跨平台编译(不随 windows 门)。
 #[cfg(test)]
+mod platform_tests {
+    use super::{download_page, platform_key, platform_pair_for, url_segment};
+
+    #[test]
+    fn platform_pair_matrix_and_host_delegate() {
+        // 三平台矩阵(spec §8 键面;win 段 = 既有布局兼容)
+        assert_eq!(platform_pair_for(true, false), ("windows-x86_64", "win"));
+        assert_eq!(platform_pair_for(false, true), ("macos-aarch64", "macos"));
+        assert_eq!(platform_pair_for(false, false), ("linux-x86_64", "linux"));
+        // host 委托面:platform_key/url_segment 与矩阵行恒等(cfg! 注入)
+        let (key, seg) = platform_pair_for(cfg!(windows), cfg!(target_os = "macos"));
+        assert_eq!(platform_key(), key, "host 平台键与矩阵行一致");
+        assert_eq!(url_segment(), seg, "host URL 段与矩阵行一致");
+        assert_eq!(
+            download_page(),
+            format!("https://www.mtdss.top/dl/#{seg}"),
+            "下载页锚点 = dl/#<段>"
+        );
+    }
+}
+
+/// 开机决策面单测(boot_marker_actions 为 Windows 安装臂消费面,单测随
+/// 臂走 Windows 测试构建;与 update_e2e 同款口径)。
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use mtdss_ipc::{restart_ui_marker_path, update_in_progress, update_marker_path};

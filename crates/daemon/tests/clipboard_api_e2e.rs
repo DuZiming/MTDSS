@@ -21,6 +21,12 @@
 //!   口径、current 页置顶、origin/last 同源(捕获不翻归属)、事件广播;
 //!   幂等重捕同文不重复条目、事件照发;空串/缺参 -32602;超帽(1 MiB+1)
 //!   业务错(桌面 capture 口径:拒收不截断),恰帽必收。
+//! - capture_now(V4-3 T9):无装配层 = 业务错(词面域环境绑定,见测试注);
+//! - system_files/system_set_text(V4-3 T11):headless **不 Err** 口径
+//!   ——system_files 恒空表(Linux 读败折空/mac 滞留超时折空/Windows
+//!   常量空),system_set_text 入队收据 {ok:true};缺参/类型错 -32602。
+//! - copy 复制离线门(V4-3 终审 Important#2,linux 独有 cfg 门):远端
+//!   源文件条目 headless copy = 业务错(文件不入板);文字/本机源不拦。
 
 use base64::Engine as _;
 use mtdss_daemon::{Daemon, DaemonOpts};
@@ -728,6 +734,141 @@ async fn capture_text_ingests_and_broadcasts() {
         .expect("恰帽条目在场");
     assert_eq!(card["total_size"], json!(1024 * 1024), "total_size = UTF-8 字节: {card}");
     assert_eq!(card["chars"], json!(1024 * 1024), "ASCII: UTF-16 码元 = 字节: {card}");
+
+    daemon.shutdown().await.unwrap();
+}
+
+/// capture_now(V4-3 T9 手动导入):测试 daemon(tray:false)无装配层
+/// ——读面按未装配口径尝试(未装配 = wl 直读):无 compositor 的测试
+/// 环境(WSL 裸 shell/CI 两平台)必业务错。词面按平台:Linux = 活动层
+/// wl 读不中的「Wayland 剪切板读取失败」域(环境绑定词面,断言域词),
+/// 非 Linux = 固定「手动导入不可用」面。真 compositor 的成功面(含
+/// capture_get mode 字段)归实机轮(testvm PENDING-USER);装配面单测
+/// = clipwayland 决策表。
+///
+/// **活 compositor 主机守卫**(评审 Important#1):WAYLAND_DISPLAY 在场
+/// = 可能真读真机剪切板且系统板非空时 capture_now **真导入**(unwrap_err
+/// 必错假设翻车)——与「测试零机器副作用」纪律相抵,env 门跳过(与
+/// clipwayland 内联单测 wl_read_without_compositor 的同款守卫对齐);
+/// 无 WAYLAND_DISPLAY(WSL 裸 shell/CI)无此面,照常钉业务错。非 Linux
+/// 恒固定业务错面(零环境依赖),照常跑。
+#[tokio::test]
+async fn capture_now_without_assembled_layer_is_business_error() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        eprintln!("skip: WAYLAND_DISPLAY 在场(活 compositor),capture_now 会触真板读取/导入");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+
+    // mode 键整缺省(未装配 = 契约空面;capture_get 形状不变)
+    let r = call(&c, "clipboard.capture_get", json!({})).await.unwrap();
+    assert!(
+        r.get("mode").is_none(),
+        "未装配 daemon 的 capture_get 不得带 mode 键: {r}"
+    );
+
+    let e = call(&c, "clipboard.capture_now", json!({})).await.unwrap_err();
+    assert_eq!(e.code, 1, "读不中应业务错: {e:?}");
+    // Linux 词面域随环境三态(本测试不控 compositor 环境):无 wayland
+    // socket =「Wayland 剪切板读取失败」;WSLg 等真 compositor + 空板 =
+    // 「无可导入」;调用面包装词 =「手动导入失败」。
+    #[cfg(target_os = "linux")]
+    assert!(
+        e.message.contains("Wayland 剪切板读取失败")
+            || e.message.contains("无可导入")
+            || e.message.contains("手动导入失败"),
+        "Linux 词面域(读不中/空板): {}",
+        e.message
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        e.message.contains("手动导入不可用"),
+        "非 Linux 固定词面: {}",
+        e.message
+    );
+
+    daemon.shutdown().await.unwrap();
+}
+
+/// system 两桥正身(V4-3 T11):headless **不 Err** 口径钉面——
+/// system_files 恒回 `{files:[]}`(测试 daemon 无装配层:Linux wl 读不中
+/// Err 折空表、mac 命令滞留超时折空表、Windows 常量空臂;**空 = 粘贴
+/// no-op,不放大错误**,Windows 桥语义对齐);system_set_text 回入队收
+/// 据 `{ok:true}`(通道满/层缺席静默弃,无观察面——真写行为由平台泵臂
+/// 冒烟面消费,测试零机器副作用纪律)。活 compositor 主机守卫(capture_
+/// now 同款):WAYLAND_DISPLAY 在场 = 真板真读可能非空(行为正确、非缺
+/// 陷),只钉「不 Err + files 数组」形状不钉空。缺参/类型错 -32602。
+#[tokio::test]
+async fn system_files_headless_empty_and_set_text_enqueues() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+
+    let r = call(&c, "clipboard.system_files", json!({})).await.unwrap();
+    assert!(
+        r.get("files").is_some_and(Value::is_array),
+        "files 键整在场且为数组: {r}"
+    );
+    let headless = if cfg!(target_os = "linux") {
+        std::env::var_os("WAYLAND_DISPLAY").is_none()
+    } else {
+        true
+    };
+    if headless {
+        assert_eq!(r["files"], json!([]), "headless 恒空表不 Err: {r}");
+    }
+
+    let r = call(&c, "clipboard.system_set_text", json!({ "text": "契约文本" }))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({ "ok": true }), "入队收据: {r}");
+
+    // 缺参 / 类型错 -32602
+    let e = call(&c, "clipboard.system_set_text", json!({})).await.unwrap_err();
+    assert_eq!(e.code, -32602);
+    let e = call(&c, "clipboard.system_set_text", json!({ "text": 3 }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, -32602);
+
+    daemon.shutdown().await.unwrap();
+}
+
+/// 复制离线门(V4-3 终审 Important#2,RPC 位 unix cfg 门,linux 独有;
+/// spec §6.4「复制时源离线 = 文件不入板 + toast」):headless 稳态(无目
+/// 录快照 = 源设备按离线口径,state.device_online 同一读取面)下,远端
+/// 源**文件**条目 copy = 业务错(文件不入板,词面钉「源设备离线」);
+/// 远端源**文字**条目与本机源文件条目(local 字面)照常 ok——门只拦
+/// 「文件+远端+离线」三交。Windows/macOS 臂不设门,本测试 cfg(linux)
+/// 独占(全因子矩阵由 cmd.rs 纯函数单测覆盖,两 host 各自绿)。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn copy_gate_blocks_remote_files_offline_source_only() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path(), opts(home.path())).await.unwrap();
+    let c = IpcClient::connect(home.path()).await.unwrap();
+    let ts = now_ms().saturating_sub(1000);
+
+    // 正身:远端源文件条目 + 无目录快照(离线口径)→ 业务错
+    let id = inject_file(&daemon, "远端.txt", ts, "dev-b", b"jpeg");
+    let e = call(&c, "clipboard.copy", json!({ "id": id }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, 1, "业务错非参数错: {e:?}");
+    assert!(e.message.contains("源设备离线"), "词面: {}", e.message);
+
+    // 门只看文件臂:远端源文字条目照常 ok
+    let tid = inject_text(&daemon, "远端文字", ts, "dev-b");
+    let r = call(&c, "clipboard.copy", json!({ "id": tid })).await.unwrap();
+    assert_eq!(r, json!({ "ok": true }));
+
+    // 门只看远端源:本机源文件条目(local 字面)照常 ok
+    let lid = inject_file(&daemon, "本地.txt", ts, "local", b"jpeg");
+    let r = call(&c, "clipboard.copy", json!({ "id": lid })).await.unwrap();
+    assert_eq!(r, json!({ "ok": true }));
 
     daemon.shutdown().await.unwrap();
 }

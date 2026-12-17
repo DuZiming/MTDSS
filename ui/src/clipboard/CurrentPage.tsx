@@ -179,9 +179,13 @@ const toastStyle: CSSProperties = {
 export default function CurrentPage({
   refreshKey = 0,
   mergeTick = 0,
+  manualMode = false,
 }: {
   refreshKey?: number;
   mergeTick?: number;
+  /// V4-3 T9:Manual 降级形态(自动捕获缺席)——空态提示文案随之切换
+  /// (默认文案指路 Ctrl+C 自动进入,Manual 下是误导;改指导入钮)。
+  manualMode?: boolean;
 }) {
   const { t } = useTranslation();
   /// 原始 entries(daemon current 投影;null=首拉中)→ 卡组客户端再投影
@@ -426,7 +430,9 @@ export default function CurrentPage({
     return (
       <div style={rootStyle}>
         <div style={centerStyle}>
-          <div style={emptyStyle}>{t("clipcur.empty")}</div>
+          <div style={emptyStyle}>
+            {manualMode ? t("clipcur.emptyManual") : t("clipcur.empty")}
+          </div>
         </div>
       </div>
     );

@@ -1,0 +1,13 @@
+{
+  "version": "1.7.0",
+  "notes": "Synshu 1.7.0\n",
+  "pubdate": "2026-12-16T14:43:56Z",
+  "platforms": {
+    "linux-x86_64": {
+      "url": "https://www.mtdss.top/dl/synshu/linux/1.7.0/Synshu_1.7.0_amd64.AppImage",
+      "sha256": "3217a33523fa56ffc26d50e64c6e99083ed2a87176668f6f5b10f7a5d8226b77",
+      "size": 162142712
+    }
+  },
+  "signature": "6aa0c9323b80e4996ae6c325ab82c39a71c636a1f5144857db6ebf700ba9c9038698d18cff5039ba81c90d7980df10a39df63c320e64061418a48584d990aa07"
+}

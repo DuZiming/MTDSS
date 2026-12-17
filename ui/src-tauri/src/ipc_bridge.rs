@@ -34,12 +34,15 @@
 //! cleanup_outbox 回执是 ctrl 网络面);transfer_start 起始校验快、
 //! transfer_list 读注册表快、pause/resume/cancel/reinitiate 置门/建卡即
 //! 返,通用超时。另有本机命令
-//! clipboard_files(CF_HDROP 直读,Task 12)、copy_text(CF_UNICODETEXT
-//! 写入,P4b 地址栏复制路径兜底)、pick_folder(目录选择器)、
+//! clipboard_files(Windows CF_HDROP 直读,Task 12;unix = daemon RPC
+//! `clipboard.system_files` 单点,V4-3 T11——Nautilus/Finder 复制 → 粘贴
+//! 上传)、copy_text(Windows CF_UNICODETEXT 直写,P4b 地址栏复制路径兜
+//! 底;unix = daemon RPC `clipboard.system_set_text` 经 SetText 命令缝,
+//! T11)、pick_folder(目录选择器)、
 //! pick_ca_cert(登录表单自签 CA 证书选择器;fix-wave Defect B)与
 //! take_open_update_request(冷启动 `--update-page` 路由标记,lib.rs)——
-//! 均非 RPC;RpcError → 错误串(形态见 `rpc_err`:无 data 人读串,带
-//! data 整体 JSON)。
+//! pick_* 两命令均非 RPC;RpcError → 错误串(形态见 `rpc_err`:无 data
+//! 人读串,带 data 整体 JSON)。
 
 use anyhow::Context as _;
 use mtdss_ipc::{find_daemon_bin, mtdss_home, EventFrame, IpcClient, RpcError};
@@ -592,11 +595,14 @@ pub async fn clipboard_files() -> Result<Value, String> {
         .map_err(|e| format!("剪贴板读取任务失败:{e}"))
 }
 
-/// 非 Windows:恒空表(保编译;MTDSS UI 仅 Windows,此为防御分支)。
+/// 非 Windows 正身(V4-3 T11):经 daemon RPC `clipboard.system_files`
+/// 单点读(Linux 活动层同步读 / macOS 泵拍单次读;headless/读败 daemon
+/// 侧折**空表不 Err**——粘贴 no-op,Windows 桥语义对齐)。扁平字符串
+/// 数组即 Windows 直读臂的同一契约,前端零分叉。
 #[cfg(not(windows))]
 #[tauri::command]
-pub async fn clipboard_files() -> Result<Value, String> {
-    Ok(json!({ "files": [] }))
+pub async fn clipboard_files(state: State<'_, DaemonBridge>) -> Result<Value, String> {
+    rpc(&state, "clipboard.system_files", json!({}), RPC_TIMEOUT).await
 }
 
 /// `copy_text {text}`(P4b Task 4 地址栏「复制路径」兜底):写文本进系统
@@ -612,12 +618,23 @@ pub async fn copy_text(text: String) -> Result<(), String> {
         .map_err(|e| format!("剪贴板写入任务失败:{e}"))?
 }
 
-/// 非 Windows:桥写入口不可用(前端 navigator.clipboard 主路径不受影响;
-/// 防御分支保编译)。
+/// 非 Windows 正身(V4-3 T11):navigator.clipboard 主路径失败时的兜底,
+/// 经 daemon RPC `clipboard.system_set_text` 走 SetText 命令缝写系统板
+/// (Linux clipx11 / macOS clipmac 泵臂消费,防回声记条 id;Windows 泵臂
+/// 同缝同语义)。best-effort 入队:通道满/剪切板层缺席 daemon 侧静默弃
+/// (留痕不报错),`{ok:true}` 即入队收据——与 Windows 直写臂同返回形态
+/// (Result<(),String>)。
 #[cfg(not(windows))]
 #[tauri::command]
-pub async fn copy_text(_text: String) -> Result<(), String> {
-    Err("copy_text 桥命令仅 Windows 实现".into())
+pub async fn copy_text(state: State<'_, DaemonBridge>, text: String) -> Result<(), String> {
+    rpc(
+        &state,
+        "clipboard.system_set_text",
+        json!({ "text": text }),
+        RPC_TIMEOUT,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// `pick_folder {}` → {dir:String|null}(Task 12「下载到本机…」落点:系统
@@ -976,21 +993,34 @@ fn transfer_page_url() -> String {
     format!("transfer.html?v={n}")
 }
 
-/// 置前闪(R4n):topmost 置顶(z 序不受前台激活权限制)+ 聚焦,800ms
-/// 后摘顶——后台进程派生的窗口没有 SetForegroundWindow 权,纯 set_focus
-/// 会被 Windows 压在 Explorer 后(topmost 是唯一可靠置前面)。
+/// 置前闪(R4n):Windows 臂=topmost 置顶(z 序不受前台激活权限制)+
+/// 聚焦,800ms 后摘顶——后台进程派生的窗口没有 SetForegroundWindow 权,
+/// 纯 set_focus 会被 Windows 压在 Explorer 后(topmost 是唯一可靠置前面)。
+/// unix 臂(V4-3 T1 平台拆分):无前台激活权限模型,show+unminimize+
+/// set_focus 原生顺序即前置,不闪 always_on_top(置顶位残尾是新缺陷面,
+/// 且 webkit/WKWebView 对瞬间置顶无 Windows 的 z 序豁免语义)。
+/// unix 臂不消费 app(摘顶臂 Windows 专属),cfg_attr 收 unused 警告。
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn bring_to_front(app: &tauri::AppHandle, w: &tauri::WebviewWindow) {
     let _ = w.show();
-    let _ = w.set_always_on_top(true);
-    let _ = w.set_focus();
-    let wh = app.app_handle().clone();
-    let wl = w.label().to_string();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        if let Some(w2) = wh.get_webview_window(&wl) {
-            let _ = w2.set_always_on_top(false);
-        }
-    });
+    #[cfg(not(windows))]
+    {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    #[cfg(windows)]
+    {
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        let wh = app.app_handle().clone();
+        let wl = w.label().to_string();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            if let Some(w2) = wh.get_webview_window(&wl) {
+                let _ = w2.set_always_on_top(false);
+            }
+        });
+    }
 }
 
 /// `open_clipboard_transfer_window {entry_id}`(R3b):粘贴传输小窗——
@@ -1211,6 +1241,14 @@ pub async fn clipboard_capture_set(
         RPC_TIMEOUT,
     )
     .await
+}
+
+/// `clipboard_capture_now {}` → {ok, id}(V4-3 T9 手动导入,clipboard.
+/// capture_now 透传:经活动层同步读当前系统板入板;Manual 模式导入钮的
+/// 唯一调达面;读失败/无可导入业务错词面原样上抛)。
+#[tauri::command]
+pub async fn clipboard_capture_now(state: State<'_, DaemonBridge>) -> Result<Value, String> {
+    rpc(&state, "clipboard.capture_now", json!({}), RPC_TIMEOUT).await
 }
 
 /// `clipboard_sync_get {}` → {enabled}(clipboard.sync_get 透传,R1 新增:

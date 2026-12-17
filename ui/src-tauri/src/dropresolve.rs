@@ -55,6 +55,18 @@
 //! unsafe FFI 全部收口在本文件 `cfg(windows)` 的 `imp` 模块内;对外只有
 //! [`resolve_drop_at_cursor`] / [`parse_address_bar`] / [`drop_resolve_at_cursor`]
 //! 三个安全入口。非 Windows 平台整套为空实现(恒 Unresolvable),保编译。
+//!
+//! # unix 臂 dead_code 收口(V4-3 T2 CI 门;T11 逐项化)
+//! Windows 专用解析面(FFI imp + 下方纯函数族 + DropTarget 的
+//! Desktop/ExplorerDir 变体)在 unix 上的消费方只有 `cfg(windows)` imp
+//! 与 `cfg(test)` 单测——非测试编译恒 dead_code。T2 的模块级 allow 已
+//! 逐项化(T11 顺手项):真正 unix-lib 死码的七处(两变体 + 四纯函数 +
+//! KnownFolder 枚举)各挂 `#[cfg_attr(not(windows), allow(dead_code))]`
+//! 与消费面注,其余条目(DropTarget 判别值、drop_target_to_json、两入口)
+//! 不再罩豁免——编译器自证活性,unix 门(cargo clippy -- -D warnings)
+//! 对新增死码照常报红。解析真身若在 unix 浮现(unix 拖出落点解析,当前
+//! 无此票)即摘对应项豁免。(行首勿用「+」起句:clippy ≥1.100 的
+//! doc_lazy_continuation 把它当 markdown 列表项,后续续行整段报红。)
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -63,8 +75,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, PartialEq)]
 pub enum DropTarget {
     /// 桌面(SHGetKnownFolderPath 的稳定 Desktop 路径,已验证存在)。
+    #[cfg_attr(not(windows), allow(dead_code))] // 消费面 = cfg(windows) imp 与单测
     Desktop(PathBuf),
     /// 资源管理器窗口当前文件夹(UIA 地址栏解析出且真实存在的目录)。
+    #[cfg_attr(not(windows), allow(dead_code))] // 消费面 = cfg(windows) imp 与单测
     ExplorerDir(PathBuf),
     /// 不可解析(非文件系统视图 / UIA 失败 / 路径不存在等;携带人可读原因)。
     Unresolvable(String),
@@ -77,6 +91,7 @@ pub enum DropTarget {
 /// (`C:\`)保留。其余一切——`::{GUID}`、`shell:` 前缀、UNC、显示名(此电脑/回收站)、
 /// 面包屑形态、相对路径、盘符相对(`C:foo`)、空串——均 `None`。路径是否真实
 /// 存在由调用方 `std::fs` 复核,本函数只管形态。
+#[cfg_attr(not(windows), allow(dead_code))] // 消费面 = cfg(windows) imp 与跨平台单测
 pub fn parse_address_bar(text: &str) -> Option<PathBuf> {
     let t = text.trim();
     let bytes = t.as_bytes();
@@ -108,6 +123,7 @@ pub fn parse_address_bar(text: &str) -> Option<PathBuf> {
 /// 地址栏工具栏元素 Name 的标签剥除:「地址: C:\\x」/「Address: C:\\x」→「C:\\x」
 /// (冒号认半角 U+003A 与全角 U+FF1A 两种,英文标签大小写各一)。无标签 → None
 /// (调用方原样使用候选文本)。
+#[cfg_attr(not(windows), allow(dead_code))] // 消费面 = cfg(windows) imp 与跨平台单测
 fn strip_address_label(name: &str) -> Option<&str> {
     // 第二项是全角冒号变体,用转义写法让两处差异可见、防再次隐形重复。
     for prefix in ["地址:", "地址\u{FF1A}", "Address:", "address:"] {
@@ -121,6 +137,7 @@ fn strip_address_label(name: &str) -> Option<&str> {
 /// 驱动器根的「显示名形态」:「本地磁盘 (C:)」「OS (D:)」→ `C:\`。仅在
 /// parse_address_bar 拒绝整个候选后才尝试(中途段不会出现该形态——普通文件夹
 /// 的工具栏 Name 就是完整原始路径,先被 parse 吃掉),且结果照旧过存在性校验。
+#[cfg_attr(not(windows), allow(dead_code))] // 消费面 = cfg(windows) imp 与跨平台单测
 fn drive_display_root(text: &str) -> Option<PathBuf> {
     let t = text.trim();
     if !t.ends_with(')') || t.len() < 4 {
@@ -141,6 +158,7 @@ fn drive_display_root(text: &str) -> Option<PathBuf> {
 
 /// 已知文件夹判别值(纯面判别:映射与单测不依赖 FFI,GUID 选取收在
 /// cfg(windows) 的 imp::known_folder_path)。
+#[cfg_attr(not(windows), allow(dead_code))] // 消费面 = cfg(windows) imp 与跨平台单测
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KnownFolder {
     Downloads,
@@ -159,6 +177,7 @@ enum KnownFolder {
 /// 常用名,英文区分大小写),命中返回判别值;其余——近似名(下载2)、小写
 /// 英文、全路径、其他命名空间名、空串——一律 None。局限:仅中英文显示名,
 /// 其他语言环境仍 Unresolvable(后续路子 = ShellWindows LocationURL,另立票)。
+#[cfg_attr(not(windows), allow(dead_code))] // 消费面 = cfg(windows) imp 与跨平台单测
 fn known_folder_display_path(text: &str) -> Option<KnownFolder> {
     let t = text.trim();
     const TABLE: &[(&str, KnownFolder)] = &[

@@ -12,8 +12,9 @@
 //! ——失败/中断任务翻新重发;v2-P2 Task 7 增 clear——按记录类型清残留,
 //! 在线回执/离线失败保留;作业异步驱动,不经 send 互
 //! 斥——并发合法,进度/状态经 `event.transfer` 广播);
-//! `autostart.*` 为设置面(Task 9:Windows 落 HKCU Run 注册表,非 Windows
-//! 仅随 settings 持久化);`login.*` 的 V3-1 状态机面:verify 新形态
+//! `autostart.*` 为设置面(Task 9:Windows 落 HKCU Run 注册表;unix 桌面
+//! V4-3 T4 起= XDG .desktop/LaunchAgent,见 autostart_unix;mobile 仅随
+//! settings 持久化);`login.*` 的 V3-1 状态机面:verify 新形态
 //! (status 判别:ok/approval/limit)、续接 op(submit_code/status/evict/
 //! cancel)、扫码面(qr_begin/qr_status)、受信终端应答(approval.respond)
 //! 与账号数据 KV 透传(kv.get/put;404 typed not_found)——jwt/refresh 恒
@@ -23,7 +24,8 @@
 //! IPC);`update.prefs.get/set` 读写更新器偏好(检查/
 //! 安装开关,M4b Task 10;关检查连带关安装,矛盾组合 -32602);
 //! `update.check/state/apply` 为更新核心面(M4b Task 11:强制检查/状态
-//! 快照/下载至 ready;M4 仅 Windows——非 Windows 全臂 UNSUPPORTED_PLATFORM);
+//! 快照/下载至 ready;V4-3 T5 扩桌面三平台——Windows 安装臂 + unix
+//! check-only,移动端全臂 UNSUPPORTED_PLATFORM);
 //! `roots.set` 为授权根热注册(V3-4 §4.1:spec 集整单换入即时生效,空集
 //! = 恢复直通;非法根服务端丢弃留痕不报错;隐藏根 visible=false 可授权而
 //! 不可见——对端根列表只出 visible 条目);`preview_open`/`preview_close`
@@ -39,7 +41,11 @@
 //! 拆给 copy 臂与 autosync 引擎)/delete(墓碑+广播)/capture_get|set
 //! (自动捕获开关,**默认开**,开关沿命令缝通知 clipwin)/sync_get|set
 //! (R1 新增:自动同步系统剪切板开关,默认关;autosync 引擎边沿触发、
-//! 本地捕获豁免)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
+//! 本地捕获豁免)/capture_now(V4-3 T9:手动导入——经活动层读当前系统板
+//! 入板,Manual 降级模式的主呈现面)/system_files|system_set_text(V4-3
+//! T11:UI 两桥命令 unix 正身的系统板读/写面——system_files 回扁平路径
+//! 串数组〔Windows 桥既定契约〕,读不到恒空表不 Err;system_set_text 经
+//! SetText 命令缝 best-effort 入队)/note_copy(V4-2 T10:in-Synshu Ctrl+C 显式记条 + 挂
 //! 延迟渲染壳,origin_device=坐标设备)/transfer_claim|transfer_start|
 //! transfer_window_ack(V4-2 R3 粘贴传输窗口面:窗口取条目清单/窗口驱动
 //! 下载直落目标目录[既有 download 作业,任务卡可见]/传输窗口到点应答——
@@ -188,6 +194,9 @@ impl Dispatcher for ApiDispatcher {
                 "clipboard.delete" => clipboard_delete(&state, params).await,
                 "clipboard.capture_get" => Ok(clipboard_capture_get(&state)),
                 "clipboard.capture_set" => clipboard_capture_set(&state, params).await,
+                "clipboard.capture_now" => clipboard_capture_now(&state).await,
+                "clipboard.system_files" => clipboard_system_files(&state).await,
+                "clipboard.system_set_text" => clipboard_system_set_text(&state, params).await,
                 "clipboard.capture_text" => clipboard_capture_text(&state, params).await,
                 "clipboard.sync_get" => Ok(clipboard_sync_get(&state)),
                 "clipboard.sync_set" => clipboard_sync_set(&state, params).await,
@@ -1956,8 +1965,9 @@ fn autostart_get(state: &DaemonState) -> Value {
     json!({ "enabled": state.autostart() })
 }
 
-/// `autostart.set {enabled}` → `{}`。先落注册表(Windows;失败即整体
-/// 回退,设置不动),再更新 settings 并持久化。托盘「开机自启」勾选走
+/// `autostart.set {enabled}` → `{}`。先落系统面(Windows=HKCU Run 注册
+/// 表;unix=XDG .desktop/LaunchAgent,autostart_unix;失败即整体回退,
+/// 设置不动),再更新 settings 并持久化。托盘「开机自启」勾选走
 /// 同一 state.set_autostart 路径,语义完全一致。
 async fn autostart_set(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let enabled = need_bool(&params, "enabled")?;
@@ -2449,6 +2459,9 @@ async fn clipboard_make_newest(state: &Arc<DaemonState>, params: Value) -> Resul
 /// write_cmd_for 同一装配面与 autosync 自动写同缝——防回声自动覆盖),
 /// **零 store 变更、零置顶、零同步、零事件**(列表顺序不动,引擎无变更
 /// 事件可看,copy 永不被自动同步波及)。未知 id = 业务错(状态相关)。
+/// **Linux 离线门**(终审 Important#2):文件条目 + 远端源 + 源设备离线
+/// = 业务错、文件不入板(`copy_source_offline`,unix cfg 门);非 Linux
+/// 不设门。
 async fn clipboard_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let id = need_str(&params, "id")?;
     let store = state.clipboard();
@@ -2457,9 +2470,40 @@ async fn clipboard_copy(state: &Arc<DaemonState>, params: Value) -> Result<Value
         .ok_or_else(|| RpcError::new(ERR_BUSINESS, format!("条目不存在: {id}")))?;
     // 位图臂 DIB blob 缺失 → None = 静默跳过(不覆写用户现行板,cmd 注)
     if let Some(cmd) = write_cmd_for(&store, &entry) {
+        // 复制离线门(V4-3 终审 Important#2,spec §6.4 失败语义「复制时
+        // 源离线 = 文件不入板 + toast」):文件条目 + 远端源 + 源设备按
+        // 目录快照离线 → 复制即业务错(UI toast),文件不入板——失败不
+        // 滞后到粘贴 EIO。残余窗(复制时在线 → 粘贴时离线)仍滞后粘贴面
+        // 有界 EIO(零预下载流式设计的诚实失败,spec §6.4 注记)。非
+        // Linux 构建恒不设门(Windows 传输窗/mac 退路各自守门,本臂零改)。
+        if copy_source_offline(state, &entry) {
+            return Err(RpcError::new(
+                ERR_BUSINESS,
+                "源设备离线,文件未入板(待源设备上线后可再复制)",
+            ));
+        }
         state.clip_cmd_send(cmd);
     }
     Ok(json!({ "ok": true }))
+}
+
+/// clipboard.copy 的复制离线门(判定纯函数在 clipboard::cmd,本位只做
+/// state 读取装配;unix cfg 门双臂,同 clip_mode_word 口径):仅 Linux
+/// 查目录快照源设备在线态,非 Linux 恒 false 不设门——Windows/macOS 既有
+/// 语义(复制恒入板,失败滞后粘贴面)零改。
+#[cfg(target_os = "linux")]
+fn copy_source_offline(state: &Arc<DaemonState>, entry: &ClipEntry) -> bool {
+    crate::clipboard::cmd::remote_files_source_offline(
+        &entry.origin_device,
+        state.self_device_id().as_deref(),
+        state.device_online(&entry.origin_device),
+        entry.is_files,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_source_offline(_state: &Arc<DaemonState>, _entry: &ClipEntry) -> bool {
+    false
 }
 
 /// `clipboard.delete {id}` → `{ok:true}`(墓碑 + 广播 + 清 clip-cache;
@@ -2480,10 +2524,134 @@ async fn clipboard_delete(state: &Arc<DaemonState>, params: Value) -> Result<Val
     Ok(json!({ "ok": true }))
 }
 
-/// `clipboard.capture_get {}` → `{enabled}`(settings 权威;**R1 重裁定
-/// 默认开**,无首启提示)。
+/// `clipboard.capture_get {}` → `{enabled, mode?}`(settings 权威;**R1
+/// 重裁定默认开**,无首启提示)。`mode` 为 V4-3 T9 增可选键(仅 Linux
+/// 且装配层在场时):"auto" = 自动捕获层在场(X11/桥/DataControl),
+/// "manual" = Wayland 降级形态(自动捕获缺席,UI 据此显「导入当前系统
+/// 剪切板」钮);未装配(测试 daemon/--no-tray)与非 Linux 构建整键缺
+/// 省 = 契约 golden 零漂移的空面。
 fn clipboard_capture_get(state: &Arc<DaemonState>) -> Value {
-    json!({ "enabled": state.clipboard_capture() })
+    let mut v = json!({ "enabled": state.clipboard_capture() });
+    if let Some(mode) = clip_mode_word() {
+        v["mode"] = json!(mode);
+    }
+    v
+}
+
+/// capture_get 的 `mode` 字面(Linux = 活动层裁定;非 Linux = None——键
+/// 整缺省的空面,平台 cfg 门双臂,免 cfg 块内 mutation 的 unused_mut 分
+/// 歧)。
+#[cfg(target_os = "linux")]
+fn clip_mode_word() -> Option<&'static str> {
+    crate::clipboard::clipwayland::mode_word()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clip_mode_word() -> Option<&'static str> {
+    None
+}
+
+/// `clipboard.capture_now {}` → `{ok:true, id}`(V4-3 T9 手动导入;经
+/// **活动层**同步读当前系统板 → 捕获纯核入板 → 变更四连,X11/桥 =
+/// clipx11 一次性同步读,DataControl/Manual = wl 直读):事件无条件发
+/// (导入动作每次都发生,capture_text 同口径);id = 入板条目 id(同文
+/// 重导折叠幂等)。读失败/无可导入 = 业务错(明确词面;Manual 模式读不
+/// 中的主呈现面)。读半程 spawn_blocking 隔离(X 往返/wl 连接是阻塞域,
+/// 不占异步 worker)。非 Linux 构建 = 业务错(手动导入面是 Linux Wayland
+/// 降级形态;Windows/macOS 恒自动捕获层)。
+async fn clipboard_capture_now(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        let st = Arc::clone(state);
+        let id = tokio::task::spawn_blocking(move || {
+            crate::clipboard::clipwayland::read_snapshot_via_active_layer()
+        })
+        .await
+        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("手动导入失败: {e}")))?
+        .map_err(|e| RpcError::new(ERR_BUSINESS, format!("{e:#}")))?;
+        let id = crate::clipboard::clipwayland::capture_commit_snapshot(&st, id)
+            .map_err(|e| RpcError::new(ERR_BUSINESS, format!("{e:#}")))?;
+        Ok(json!({ "ok": true, "id": id }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        Err(RpcError::new(
+            ERR_BUSINESS,
+            "手动导入不可用:本平台剪切板为自动捕获层".to_string(),
+        ))
+    }
+}
+
+/// system_files 的 mac 单次读死线(泵拍 150ms 档,两三拍内应答;T9 评审
+/// 死线口径 2s → 超时 = 空表)。
+#[cfg(target_os = "macos")]
+const SYSTEM_FILES_DEADLINE: Duration = Duration::from_secs(2);
+
+/// `clipboard.system_files {}` → `{files:["<path>",…]}`(V4-3 T11:UI 主
+/// 窗「Nautilus/Finder 复制 → 粘贴上传」的 unix 系统板读面;**扁平字符
+/// 串数组 = Windows 桥 clipboard_files 既定契约**(CF_HDROP 直读
+/// `Vec<String>`),App.tsx/daemon.ts 零改)。**本 RPC 不 Err**:读不到
+/// (headless/托盘缺席/超时/读败)一律空表——空 = 粘贴 no-op,不放大为
+/// 错误(Windows 桥语义对齐)。分臂:
+/// - Linux:活动层同步读(X11 直读/DataControl/Manual = wl 直读;未装配
+///   = Err → 空表),读半程 spawn_blocking(capture_now 同款,阻塞域不占
+///   异步 worker);files 臂已过 clip_parse copy-only 门,不二道过滤;
+/// - macOS:ClipCmd::ReadBoardFiles 经命令缝入泵拍(主线程 AppKit 亲和
+///   域)单次读文件臂,2s 有界应答;托盘宿主缺席(测试/--no-tray)= 命
+///   令滞留缓冲,超时 = 空表;
+/// - 其余(Windows):恒空表——UI 走桥的 shell 直读臂,从不调本 RPC;
+///   常量空保 golden 契约跨主机逐字节确定。
+async fn clipboard_system_files(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        // 读面 = 活动层直驱,不触 state(Linux 臂无消费;`let _` 免 unused)
+        let _ = state;
+        let files = tokio::task::spawn_blocking(|| {
+            crate::clipboard::clipwayland::read_snapshot_via_active_layer()
+                .map(|snap| snap.files)
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        let flat: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        Ok(json!({ "files": flat }))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.clip_cmd_send(ClipCmd::ReadBoardFiles(crate::clipboard::cmd::BoardFilesReply(tx)));
+        let files = match tokio::time::timeout(SYSTEM_FILES_DEADLINE, rx).await {
+            Ok(Ok(paths)) => paths,
+            // 超时(泵缺席/滞留)或应答端弃置(通道满/非 mac 泵臂)= 读
+            // 不可用 → 空表
+            _ => Vec::new(),
+        };
+        let flat: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        Ok(json!({ "files": flat }))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = state;
+        Ok(json!({ "files": [] }))
+    }
+}
+
+/// `clipboard.system_set_text {text}` → `{ok:true}`(V4-3 T11:UI「复制
+/// 路径」兜底的 unix 正身——桥 copy_text 在 navigator.clipboard 不可用
+/// 时落此,经既有 SetText 命令缝写系统板〔autosync 远端文字写回同缝〕,
+/// 泵拍执行毫秒级)。语义 = **best-effort 入队**:通道满/剪切板层缺席 =
+/// 静默弃(T7 cmd 口径,留痕不报错),不加应答面(应答即 `ok:true` 入
+/// 队收据;若加执行回执就把缝变成了同步面,违背 fire-and-forget 语义)。
+/// 全平台同臂:Windows 泵臂消费 SetText(防回声记 seq)同语义,unix 为
+/// clipx11/clipmac 泵臂。
+async fn clipboard_system_set_text(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let text = need_str(&params, "text")?;
+    state.clip_cmd_send(ClipCmd::SetText(text));
+    Ok(json!({ "ok": true }))
 }
 
 /// `clipboard.sync_get {}` → `{enabled}`(**R1 新增**;settings 权威,默
@@ -2844,55 +3012,59 @@ fn clipboard_transfer_window_ack(state: &Arc<DaemonState>, params: Value) -> Val
     json!({ "ok": true })
 }
 
-// ---------- 更新面(update.*;Task 11,M4 仅 Windows) ----------
+// ---------- 更新面(update.*;Task 11 M4 Windows 起家,V4-3 T5 桌面三平台) ----------
 
-/// 非 Windows 垫片:M4 更新仅 Windows,update.* 全臂以类型化错误回绝
+/// 移动端垫片(android/ios 编译单元):更新面不进移动端(update 模块整体
+/// 剔除,spec §8 桌面三平台),update.* 全臂以类型化错误回绝
 /// (`data.kind=UNSUPPORTED_PLATFORM`,code 1)——操作端据此隐藏更新入口,
-/// 而不是收到未知方法;非 Windows 构建不进 update 模块依赖图。
-#[cfg(not(windows))]
+/// 而不是收到未知方法。桌面三平台真身(check-only/安装臂见 update.rs)。
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn update_unsupported() -> RpcError {
     RpcError::with_data(
         ERR_BUSINESS,
-        "M4 更新仅支持 Windows",
+        "M4 更新仅支持桌面端",
         json!({ "kind": "UNSUPPORTED_PLATFORM" }),
     )
 }
 
-/// `update.check {}` → 强制检查(`{base}/manifest.json`)→ 状态 JSON。
-#[cfg(windows)]
+/// `update.check {}` → 强制检查(`{base}/manifest.json`)→ 状态 JSON
+/// (桌面三平台公共核;unix = check-only 同一 check 面)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn update_check(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
     state.update().check(true).await
 }
 
-/// 非 Windows 垫片。
-#[cfg(not(windows))]
+/// 移动端垫片。
+#[cfg(any(target_os = "android", target_os = "ios"))]
 async fn update_check(_state: &Arc<DaemonState>) -> Result<Value, RpcError> {
     Err(update_unsupported())
 }
 
 /// `update.state {}` → 状态 JSON(idle/available/downloading/ready/
 /// pending_install/…/failed;事件同形)。
-#[cfg(windows)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn update_state(state: &Arc<DaemonState>) -> Result<Value, RpcError> {
     Ok(state.update().state())
 }
 
-/// 非 Windows 垫片。
-#[cfg(not(windows))]
+/// 移动端垫片。
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn update_state(_state: &Arc<DaemonState>) -> Result<Value, RpcError> {
     Err(update_unsupported())
 }
 
 /// `update.apply {version?}` → 状态 JSON(ready)。version 缺省 = 已检得
-/// 的清单缓存;显式 version 走 `/win/{v}/manifest.json` 钉扎(M4 无防回滚)。
-#[cfg(windows)]
+/// 的清单缓存;显式 version 走钉扎 URL(M4 无防回滚)。Windows = 全量
+/// 安装臂;unix = check-only 拒绝(Err 词面引导「请到下载页手动更新」,
+/// V4-3 B 档)。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn update_apply(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let version = opt_str(&params, "version");
     state.update().apply(version, state).await
 }
 
-/// 非 Windows 垫片。
-#[cfg(not(windows))]
+/// 移动端垫片。
+#[cfg(any(target_os = "android", target_os = "ios"))]
 async fn update_apply(_state: &Arc<DaemonState>, _params: Value) -> Result<Value, RpcError> {
     Err(update_unsupported())
 }
@@ -2936,9 +3108,18 @@ pub(crate) fn registry_set_autostart(enabled: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 非 Windows:M3a 开机自启无注册表面(Linux/macOS 自启机制不在本里程碑),
-/// 仅随 settings.json 持久化;RPC 语义保持一致(set/get 仍闭环)。
-#[cfg(not(windows))]
+/// 非 Windows·unix 桌面:真身(V4-3 T4)——Linux=XDG .desktop(AppImage
+/// 抽取 `~/.local/opt/synshu/mtdssd` 稳定路径+版本戳),macOS=LaunchAgent
+/// plist;真身与纯函数见 [`crate::autostart_unix`]。测试构建内写动作
+/// 剔除、恒 no-op(副作用不进测试进程),RPC settings 面照常闭环。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn registry_set_autostart(enabled: bool) -> anyhow::Result<()> {
+    crate::autostart_unix::registry_set_autostart_unix(enabled)
+}
+
+/// 非 Windows·mobile(android/ios):无自启系统面,仅随 settings.json
+/// 持久化;RPC 语义保持一致(set/get 仍闭环)。
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) fn registry_set_autostart(_enabled: bool) -> anyhow::Result<()> {
     Ok(())
 }
@@ -2985,8 +3166,21 @@ pub(crate) fn sweep_legacy_autostart_registry() {
     }
 }
 
-/// 非 Windows:无注册表面,清扫为空操作(测试构建同样不调用,豁免同上)。
-#[cfg(not(windows))]
+/// 非 Windows:unix 桌面(V4-3 T4)= 启动期自启条目失效清扫+版本刷新
+/// (AppImage 挂载点跨会话失效/应用被移动 → 删条目+warn;真身
+/// autostart_unix::sweep_and_refresh_at_startup,同样 best-effort 不拦
+/// 启动);mobile 无面。测试构建同为空操作(调用点 lib.rs cfg(not(test))
+/// 门,豁免同上)。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn sweep_legacy_autostart_registry() {
+    #[cfg(not(test))]
+    crate::autostart_unix::sweep_and_refresh_at_startup();
+}
+
+/// 非 Windows·mobile:无自启系统面,清扫为空操作(测试构建同样不调用,
+/// 豁免同上)。
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn sweep_legacy_autostart_registry() {}
 

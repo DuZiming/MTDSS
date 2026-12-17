@@ -1502,6 +1502,38 @@ async fn scenario() -> BTreeMap<String, Vec<u8>> {
     assert_eq!(msg, "条目不存在: 不存在的 id");
     put(&mut g, "clipboard.copy.missing", req, resp);
 
+    // system 两桥正身(T11:UI 粘贴上传/复制路径兜底的系统板读/写面)。
+    // system_files **不 Err**:headless(测试 daemon 无装配层)恒空表——
+    // Linux wl 读不中 Err 折空 / mac 命令滞留超时折空 / Windows 常量空,
+    // 三主机响应逐字节同形(golden 跨平台稳定)。活 compositor 主机
+    // (WAYLAND_DISPLAY 在场)真板真读可能非空——行为正确、与「headless
+    // 空表」钉面相抵,沿 capture_now e2e 同款 env 门跳过(golden 由
+    // headless 主机生成与核验;REGEN 不删盘上多余文件,跳过主机不损册)。
+    #[cfg(target_os = "linux")]
+    let live_compositor = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    #[cfg(not(target_os = "linux"))]
+    let live_compositor = false;
+    if !live_compositor {
+        let (req, resp) = c.rpc("clipboard.system_files", json!({})).await;
+        let r = parse_result(&resp);
+        assert_eq!(
+            r,
+            json!({ "files": [] }),
+            "headless system_files 恒空表不 Err: {r}"
+        );
+        put(&mut g, "clipboard.system_files", req, resp);
+    }
+
+    // system_set_text:SetText 命令缝 best-effort 入队,响应恒 {ok:true}
+    // (通道满/层缺席 daemon 侧静默弃,无观察面;契约面只有应答形状,
+    // copy 臂同口径)。
+    let (req, resp) = c
+        .rpc("clipboard.system_set_text", json!({ "text": "契约文本" }))
+        .await;
+    let r = parse_result(&resp);
+    assert_eq!(r, json!({ "ok": true }), "入队收据: {r}");
+    put(&mut g, "clipboard.system_set_text", req, resp);
+
     // 粘贴传输窗口 RPC 面(R3 新增):claim 清单面(文件条目全字段;
     // origin_name 设备目录缺席回退 id;文字条目/未知 id 业务错)/
     // transfer_start 校验序(dir 非法先行——确定性文案且零作业副作用,

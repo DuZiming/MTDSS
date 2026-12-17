@@ -14,14 +14,19 @@
 //! 1. 环境变量 `MTDSS_UI_BIN`(显式覆盖,原样采用,不验证存在性);
 //! 2. 当前可执行文件同目录的 `Synshu[.exe]`(发布布局:mtdssd 与 ui 同目录
 //!    分发;V3-2 起 bundle `mainBinaryName`=Synshu,装机产物已改名);
-//! 3. debug 构建下从本 crate 的 `CARGO_MANIFEST_DIR` 逐级向上找
+//! 3. unix bundle 布局(V4-3 T3,仅 Linux/macOS;T1 实测布局的反向):
+//!    AppImage 挂载点 `<mount>/usr/lib/Synshu/mtdssd` → `<mount>/usr/bin/
+//!    Synshu`,.app `Contents/Resources/mtdssd` → `Contents/MacOS/Synshu`
+//!    (T1 在 ui 壳侧建 bundled_daemon_candidate+MTDSSD_BIN 桥的镜像面);
+//! 4. debug 构建下从本 crate 的 `CARGO_MANIFEST_DIR` 逐级向上找
 //!    `ui/src-tauri/target/{debug,release}/{Synshu,ui}[.exe]`(cargo run /
 //!    测试场景用 cargo 原生名 ui,`tauri build --debug` 用改名 Synshu,双名
 //!    都试;daemon 由工作区构建进根 target/,ui 独立 crate 自带
 //!    src-tauri/target/,故兜底路径形态与 find_daemon_bin 不同)。
 //!
-//! 可注入测试面:`find_ui_bin_impl` 把 env 值与 exe 路径参数化,规避测试
-//! 进程内 `std::env::set_var` 的并行竞态;`tray_logic.rs` 有三路单测。
+//! 可注入测试面:`find_ui_bin_impl` 把 env 值与 exe 路径参数化,
+//! `unix_layout_ui_bin_for` 把 target 面参数化,规避测试进程内
+//! `std::env::set_var` 的并行竞态;`tray_logic.rs` 有三路+布局五路单测。
 
 /// UI 可执行文件名(Windows 带后缀)。发布布局名:V3-2 品牌切换起
 /// tauri `mainBinaryName`=Synshu(安装器/发布目录里的产物名)。
@@ -34,6 +39,9 @@ fn ui_bin_name() -> &'static str {
 }
 
 /// debug 兜底检索的 cargo 原生产物名(tauri dev / cargo build 不改名)。
+/// 仅 debug 构建消费(下方 debug_assertions 兜底块)——release 编译剔除
+/// (V4-3 T3 遗留的 mac release dead_code warning,T5 顺手收口)。
+#[cfg(debug_assertions)]
 fn ui_dev_bin_name() -> &'static str {
     if cfg!(windows) {
         "ui.exe"
@@ -66,6 +74,16 @@ pub fn find_ui_bin_impl(
             return Some(cand);
         }
     }
+    // unix bundle 布局(V4-3 T3):同目录无 ui 时按相邻目录解析
+    //(AppImage 的 usr/lib/Synshu/mtdssd → usr/bin/Synshu;.app 的
+    // Contents/Resources/mtdssd → Contents/MacOS/Synshu)。Windows 无此
+    // 布局,编译期剔除;纯函数见 unix_layout_ui_bin_for(tray_logic.rs)。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(exe_path) = exe.as_deref() {
+        if let Some(cand) = unix_layout_ui_bin_for(cfg!(target_os = "macos"), exe_path) {
+            return Some(cand);
+        }
+    }
     #[cfg(debug_assertions)]
     {
         if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
@@ -89,6 +107,56 @@ pub fn find_ui_bin_impl(
         }
     }
     None
+}
+
+/// unix bundle 布局定位(V4-3 T3,纯函数可测面;T1 实测布局的反向):
+/// bundle 内 mtdssd 不在 ui 同目录,而在相邻目录——
+/// - macOS .app:`Contents/Resources/mtdssd` → `Contents/MacOS/Synshu`
+///   (Resources 守卫 + Contents 祖守卫,与 ui 壳 bundled_daemon_candidate
+///   同款结构判定);
+/// - Linux(AppImage 挂载与 deb/前缀安装同构):`<prefix>/lib/Synshu/mtdssd`
+///   → `<prefix>/bin/Synshu`(usr/lib|usr/bin 双层)。
+///
+/// 候选必须真文件在场(存在性口径与同目录命中一致);结构不成立/缺席
+/// 返回 None,交还调用方的后续兜底。
+///
+/// **宿主无关**:叶子名恒 `"Synshu"` 字面量(unix bundle 的 ui 主程序名
+/// = tauri `mainBinaryName`,V3-2;unix 无 `.exe` 后缀)——不取
+/// `ui_bin_name()`(那个按 `cfg!(windows)` host 分流,会让本纯函数在
+/// Windows host 测试里算出 `Synshu.exe`,T3 fix 实录);本函数在运行时
+/// 只被 `cfg(linux|macos)` 门控的调用方触达,彼处 `ui_bin_name()` 恒
+/// `"Synshu"`,运行时行为不变。
+pub fn unix_layout_ui_bin_for(
+    is_macos: bool,
+    exe: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    /// unix bundle 布局的 ui 叶子名(恒 Synshu;宿主无关,见函数注)。
+    const UNIX_UI_BIN: &str = "Synshu";
+    let dir = exe.parent()?;
+    if is_macos {
+        // .app:Contents/Resources/mtdssd → Contents/MacOS/Synshu
+        if dir.file_name() != Some(std::ffi::OsStr::new("Resources")) {
+            return None;
+        }
+        let contents = dir.parent()?;
+        if contents.file_name() != Some(std::ffi::OsStr::new("Contents")) {
+            return None;
+        }
+        let cand = contents.join("MacOS").join(UNIX_UI_BIN);
+        cand.is_file().then_some(cand)
+    } else {
+        // <prefix>/lib/Synshu/mtdssd → <prefix>/bin/Synshu
+        if dir.file_name() != Some(std::ffi::OsStr::new("Synshu")) {
+            return None;
+        }
+        let lib = dir.parent()?;
+        if lib.file_name() != Some(std::ffi::OsStr::new("lib")) {
+            return None;
+        }
+        let prefix = lib.parent()?;
+        let cand = prefix.join("bin").join(UNIX_UI_BIN);
+        cand.is_file().then_some(cand)
+    }
 }
 
 /// 解析 ui 可执行文件路径(解析序见模块文档)。

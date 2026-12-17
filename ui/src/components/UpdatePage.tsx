@@ -2,7 +2,10 @@
 /// 进度(复用传输卡片 .tbar 视觉规格:已知进度定宽填充,未知不确定态
 /// 动画条)、安装按钮(→ updateApply,空闲门/清单校验在 daemon 侧收口;
 /// 安装指定版本输入仅回滚/钉版本场景展开)、失败重试、检查更新(idle 态
-/// 手动检查,spec D13「无已知新版时含手动检查」)。
+/// 手动检查,spec D13「无已知新版时含手动检查」)。V4-3 T5 B 档增「前往
+/// 下载页」:available 态渲染,开 daemon 推导的 download_page 锚点
+/// (tauri-plugin-opener;前端零嗅探——unix check-only 与 Windows 安装臂
+/// 同一按钮面,unix 的应用内安装由 daemon 侧 apply Err 收口)。
 ///
 /// 模态面:fixed 遮罩 + 居中面板(与 ConfirmDialog 同 mask 形态,z 最高
 /// 层),**独立于登录态**(覆盖引导态/目录视图皆可)、不进 nav 栈——
@@ -17,6 +20,7 @@
 /// 未连接)由 App 对账兜底,页面只渲染快照。
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 import { canInstall, formatProgress, updateTierLabel, type UpdateSnapshot } from "../lib/update";
 
@@ -59,6 +63,13 @@ export default function UpdatePage({
   const retry = () => {
     if (st?.latest != null) onApply();
     else onCheck();
+  };
+
+  // 前往下载页(V4-3 T5 B 档):开 daemon 推导的平台锚点。openUrl 失败
+  // 静默(opener 权限/无 Tauri 上下文如测试 SSR——按钮渲染面照常)。
+  const openDownloadPage = () => {
+    if (st?.download_page == null) return;
+    void openUrl(st.download_page).catch(() => {});
   };
 
   return (
@@ -144,6 +155,13 @@ export default function UpdatePage({
                     onClick={() => onApply()}
                   >
                     {st.state === "pending_install" ? t("update.installNow") : t("update.install")}
+                  </button>
+                )}
+                {/* 前往下载页(V4-3 T5 B 档):available 态且 daemon 下发
+                    了平台锚点即渲染(单一消费面,前端零嗅探) */}
+                {st.state === "available" && st.download_page != null && (
+                  <button type="button" className="btn" onClick={openDownloadPage}>
+                    {t("update.downloadPage")}
                   </button>
                 )}
                 {st.state === "failed" && (

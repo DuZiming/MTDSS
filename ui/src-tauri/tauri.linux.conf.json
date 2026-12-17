@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["appimage"],
+    "resources": {
+      "../../target/release/mtdssd": "mtdssd"
+    },
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": true,
+        "files": {
+          "/usr/lib/gstreamer-1.0/libgstlibav.so": "/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstlibav.so",
+          "/usr/lib/libavcodec.so.60": "/usr/lib/x86_64-linux-gnu/libavcodec.so.60",
+          "/usr/lib/libavformat.so.60": "/usr/lib/x86_64-linux-gnu/libavformat.so.60",
+          "/usr/lib/libavutil.so.58": "/usr/lib/x86_64-linux-gnu/libavutil.so.58",
+          "/usr/lib/libswresample.so.4": "/usr/lib/x86_64-linux-gnu/libswresample.so.4",
+          "/usr/lib/libswscale.so.7": "/usr/lib/x86_64-linux-gnu/libswscale.so.7"
+        }
+      }
+    }
+  }
+}

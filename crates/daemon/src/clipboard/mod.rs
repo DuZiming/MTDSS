@@ -54,6 +54,51 @@ pub(crate) mod autosync;
 /// 跨端回声抑制(R4):远端应用 3s 窗内同 id 捕获=同步回声,跳过 upsert
 /// (远端桌面工具双向文字同步的归属保护;语义见 [`echo`])。
 pub(crate) mod echo;
+/// FUSE 按需挂载子系统(V4-3 T7,仅 Linux;spec §6.4):剪切板文件粘贴的
+/// 零下载底座——条目→挂载树映射纯核 + fuser 会话 + 有界读(30s→EIO)。
+/// 消费面 = X11/mac 剪贴板层(T8)写 URIs 与 lib.rs 生命周期挂点;门内
+/// e2e 经 lib.rs doc(hidden) 再导出(`pub mod` 为再导出面要求——外部仍
+/// 不可达,clipboard 本身私有)。Windows 零编译面。
+#[cfg(target_os = "linux")]
+pub mod clipfuse;
+/// X11 剪贴板系统层(V4-3 T8,仅 Linux):专属连接线程——XFixes
+/// SelectionNotify 捕获(去抖 + 自写回声)+ TARGETS 偏好读取(files →
+/// image → text)+ SelectionRequest 写回应答(set_selection_owner 持有
+/// 直到被取代)+ XGrabKey Alt+Shift+V 热键;headless(无 DISPLAY/连接
+/// 失败)降级 warn + disabled,daemon 主链不阻不断。消费面 = clipwayland
+/// 装配(T9:X11 会话直起 + XwaylandBridge 桥模式整体复用;start 内含
+/// 活动层记账)与门内 e2e(tests/clipx11_xvfb.rs);read_snapshot_sync
+/// = capture_now 的 X11/桥读取面(T9)。
+#[cfg(target_os = "linux")]
+pub(crate) mod clipx11;
+/// X11 域纯解析(V4-3 T8;三平台共用):gnome-copied-files copy-only
+/// 门、text/uri-list 往返、TARGETS 偏好序(files → image → text,与
+/// Windows 三序同构)、写回 serve 面的 target→字节装配与位图形态归一
+/// (PNG↔DIB,T10 上移)。Linux clipx11/clipwayland 全量消费;macOS
+/// clipmac 消费位图归一双缝(T10);内联单测跨平台跑(不 cfg 门)。
+/// 非 Linux 构建挂豁免门(原子/解析面仅 Linux 生产域;豁免只罩模块,
+/// mac 消费的归一双缝在 mac 侧本就不是死码)。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod clip_parse;
+/// 自写回声表纯模块(V4-3 T8,自 clipwin 16 深语义抽出):剪切板平台层
+/// 「写系统剪切板 → 系统回声事件 → 不得再捕获」的有界记账面。Windows
+/// clipwin(u32 seq 键)、Linux clipx11/clipwayland(String 条目 id 键)
+/// 与 macOS clipmac(同 id 键,T10)共用;内联单测跨平台跑。
+pub(crate) mod echo_local;
+/// Wayland 尽力档与手动导入降级(V4-3 T9,仅 Linux):三层策略决策表
+/// (纯面跨平台单测)+ DataControl 层(wl-clipboard-rs 捕获/写回)+
+/// Manual 降级面与 capture_now 的活动层读取分派;消费面 = lib.rs 启动
+/// 装配门(替代 T8 的 clipx11 直起)与 api.rs capture_now/capture_get
+/// (mode 字段)。非 Linux 构建仅纯决策面编入(内联单测跨平台跑)。
+pub(crate) mod clipwayland;
+/// macOS 剪贴板系统层(V4-3 T10,仅 macOS 执行面):NSPasteboard 捕获
+/// (changeCount 500ms 档+去抖+回声)/写回三臂(文字/位图 PNG 归一/
+/// 文件双源:本机真 file URL 即刻、远端下载落收件箱 T0 退路)+ Carbon
+/// Alt+Shift+V 热键 + mac-notification-sys toast;托盘宿主泵复用
+/// (tray.rs macos_tray_body 每拍 pump_tick)。纯面(去抖/读取序/源判
+/// 定/落箱收集/回声过滤)无条件编入,内联单测跨平台跑(T10 brief
+/// Step 1)。
+pub(crate) mod clipmac;
 
 // 已接线消费面(store/merge,T3 起;store 句柄接线于 T5 state):类型
 // 与存储常量(DibBlob 终审修:位图 DIB blob 引用面,store/capture/serve

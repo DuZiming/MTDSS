@@ -29,7 +29,30 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # V4-3 T3:daemon 托盘 unix 装配(Linux SNI 经 tray-icon→gtk-sys,
+      # 构建期 pkg-config 探针需 gtk3 dev 头文件;运行时 libayatana 仍是
+      # dlopen,不链接——见 crates/daemon/Cargo.toml 桌面托盘段注)。
+      # V4-3 T8:xvfb(门内 X11 剪切板 e2e clipx11_xvfb 的真 X 事件流;
+      # 测试自带 env+DISPLAY 门,缺席即跳)。
+      # V4-3 T12 演练补包(ci run 49514941347 实证三臂同红):fuse3=fuser 0.15
+      # default=libfuse 特性 build.rs 硬探 fuse3 pkg-config(T7 FUSE 面);
+      # xdo=tray-icon→muda 链接 -lxdo(T3 托盘 muda 链接面)。
+      - name: Install Linux system deps (gtk3 dev for daemon tray, fuse3 for fuser, xdo for muda, xvfb for X11 clip e2e)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libfuse3-dev libxdo-dev xvfb
+
       - run: cargo test --workspace
+      # X11 剪切板 e2e(V4-3 T8):门内(env+DISPLAY)真 X 事件流,与全量
+      # 分步跑(同一 target 增量,近零成本);捕获/写回/回声三断言在门内。
+      # Linux 门必带(T12 跟进 ci 实证):matrix 两臂共享本步,Windows 无
+      # xvfb-run,首次跑到即红(此前两跑 windows 臂均被 ubuntu 侧 fail-fast
+      # 取消而未及暴露)。
+      - run: xvfb-run -a cargo test -p mtdss-daemon --test clipx11_xvfb
+        if: runner.os == 'Linux'
+        env:
+          MTDSS_X11_TESTS: "1"
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # netns NAT 矩阵(Linux 专属,需 root);矩阵 14 例(6 纯锥 ×1 +
@@ -50,19 +73,51 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # V4-3 T3:同 test job——daemon 托盘 Linux SNI 的 gtk-sys 构建探针。
+      # V4-3 T12 演练补包(同 test job 注):fuse3=fuser 0.15 default=libfuse
+      # 特性 build.rs 硬探 fuse3 pkg-config(T7 FUSE 面);xdo=tray-icon→muda
+      # 链接 -lxdo(T3 托盘 muda 链接面)。
+      - name: Install Linux system deps (gtk3 dev for daemon tray, fuse3 for fuser, xdo for muda)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libfuse3-dev libxdo-dev
+
       # mtdss-daemon 产出 mtdssd 二进制:矩阵两侧各驱动常驻 daemon,
       # 并覆盖 CLI connect_or_spawn 自动拉起门禁用例。
       - run: cargo build --release -p mtdss-cli -p mtdss-daemon -p signaling -p stun-server
       - run: sudo -E env "PATH=$PATH" bash scripts/nat-matrix/matrix.sh
 
-  # Tauri UI 壳冒烟:前端测试 + 构建(vitest/vite/tsc)+ src-tauri cargo check。
-  # ui/ 不在根 workspace(根 Cargo.toml 已 exclude),rust-cache 覆盖 ui/src-tauri
-  # 与根 workspace 两个工作区(下方 cargo build 三件套的编译缓存)。
-  # 依赖前端产物 ../dist:先 npm run build 再 cargo check,顺序不可颠倒。
+  # Tauri UI 壳冒烟:前端测试 + 构建(vitest/vite/tsc)+ src-tauri 编译门
+  # (clippy -D warnings)。ui/ 不在根 workspace(根 Cargo.toml 已 exclude),
+  # rust-cache 覆盖 ui/src-tauri 与根 workspace 两个工作区(下方 cargo
+  # build 三件套的编译缓存)。
+  # 依赖前端产物 ../dist:先 npm run build 再编译门,顺序不可颠倒。
+  # V4-3 T2:matrix 扩 ubuntu——unix 编译门常驻 CI(后续 cfg(unix) 任务
+  # 的红绿在此暴露)。ubuntu 臂 apt 装 tauri v2 linux 系统依赖(包名
+  # jammy/noble 同名,T1 WSL 实证可装);只做编译门不打包,无需 linuxdeploy。
   ui:
-    runs-on: windows-latest
+    # 整体兜底(沿 nat-matrix/android/ios 同款):ubuntu 臂新增 apt/交叉
+    # 构建面,冷缓存约 30m;挂死别烧光 runner。
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      # ubuntu 臂系统依赖:webkit2gtk-4.1(tauri v2 linux webview,连带
+      # gtk3/soup3/javascriptcore 的 pkg-config 面)、ayatana appindicator
+      # (托盘编译面)、xdo、ssl、编译工具链。libgtk-3-dev 显式列出(V4-3
+      # T3:daemon 托盘 Linux SNI 的 gtk-sys 构建探针,不赌 webkit 的传递)。
+      # libfuse3-dev(V4-3 T12 演练补包):本臂 pre-tauri cargo build 编
+      # bundled daemon(-p mtdss-daemon),fuser 0.15 default=libfuse 特性
+      # build.rs 硬探 fuse3 pkg-config(T7 FUSE 面)——release.yml 同裁定。
+      - name: Install Linux system deps (webkit2gtk/appindicator/xdo/ssl/fuse3)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libgtk-3-dev libxdo-dev libfuse3-dev libssl-dev build-essential
 
       - uses: actions/setup-node@v4
         with:
@@ -73,7 +128,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       # 根 workspace 的 mtdss-daemon 依赖 mtdss-proto(build script 需 protoc;
-      # 沿 test job 同款安装面。src-tauri 自身 cargo check 不依赖 proto)
+      # 沿 test job 同款安装面。src-tauri 自身编译门不依赖 proto)
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -105,13 +160,18 @@ jobs:
       - run: npm run build
         working-directory: ui
 
-      # Task 16 起 tauri.conf.json 把根 target/release/{mtdss.exe,mtdssd.exe}
-      # 声明为 bundle resources(三件套 resources 源):下方 cargo check 经
-      # tauri-build 解析 tauri.conf.json 时要求资源文件已存在,故先构建根
-      # workspace 两件 CLI/daemon——顺带在干净机器上钉死 bundle 布局。
+      # T1 平台拆分后的平台 conf 声明 bundle resources:windows =
+      # target/release/{mtdss.exe,mtdssd.exe}+DLL/ico,unix =
+      # target/release/mtdssd(../../target/release 相对 src-tauri)。下方
+      # 编译门经 tauri-build 解析 tauri.conf.json 时要求资源文件已存在,
+      # 故先构建根 workspace 两件 CLI/daemon(ubuntu 臂产 mtdssd)——顺带
+      # 在干净机器上钉死 bundle 布局。
       - run: cargo build --release -p mtdss-cli -p mtdss-daemon
 
-      - run: cargo check --manifest-path ui/src-tauri/Cargo.toml
+      # 编译门 = clippy 全目标 -D warnings(rustc 警告含 dead_code 一并钉
+      # 死;clippy 的类型检查面覆盖 check,不单跑两遍)。unix 臂的
+      # cfg(unix) 红绿(后续 T3-T11)在此暴露。
+      - run: cargo clippy --manifest-path ui/src-tauri/Cargo.toml --all-targets -- -D warnings
 
   # Android 客户端(T12,v2-P3 spec §7):aarch64 引擎交叉编译 + Kotlin JVM
   # 单测(含 IPC 契约 golden 比对)+ debug APK 组装(AGP 自动生成 debug
@@ -182,6 +242,8 @@ jobs:
   # 不进 CI——Mac mini 构建盒 + docs/smoke-p5.md 真机冒烟兜底(同 android
   # 「模拟器不进 CI」评审口径)。macOS runner 海外直连 GitHub,无安卓 job
   # 的镜像切换问题。
+  # V4-3 T2:并入 macOS host 编译门(daemon + src-tauri 壳 cargo check,
+  # cfg(target_os="macos") 面;T3/T4 unix daemon 代码的红绿在此暴露)。
   ios:
     runs-on: macos-26
     timeout-minutes: 45
@@ -205,7 +267,49 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
 
+      # 缓存两个工作区:host 编译门的 src-tauri 与 ios-bridge/daemon 所在的
+      # 根 workspace(src-tauri 是独立 workspace,target 目录
+      # ui/src-tauri/target 不在根 target 内)。
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            ui/src-tauri
+
+      # ---- V4-3 T2 macOS host 编译门(前置沿 ui job 手法) ----
+      # package-lock 的 resolved 均指向 npmmirror(国内开发机产物);CI
+      # runner 在海外,把 host 改写回官方源保证稳定拉取(同 ui job 手法)。
+      # src-tauri 编译门依赖前端产物 ../dist:先 build 再 check,顺序不可
+      # 颠倒。macOS 分钟费率:不加 vitest(native 前端单测归 ui job)。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - run: npm ci
+        working-directory: ui
+        env:
+          npm_config_registry: https://registry.npmjs.org
+          npm_config_replace_registry_host: always
+
+      - run: npm run build:previewer
+        working-directory: ui
+
+      - run: npm run build
+        working-directory: ui
+
+      # resources 源(macos conf 声明 ../../target/release/mtdssd):release
+      # 出物。--target 交叉编译件落 target/aarch64-apple-ios/,与 host 的
+      # target/release 同根不同目录,无冲突。
+      - run: cargo build --release -p mtdss-daemon
+
+      # host 编译门:daemon(unix/macOS 面)+ src-tauri 壳(macOS webview
+      # 栈全量类型检查)。
+      - run: cargo check -p mtdss-daemon
+
+      - run: cargo check --manifest-path ui/src-tauri/Cargo.toml
+      # ---- host 编译门完 ----
 
       - run: cargo build -p ios-bridge --target aarch64-apple-ios --release
 

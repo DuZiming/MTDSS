@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "mtdss-ipc"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -4098,9 +4098,10 @@ dependencies = [
 
 [[package]]
 name = "ui"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
+ "dirs",
  "mtdss-ipc",
  "serde",
  "serde_json",

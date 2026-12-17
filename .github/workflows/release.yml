@@ -8,16 +8,25 @@
 # 消费(接口均已入库):
 #   - Task 8 mtdss-sign(keygen/manifest/sign/verify;manifest 必需 --notes-file,
 #     --key/--pubkey 收 hex 文件而非裸值,workflow 先落盘再传);
-#   - Task 16 NSIS(产物 ui/src-tauri/target/release/bundle/nsis/MTDSS_<ver>_x64-setup.exe;
-#     tauri build 前根 target/release/{mtdss.exe,mtdssd.exe} 必须已存在 —— bundle resources);
+#   - Task 16 NSIS(产物 ui/src-tauri/target/release/bundle/nsis/Synshu_<ver>_x64-setup.exe,
+#     v3p2 品牌实名;tauri build 前根 target/release/{mtdss.exe,mtdssd.exe} 必须已存在
+#     —— bundle resources);
 #   - Task 17 scripts/package/package-tar.sh(只打包不构建,先 build 后调用;
-#     入库 mode 100644,以 `bash <script>` 调起;第三参输出目录传 `.` 使产物平铺仓库根)。
+#     入库 mode 100644,以 `bash <script>` 调起;第三参输出目录传 `.` 使产物平铺仓库根);
+#   - V4-3 T12:build-ui-linux / build-ui-macos(Tauri AppImage / dmg)+ publish 增
+#     /dl/synshu/{linux,macos}/<ver>/(manifest+包)+ 三 manifest(linux/macos 各签各验,
+#     win 沿旧布局不迁移)。
 #
 # 反目标守则(计划 Task 6 评审裁定):release.yml 不跑任何 cargo test —— 测试已由
-# ci.yml 对同一 commit 跑过;ipc::consts 占位 tripwire(defaults_are_independent_
-# and_placeholder_safe)在 URL env 注入环境会误红。vars.MTDSS_UPDATE_PUBKEY 仅
-# 注入 cargo build 与验签命令本身,全 workflow 不出现 MTDSS_SIGNALING_URL /
-# MTDSS_UPDATE_URL。
+# ci.yml 对同一 commit 跑过;env 注入只进 cargo build 与验签命令,不会污染任何
+# 测试进程。
+#
+# 双 env 出包纪律(V4-3 T12,UI jobs 构建期烤入,同 field 出包口径):
+#   MTDSS_SIGNALING_URL=https://www.mtdss.top(域名字面,同 artifacts/build-win-v4p2.sh);
+#   MTDSS_UPDATE_URL={dl_base}/synshu —— 与 manifest --url-base 同源:daemon 钉扎
+#   拉取 {update_url}/{段}/{ver}/manifest.json 恰落 VPS /dl/synshu/{linux,macos}/
+#   <ver>/manifest.json。tar jobs 与 win 臂不注入(tar = fail-closed 口径不变;
+#   win URL 烤入与 /dl/synshu/win 迁移留 T14)。
 #
 # secrets/vars:
 #   secrets.MTDSS_SIGNING_KEY                    私钥 hex(mtdss-sign keygen 产 update-priv.hex 内容)
@@ -146,14 +155,16 @@ jobs:
           if [ -z "$MTDSS_UPDATE_PUBKEY" ]; then
             echo "error: vars MTDSS_UPDATE_PUBKEY 未配置" >&2; exit 1
           fi
-          setup="ui/src-tauri/target/release/bundle/nsis/MTDSS_${VER}_x64-setup.exe"
+          # 实名=v3p2 品牌 productName「Synshu」(T12 修正:旧串 MTDSS_ 是品牌前
+          # 遗留,自 v3p2 起四波 field 包均为 Synshu_*,管线未曾跑过故串未暴露)
+          setup="ui/src-tauri/target/release/bundle/nsis/Synshu_${VER}_x64-setup.exe"
           if [ ! -f "$setup" ]; then
             echo "error: NSIS 安装器不存在: $setup" >&2; exit 1
           fi
           # notes:tag 信息优先;dispatch 演练(无 tag)落静态行兜底
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.txt 2>/dev/null || true
           if [ ! -s notes.txt ]; then
-            printf 'MTDSS %s\n' "$VER" > notes.txt
+            printf 'Synshu %s\n' "$VER" > notes.txt
           fi
           ./target/release/mtdss-sign.exe manifest --version "$VER" --url-base "$DL_BASE" \
             --notes-file notes.txt --file "$setup" --out unsigned.json
@@ -163,20 +174,23 @@ jobs:
           printf '%s' "$MTDSS_UPDATE_PUBKEY" > pub.hex
           ./target/release/mtdss-sign.exe verify --manifest manifest.json --pubkey pub.hex
           rm -f pub.hex notes.txt unsigned.json
-          cp "$setup" "MTDSS_${VER}_x64-setup.exe"
+          cp "$setup" "Synshu_${VER}_x64-setup.exe"
 
       - name: 上传产物 windows-dist
         uses: actions/upload-artifact@v4
         with:
           name: windows-dist
           path: |
-            MTDSS_*_x64-setup.exe
+            Synshu_*_x64-setup.exe
             manifest.json
 
   # ---------- 3. build-linux / build-macos(并行,tar 发布件) ----------
   build-linux:
     needs: check
-    runs-on: ubuntu-latest
+    # 产物产线钉 24.04(V4-3 实机场报:ubuntu-latest≈26.04 glibc 2.43,
+    # linuxdeploy/tar 捆新系库在 Ubuntu 24.04=glibc 2.39 上 GLIBC_2.4x 缺失
+    # 启动即崩;spec 验收环境=24.04,地板随 24.04 走)。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -187,6 +201,16 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: Swatinem/rust-cache@v2
+
+      # V4-3 起 daemon Linux 编译面(演练三轮实证,沿 ci.yml T2/T3 裁定):
+      # 托盘 gtk-sys 构建探针需 libgtk-3-dev;fuser 0.15 default=libfuse 特性
+      # 探针需 libfuse3-dev(WSL 门有 fuse3.pc 故本地绿,bare runner 无 → 红);
+      # tray-icon→muda 链接 -lxdo 需 libxdo-dev(T2 ui 集 explicit,build-linux
+      # 本轮 link 阶段红出)。
+      - name: Install Linux system deps (gtk3 dev for tray, fuse3 for fuser, xdo for muda)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libfuse3-dev libxdo-dev
 
       # tar 平台无自动更新能力:不注入 MTDSS_UPDATE_PUBKEY,daemon 更新侧 fail-closed
       - name: 构建 mtdss / mtdssd(release)
@@ -232,9 +256,264 @@ jobs:
           name: macos-dist
           path: mtdss-${{ needs.check.outputs.version }}-aarch64-macos.tar.gz
 
-  # ---------- 4. publish:VPS 上传(可选,env 守卫)+ GH Release ----------
+  # ---------- 4. build-ui-linux / build-ui-macos(并行,Tauri GUI 发布件) ----------
+  # 手法沿 build-windows:protoc / rust-cache / node22 / npm registry 改写 /
+  # mtdssd 先编(tauri bundle resources 解析根 target/release/mtdssd)后 tauri build /
+  # mtdss-sign manifest+sign+verify。区别:双 env 出包纪律烤入(见文件头);
+  # manifest 各签各验(--platform linux-x86_64 / macos-aarch64,--url-segment
+  # linux / macos,--url-base {dl_base}/synshu)。
+  build-ui-linux:
+    needs: check
+    # 同 build-linux:AppImage 系库捆绑面随 runner 发行版走,钉 24.04
+    # 保 glibc 2.39 地板(ubuntu-latest 会把 2.4x 符号依赖捆进来)。
+    runs-on: ubuntu-24.04
+    env:
+      VER: ${{ needs.check.outputs.version }}
+      DL_BASE: ${{ needs.check.outputs.dl_base }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # apt 集:T1 WSL 实测四件(libwebkit2gtk-4.1 / appindicator / ssl / xdo)
+      # + librsvg2(Tauri 官方 Linux 前置)+ zsync(T1 实测 plugin-appimage 出
+      # .zsync 必需)+ gtk3/fuse3(daemon 编译面——本 job 顺带编 bundled mtdssd,
+      # 同 build-linux 步裁定;ci.yml ui job 无此两件因其只编 src-tauri)
+      - name: 系统依赖(Tauri Linux 打包面)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            libgtk-3-dev libfuse3-dev libssl-dev libxdo-dev librsvg2-dev zsync \
+            gstreamer1.0-libav
+          # gstreamer1.0-libav(R1 实机场):linuxdeploy 媒体框架精选集不含
+          # libav(ffmpeg 许可),H.264 无解——appimage.files 直拷 libgstlibav
+          # + libav 五件进镜像(源文件由本包提供;Ubuntu 24.04 ffmpeg 6.1
+          # soname .60/.60/.58/.4/.7)。
+
+      # 双 env 烤入(文件头纪律):UI 壳 daemon 更新面指 /dl/synshu 段。
+      # dl_base 单一拼写:烤入值与 manifest --url-base 同取 job 级 DL_BASE
+      #(needs.check.outputs 只出现在 job env 定义一处),防单点改值时
+      # daemon 烤入 URL 与 manifest url 脱钩(两者恒等是设计不变量)。
+      - name: 构建 mtdssd / mtdss-sign(release,双 env 烤入)
+        run: cargo build --release -p mtdss-daemon -p mtdss-sign
+        env:
+          MTDSS_UPDATE_PUBKEY: ${{ vars.MTDSS_UPDATE_PUBKEY }}
+          MTDSS_SIGNALING_URL: https://www.mtdss.top
+          MTDSS_UPDATE_URL: ${{ env.DL_BASE }}/synshu
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: 前端依赖安装(npm ci)
+        run: npm ci
+        working-directory: ui
+        env:
+          npm_config_registry: https://registry.npmjs.org
+          npm_config_replace_registry_host: always
+
+      # bundle resources 解析根 target/release/mtdssd,必须在 cargo build 之后
+      - name: tauri build(AppImage)
+        run: npx tauri build --bundles appimage
+        working-directory: ui
+
+      # AppImage 内 mtdssd 双串验证(T1 本地 AppImage 同口径):
+      # 串1 = bundled 布局路径 usr/lib/Synshu/mtdssd(unix resources 实测落点,
+      # lib.rs MTDSSD_BIN 桥的候选位);串2 = bundled 二进制实跑打出启动日志
+      # 「守护进程已启动」(非花瓶文件)。运行时 env 指 .invalid(运行时 env 优先
+      # 于烤入,ipc/consts.rs 覆盖序):验证不触生产信令/更新端点;--no-tray 走
+      # 无头面(托盘/剪贴板层同门装配)。
+      - name: AppImage 内 mtdssd 双串验证
+        run: |
+          set -eu
+          appimage="$PWD/ui/src-tauri/target/release/bundle/appimage/Synshu_${VER}_amd64.AppImage"
+          if [ ! -f "$appimage" ]; then
+            echo "error: AppImage 不存在: $appimage" >&2; exit 1
+          fi
+          rm -rf /tmp/appimage-check && mkdir -p /tmp/appimage-check/home
+          (cd /tmp/appimage-check && "$appimage" --appimage-extract > /dev/null)
+          daemon=/tmp/appimage-check/squashfs-root/usr/lib/Synshu/mtdssd
+          if [ ! -f "$daemon" ]; then
+            echo "error: 串1 未命中——AppImage 内无 usr/lib/Synshu/mtdssd" >&2
+            find /tmp/appimage-check/squashfs-root -name mtdssd >&2 || true
+            exit 1
+          fi
+          echo "串1 命中: usr/lib/Synshu/mtdssd(bundled 布局落点)"
+          env MTDSS_SIGNALING_URL=https://mtdss-signaling.invalid \
+            MTDSS_UPDATE_URL=https://mtdss-update.invalid \
+            MTDSS_HOME=/tmp/appimage-check/home \
+            "$daemon" --no-tray > /tmp/appimage-check/daemon.log 2>&1 &
+          daemon_pid=$!
+          ok=0
+          for i in $(seq 1 30); do
+            if grep -q "守护进程已启动" /tmp/appimage-check/daemon.log; then ok=1; break; fi
+            sleep 1
+          done
+          kill "$daemon_pid" 2>/dev/null || true
+          if [ "$ok" != 1 ]; then
+            echo "error: 串2 未命中——bundled mtdssd 未打出启动日志" >&2
+            tail -30 /tmp/appimage-check/daemon.log >&2 || true
+            exit 1
+          fi
+          echo "串2 命中: bundled mtdssd 实跑启动日志(守护进程已启动)"
+
+      - name: 生成并签名更新清单(mtdss-sign manifest/sign/verify,linux)
+        env:
+          MTDSS_SIGNING_KEY: ${{ secrets.MTDSS_SIGNING_KEY }}
+          MTDSS_UPDATE_PUBKEY: ${{ vars.MTDSS_UPDATE_PUBKEY }}
+        run: |
+          set -eu
+          if [ -z "$MTDSS_SIGNING_KEY" ]; then
+            echo "error: secret MTDSS_SIGNING_KEY 未配置" >&2; exit 1
+          fi
+          if [ -z "$MTDSS_UPDATE_PUBKEY" ]; then
+            echo "error: vars MTDSS_UPDATE_PUBKEY 未配置" >&2; exit 1
+          fi
+          appimage="ui/src-tauri/target/release/bundle/appimage/Synshu_${VER}_amd64.AppImage"
+          if [ ! -f "$appimage" ]; then
+            echo "error: AppImage 不存在: $appimage" >&2; exit 1
+          fi
+          # notes:tag 信息优先;dispatch 演练(无 tag)落静态行兜底
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.txt 2>/dev/null || true
+          if [ ! -s notes.txt ]; then
+            printf 'Synshu %s\n' "$VER" > notes.txt
+          fi
+          ./target/release/mtdss-sign manifest --version "$VER" --url-base "$DL_BASE/synshu" \
+            --platform linux-x86_64 --url-segment linux \
+            --notes-file notes.txt --file "$appimage" --out unsigned.json
+          printf '%s' "$MTDSS_SIGNING_KEY" > priv.hex
+          ./target/release/mtdss-sign sign --manifest unsigned.json --key priv.hex --out manifest-linux.json
+          rm -f priv.hex
+          printf '%s' "$MTDSS_UPDATE_PUBKEY" > pub.hex
+          ./target/release/mtdss-sign verify --manifest manifest-linux.json --pubkey pub.hex
+          rm -f pub.hex notes.txt unsigned.json
+          cp "$appimage" "Synshu_${VER}_amd64.AppImage"
+
+      - name: 上传产物 linux-ui-dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ui-dist
+          path: |
+            Synshu_*_amd64.AppImage
+            manifest-linux.json
+
+  build-ui-macos:
+    needs: check
+    runs-on: macos-latest
+    env:
+      VER: ${{ needs.check.outputs.version }}
+      DL_BASE: ${{ needs.check.outputs.dl_base }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 双 env 烤入(文件头纪律;dl_base 单一拼写同 build-ui-linux 步注)
+      - name: 构建 mtdssd / mtdss-sign(release,双 env 烤入)
+        run: cargo build --release -p mtdss-daemon -p mtdss-sign
+        env:
+          MTDSS_UPDATE_PUBKEY: ${{ vars.MTDSS_UPDATE_PUBKEY }}
+          MTDSS_SIGNALING_URL: https://www.mtdss.top
+          MTDSS_UPDATE_URL: ${{ env.DL_BASE }}/synshu
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: 前端依赖安装(npm ci)
+        run: npm ci
+        working-directory: ui
+        env:
+          npm_config_registry: https://registry.npmjs.org
+          npm_config_replace_registry_host: always
+
+      # bundle resources 解析根 target/release/mtdssd,必须在 cargo build 之后;
+      # dmg 为 macOS runner 首打(T1 本地未实打),布局验证见下一步
+      - name: tauri build(dmg)
+        run: npx tauri build --bundles dmg
+        working-directory: ui
+
+      # dmg 布局验证:Synshu.app 主二进制 + bundled mtdssd @ Contents/Resources
+      # (macOS resources 不与二进制同层,lib.rs MTDSSD_BIN 桥的候选位,T1 实测)
+      - name: dmg 布局验证(Synshu.app + Contents/Resources/mtdssd)
+        run: |
+          set -eu
+          dmg="$PWD/ui/src-tauri/target/release/bundle/dmg/Synshu_${VER}_aarch64.dmg"
+          if [ ! -f "$dmg" ]; then
+            echo "error: dmg 不存在: $dmg" >&2; exit 1
+          fi
+          mkdir -p /tmp/dmg-check
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint /tmp/dmg-check
+          if [ ! -f /tmp/dmg-check/Synshu.app/Contents/MacOS/Synshu ] || \
+             [ ! -f /tmp/dmg-check/Synshu.app/Contents/Resources/mtdssd ]; then
+            echo "error: dmg 布局未命中(主二进制/bundled mtdssd 缺一)" >&2
+            ls -R /tmp/dmg-check/Synshu.app/Contents >&2 || true
+            hdiutil detach /tmp/dmg-check || true
+            exit 1
+          fi
+          echo "布局命中: Synshu.app/Contents/MacOS/Synshu + Contents/Resources/mtdssd"
+          hdiutil detach /tmp/dmg-check
+
+      - name: 生成并签名更新清单(mtdss-sign manifest/sign/verify,macos)
+        env:
+          MTDSS_SIGNING_KEY: ${{ secrets.MTDSS_SIGNING_KEY }}
+          MTDSS_UPDATE_PUBKEY: ${{ vars.MTDSS_UPDATE_PUBKEY }}
+        run: |
+          set -eu
+          if [ -z "$MTDSS_SIGNING_KEY" ]; then
+            echo "error: secret MTDSS_SIGNING_KEY 未配置" >&2; exit 1
+          fi
+          if [ -z "$MTDSS_UPDATE_PUBKEY" ]; then
+            echo "error: vars MTDSS_UPDATE_PUBKEY 未配置" >&2; exit 1
+          fi
+          dmg="ui/src-tauri/target/release/bundle/dmg/Synshu_${VER}_aarch64.dmg"
+          if [ ! -f "$dmg" ]; then
+            echo "error: dmg 不存在: $dmg" >&2; exit 1
+          fi
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.txt 2>/dev/null || true
+          if [ ! -s notes.txt ]; then
+            printf 'Synshu %s\n' "$VER" > notes.txt
+          fi
+          ./target/release/mtdss-sign manifest --version "$VER" --url-base "$DL_BASE/synshu" \
+            --platform macos-aarch64 --url-segment macos \
+            --notes-file notes.txt --file "$dmg" --out unsigned.json
+          printf '%s' "$MTDSS_SIGNING_KEY" > priv.hex
+          ./target/release/mtdss-sign sign --manifest unsigned.json --key priv.hex --out manifest-macos.json
+          rm -f priv.hex
+          printf '%s' "$MTDSS_UPDATE_PUBKEY" > pub.hex
+          ./target/release/mtdss-sign verify --manifest manifest-macos.json --pubkey pub.hex
+          rm -f pub.hex notes.txt unsigned.json
+          cp "$dmg" "Synshu_${VER}_aarch64.dmg"
+
+      - name: 上传产物 macos-ui-dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-ui-dist
+          path: |
+            Synshu_*_aarch64.dmg
+            manifest-macos.json
+
+  # ---------- 5. publish:VPS 上传(可选,env 守卫)+ GH Release ----------
   publish:
-    needs: [check, build-windows, build-linux, build-macos]
+    needs: [check, build-windows, build-linux, build-macos, build-ui-linux, build-ui-macos]
     runs-on: ubuntu-latest
     env:
       VER: ${{ needs.check.outputs.version }}
@@ -242,7 +521,7 @@ jobs:
       MTDSS_DEPLOY_HOST: ${{ secrets.MTDSS_DEPLOY_HOST }}
       MTDSS_DEPLOY_USER: ${{ secrets.MTDSS_DEPLOY_USER }}
     steps:
-      - name: 拉取三平台产物
+      - name: 拉取全平台产物
         uses: actions/download-artifact@v4
         with:
           pattern: '*-dist'
@@ -274,20 +553,55 @@ jobs:
           rsync -az -e "ssh ${ssh_opts[*]}" \
             "release/manifest.json" \
             "$MTDSS_DEPLOY_USER@$MTDSS_DEPLOY_HOST:/var/www/mtdss/dl/win/$VER/manifest.json"
+          # 实名 v3p2 品牌 Synshu_(T12 修正;win 段布局迁移归 T14,此处仅名对齐)
           rsync -az -e "ssh ${ssh_opts[*]}" \
-            "release/MTDSS_${VER}_x64-setup.exe" \
+            "release/Synshu_${VER}_x64-setup.exe" \
             "$MTDSS_DEPLOY_USER@$MTDSS_DEPLOY_HOST:/var/www/mtdss/dl/win/$VER/"
+          rm -f deploy_key
+
+      # V4-3 T12 增段:/dl/synshu/{linux,macos}/<ver>/(manifest+包)。win/CLI 段
+      # 零触碰(零回归;unix 客户端尚不存在,段内容对存量客户端惰性)。
+      - name: VPS 上传(synshu linux/macos 段 → /dl/synshu/{linux,macos}/<ver>/)
+        if: ${{ env.MTDSS_DEPLOY_KEY != '' }}
+        run: |
+          set -eu
+          if [ -z "$MTDSS_DEPLOY_HOST" ] || [ -z "$MTDSS_DEPLOY_USER" ]; then
+            echo "error: MTDSS_DEPLOY_HOST / MTDSS_DEPLOY_USER 未配置" >&2; exit 1
+          fi
+          printf '%s\n' "$MTDSS_DEPLOY_KEY" > deploy_key
+          chmod 600 deploy_key
+          ssh_opts=(-i deploy_key -o StrictHostKeyChecking=accept-new -o BatchMode=yes)
+          ssh "${ssh_opts[@]}" "$MTDSS_DEPLOY_USER@$MTDSS_DEPLOY_HOST" \
+            "mkdir -p /var/www/mtdss/dl/synshu/linux/$VER /var/www/mtdss/dl/synshu/macos/$VER"
+          # 版本钉扎位:manifest 恰是 daemon 烤入 {update_url}/<段>/<ver>/manifest.json
+          # 的拉取落点(update_url={dl_base}/synshu,与 --url-base 同源)
+          rsync -az -e "ssh ${ssh_opts[*]}" \
+            "release/manifest-linux.json" \
+            "$MTDSS_DEPLOY_USER@$MTDSS_DEPLOY_HOST:/var/www/mtdss/dl/synshu/linux/$VER/manifest.json"
+          rsync -az -e "ssh ${ssh_opts[*]}" \
+            "release/Synshu_${VER}_amd64.AppImage" \
+            "$MTDSS_DEPLOY_USER@$MTDSS_DEPLOY_HOST:/var/www/mtdss/dl/synshu/linux/$VER/"
+          rsync -az -e "ssh ${ssh_opts[*]}" \
+            "release/manifest-macos.json" \
+            "$MTDSS_DEPLOY_USER@$MTDSS_DEPLOY_HOST:/var/www/mtdss/dl/synshu/macos/$VER/manifest.json"
+          rsync -az -e "ssh ${ssh_opts[*]}" \
+            "release/Synshu_${VER}_aarch64.dmg" \
+            "$MTDSS_DEPLOY_USER@$MTDSS_DEPLOY_HOST:/var/www/mtdss/dl/synshu/macos/$VER/"
           rm -f deploy_key
 
       # 仅真 tag 发布;workflow_dispatch 演练干跑不建 Release(否则会以分支名
       # 建 Release 与 tag)
-      - name: GitHub Release(附 setup.exe / 两 tar / manifest.json)
+      - name: GitHub Release(附 setup.exe / AppImage / dmg / 两 tar / 三 manifest)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           files: |
-            release/MTDSS_*_x64-setup.exe
+            release/Synshu_*_x64-setup.exe
             release/manifest.json
+            release/Synshu_*_amd64.AppImage
+            release/manifest-linux.json
+            release/Synshu_*_aarch64.dmg
+            release/manifest-macos.json
             release/mtdss-${{ needs.check.outputs.version }}-x86_64-linux.tar.gz
             release/mtdss-${{ needs.check.outputs.version }}-aarch64-macos.tar.gz

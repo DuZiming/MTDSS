@@ -241,14 +241,11 @@ mod tests {
         let (events, _) = tokio::sync::broadcast::channel(16);
         // 更新服务(Task 11):缺省失败安全配置(.invalid/无钥),不触更新
         // 面;非 Windows 为单元占位。
-        #[cfg(windows)]
         let update = std::sync::Arc::new(crate::update::UpdateService::new(
             crate::update::UpdateConfig::default(),
             events.clone(),
             tokio::sync::watch::channel(false).0,
         ));
-        #[cfg(not(windows))]
-        let update = ();
         Arc::new(
             DaemonState::load(
                 home.path(),

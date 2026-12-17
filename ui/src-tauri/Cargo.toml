@@ -1,6 +1,6 @@
 [package]
 name = "ui"
-version = "1.6.0"
+version = "1.7.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -36,6 +36,10 @@ mtdss-ipc = { path = "../../crates/ipc" }
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 anyhow = "1"
 tracing = "0.1"
+# 用户家目录跨平台解析(popout.rs 诊断日志 ~/.mtdss/;V4-3 T1 平台拆分
+# 前 diag_log 用 %USERPROFILE% 环境变量,unix 无此变量)。取 7 与依赖树
+# 内既有 dirs 单版本对齐(Tauri 栈已用 7;双版本并存无收益)。
+dirs = "7"
 
 # 拖出落点解析(dropresolve)与剪贴板直读(clipboard_files)/文本写入
 # (copy_text):Win32 光标/窗口类 + UIA 地址栏读取 + 已知文件夹 +

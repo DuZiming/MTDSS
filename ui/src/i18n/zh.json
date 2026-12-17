@@ -76,13 +76,17 @@
     "title": "超级剪切板",
     "close": "关闭",
     "tabCurrent": "当前",
-    "tabHistory": "历史"
+    "tabHistory": "历史",
+    "import": "导入当前系统剪切板",
+    "imported": "已导入当前剪切板内容",
+    "importFailed": "导入失败"
   },
   "clipcur": {
     "cardHint": "{{count}} 张卡 · 滚轮翻面",
     "empty": "在任意应用按 Ctrl+C 即可自动进入(可在 设置 ▸ 超级剪切板 调整)",
     "loading": "加载中…",
-    "loadFailed": "加载失败"
+    "loadFailed": "加载失败",
+    "emptyManual": "此会话不支持自动捕获:复制内容后,点上方「导入当前系统剪切板」收进列表"
   },
   "cliphist": {
     "filterAll": "全部",
@@ -384,7 +388,9 @@
     "installVersion": "安装该版本",
     "toastTitle": "发现新版本 {{version}}",
     "toastBody": "可前往更新页查看详情并安装",
-    "toastAction": "查看"
+    "toastAction": "查看",
+    "availableHint": "发现新版本 {{version}}",
+    "downloadPage": "前往下载页"
   },
   "favorites": {
     "newTitle": "新建快捷目录",

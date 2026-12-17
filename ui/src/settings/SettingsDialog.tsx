@@ -69,6 +69,7 @@ export default function SettingsDialog({
   settings,
   version,
   busy,
+  updateLatest,
   onPatch,
   onOpenUpdate,
   onClose,
@@ -80,6 +81,9 @@ export default function SettingsDialog({
   version: string;
   /// 任一 patch RPC 在途(App 侧忙标):禁全部控件防连点/半程态。
   busy: boolean;
+  /// 发现新版本提示(V4-3 T5 B 档):daemon available 快照投影的版本号,
+  /// null/undefined = 无更新或读取中(提示不渲染,检查更新入口照旧)。
+  updateLatest?: string | null;
   onPatch(patch: SettingsPatch): void;
   onOpenUpdate(): void;
   onClose(): void;
@@ -317,9 +321,19 @@ export default function SettingsDialog({
             </div>
           )}
 
-          {/* 检查更新入口(复用既有更新页覆盖层;App 关设置面开更新页) */}
+          {/* 检查更新入口(复用既有更新页覆盖层;App 关设置面开更新页)。
+              发现新版本提示(V4-3 T5 B 档):daemon available 快照投影,
+              词面「发现新版本 X」——跳转面在更新页(前往下载页),此处
+              只提示 + 引导入口 */}
           <div className="settings-row">
-            <span className="settings-row-label">{t("update.title")}</span>
+            <div className="settings-row-text">
+              <span className="settings-row-label">{t("update.title")}</span>
+              {updateLatest != null && (
+                <span className="settings-row-hint" role="status">
+                  {t("update.availableHint", { version: updateLatest })}
+                </span>
+              )}
+            </div>
             <button type="button" className="btn" disabled={busy} onClick={onOpenUpdate}>
               {t("settings.checkUpdate")}
             </button>
