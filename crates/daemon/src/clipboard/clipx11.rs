@@ -198,6 +198,8 @@ struct Atoms {
     copied_files: Atom,
     /// 读取面的落件属性(自窗上;ConvertSelection 应答承载)。
     prop: Atom,
+    /// WM_CLASS 属性原子(R2 实机修:请求方类别判定——文件管理器拒位图)。
+    wm_class: Atom,
 }
 
 impl Atoms {
@@ -216,6 +218,7 @@ impl Atoms {
             uri_list: one(b"text/uri-list")?,
             copied_files: one(b"x-special/gnome-copied-files")?,
             prop: one(b"MTDSS_CLIP_DATA")?,
+            wm_class: one(b"WM_CLASS")?,
         })
     }
 
@@ -722,6 +725,36 @@ fn commit_capture(ctx: &mut ClipCtx, entry: ClipEntry) {
 // 写回面(SelectionRequest 应答服务 + 命令臂)
 // ---------------------------------------------------------------------------
 
+/// WM_CLASS 双串(res_name\0class\0 合读)是否命中文件管理器名册
+/// (纯函数,单测钉面;GNOME/主流 FM 覆盖;大小写内归一)。
+fn wm_class_indicates_file_manager(class: &str) -> bool {
+    const FILE_MANAGER_CLASSES: &[&str] = &[
+        "nautilus", "nemo", "dolphin", "thunar", "pcmanfm", "dde-file-manager",
+    ];
+    let lowered = class.to_ascii_lowercase();
+    FILE_MANAGER_CLASSES.iter().any(|c| lowered.contains(c))
+}
+
+/// 请求方是否文件管理器(R2 实机修,L7 用户裁定「位图不需要在资源管理
+/// 粘贴/不自动保存成文件」):GNOME/主流 FM 的 Nautilus 原生支持把
+/// image/png 粘贴落成「Pasted image N.png」文件——位图条目对 FM 拒答
+/// 位图靶(TARGETS 表亦滤),粘贴动作随之禁用;图片/文本编辑器等其余
+/// 请求方不受影响。判定 = 请求方窗口 WM_CLASS(res_name\0class\0,双串
+/// 任一命中;读不到 = 非文件管理器,放行)。
+fn requestor_is_file_manager(ctx: &ClipCtx, requestor: xproto::Window) -> bool {
+    let Ok(r) = ctx
+        .conn
+        .get_property(false, requestor, ctx.atoms.wm_class, AtomEnum::ANY, 0, 256)
+    else {
+        return false;
+    };
+    let Ok(reply) = r.reply() else {
+        return false;
+    };
+    let class = String::from_utf8_lossy(&reply.value).to_ascii_lowercase();
+    wm_class_indicates_file_manager(&class)
+}
+
 /// SelectionRequest 应答(TARGETS = 声明原子表;数据 target = 载荷字节;
 /// 未知/超最大请求 = 拒应答 property=None——粘贴端得空不悬挂)。载荷槽
 /// 空(清场后迟到请求)= 拒应答。
@@ -730,11 +763,16 @@ fn serve_selection_request(ctx: &mut ClipCtx, r: xproto::SelectionRequestEvent) 
         refuse_selection(ctx, &r);
         return;
     };
+    // L7 用户裁定:文件管理器请求方对位图条目不可见位图靶(TARGETS 滤
+    // 除 + 直讨拒答)——FM 粘贴位图 = 自动落「Pasted image.png」文件,
+    // 用户钦定不要该能力;文件/文字条目不受影响(FM 粘贴=真语义)。
+    let fm_blocks_image = matches!(payload, ClipPayload::Png(_)) && requestor_is_file_manager(ctx, r.requestor);
     if r.target == ctx.atoms.targets {
         // TARGETS:载荷可服务原子的 id 表(format 32,ATOM 类型)
         let ids: Vec<u32> = payload
             .serveable_targets()
             .iter()
+            .filter(|n| !fm_blocks_image || **n != cp::T_PNG)
             .filter_map(|n| ctx.atoms.atom_for(n))
             .collect();
         let ok = ctx
@@ -748,6 +786,11 @@ fn serve_selection_request(ctx: &mut ClipCtx, r: xproto::SelectionRequestEvent) 
         refuse_selection(ctx, &r);
         return;
     };
+    if fm_blocks_image && name == cp::T_PNG {
+        tracing::debug!(requestor = r.requestor, "文件管理器请求位图靶,拒答(L7 裁定:位图不在 FM 粘贴)");
+        refuse_selection(ctx, &r);
+        return;
+    }
     let Some(bytes) = payload.data_for_target(&name) else {
         refuse_selection(ctx, &r);
         return;
@@ -1144,10 +1187,26 @@ fn oneshot_read_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        cp, display_available, expected_reply_target, filter_fuse_echo, Atoms, PendingRead,
-        Phase,
+        cp, display_available, expected_reply_target, filter_fuse_echo,
+        wm_class_indicates_file_manager, Atoms, PendingRead, Phase,
     };
     use std::path::{Path, PathBuf};
+
+    /// R2 实机修(L7 用户裁定「位图不在文件管理器粘贴」)钉面:WM_CLASS
+    /// 名册命中矩阵——GNOME Nautilus 双串(res/class)命中;主流 FM 命
+    /// 中;编辑器/浏览器/终端不命中;大小写归一。
+    #[test]
+    fn file_manager_class_matrix() {
+        assert!(wm_class_indicates_file_manager("nautilus\0org.gnome.nautilus\0"), "GNOME Files");
+        assert!(wm_class_indicates_file_manager("Nemo\0nemo\0"));
+        assert!(wm_class_indicates_file_manager("dolphin\0dolphin\0"), "KDE");
+        assert!(wm_class_indicates_file_manager("Thunar\0Thunar\0"), "XFCE");
+        assert!(wm_class_indicates_file_manager("dde-file-manager\0dde-file-manager\0"), "深度");
+        assert!(!wm_class_indicates_file_manager("org.gnome.TextEditor\0org.gnome.TextEditor\0"), "编辑器放行");
+        assert!(!wm_class_indicates_file_manager("firefox\0Navigator\0"), "浏览器放行");
+        assert!(!wm_class_indicates_file_manager("gnome-terminal-server\0gnome-terminal-server\0"), "终端放行");
+        assert!(!wm_class_indicates_file_manager(""), "空类放行");
+    }
 
     /// 迟到应答归属守卫决策表(T8 评审 Important 对抗性单测):槽被新
     /// 属主读序置换后,旧代应答按 target 相位校验——相位错配整封耗散丢
@@ -1166,6 +1225,7 @@ mod tests {
             uri_list: 6,
             copied_files: 7,
             prop: 8,
+            wm_class: 11,
         };
         let slot = |phase, queue, idx| PendingRead {
             owner: 0,

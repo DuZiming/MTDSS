@@ -22,6 +22,8 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use image::DynamicImage;
+
 /// GNOME 文件复制意图原子(携 copy/cut 动作行)。
 pub(crate) const T_COPIED_FILES: &str = "x-special/gnome-copied-files";
 /// 文件 URI 列表原子(RFC 2483)。
@@ -238,14 +240,39 @@ fn uri_list_bytes(uris: &[String]) -> Vec<u8> {
 // 与 clipmac(macos)捕获/写回两侧)
 // ---------------------------------------------------------------------------
 
-/// PNG → DIB(捕获面;image 解码 → BMP 编码 → 剥 14 字节文件头——位图
+/// PNG → DIB(捕获面;image 解码 → **规范式编码** → 剥 14 字节文件头——位图
 /// 条目模型 `image_dib` 恒 DIB,Windows CF_DIB 同域)。解不开 = None
 /// (落空前进偏好序,不造坏条目)。V4-3 T8 起 Linux 层消费,T10 起
 /// macOS 层(clipmac)同缝——自 clipx11 上移本模块(三平台共用域)。
+/// R2 实机修:输出过 [`canonical_dib`](恒 RGBA32 规范式)——三平台对
+/// 同图必须产出**同字节** DIB,否则 id 逐跳漂移(见该函数注)。
 pub(crate) fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(png).ok()?;
     let mut bmp = Cursor::new(Vec::new());
-    img.write_to(&mut bmp, image::ImageFormat::Bmp).ok()?;
+    DynamicImage::ImageRgb8(img.to_rgb8())
+        .write_to(&mut bmp, image::ImageFormat::Bmp)
+        .ok()?;
+    bmp.into_inner().get(14..).map(<[u8]>::to_vec)
+}
+
+/// DIB → 规范式 DIB(R2 实机「剪切板内容循环增加」根修):三平台各自
+/// 的原生图形态(Windows 应用 CF_DIB 任意 bpp/头型、Linux/mac 归一 BMP)
+/// 对**同一张图**产出的字节不同 → `image_entry_id = sha256(DIB)` 逐跳
+/// 漂移 → 对端回声抑制(同 id 判定)恒 miss → 每次同步落地都被当「新
+/// 复制」回捕再广播,两台在线桌面互弹同一张图成死循环(实锚:29 条同
+/// 图条目两 origin 交替)。规范式 = 解码 → 恒 `to_rgb8()` → 24bpp BMP
+/// 编码(经典 40 字节 BITMAPINFOHEADER——`image` 库 32bpp 会落 V4 头
+/// 108 字节,破全库 BM 头偏移 54 约定,故规范式取 24bpp;alpha 面
+/// 剪贴板位图罕见不透明外场景,取舍记录在案)→ 剥文件头:同像素恒同
+/// 字节(编码器纯函数),id 全端稳定;幂等(规范式的规范式 = 自身)。
+/// 解不开 = None。
+pub(crate) fn canonical_dib(dib: &[u8]) -> Option<Vec<u8>> {
+    let img = dib_to_png(dib)?;
+    let decoded = image::load_from_memory(&img).ok()?;
+    let mut bmp = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(decoded.to_rgb8())
+        .write_to(&mut bmp, image::ImageFormat::Bmp)
+        .ok()?;
     bmp.into_inner().get(14..).map(<[u8]>::to_vec)
 }
 
@@ -272,12 +299,49 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        dib_to_png, file_uri_to_path, parse_copied_files, path_to_file_uri, percent_decode,
-        png_to_dib, target_preference, uri_list_paths, ClipPayload, TargetKind, T_COPIED_FILES,
-        T_PNG, T_STRING, T_TEXT, T_TEXT_PLAIN, T_URI_LIST, T_UTF8,
+        canonical_dib, dib_to_png, file_uri_to_path, parse_copied_files, path_to_file_uri,
+        percent_decode, png_to_dib, target_preference, uri_list_paths, ClipPayload, TargetKind,
+        T_COPIED_FILES, T_PNG, T_STRING, T_TEXT, T_TEXT_PLAIN, T_URI_LIST, T_UTF8,
     };
     use std::io::Cursor;
     use std::path::{Path, PathBuf};
+
+    /// R2 实机修钉面:规范式 DIB 跨形态稳定 + 幂等 + 输出恒可解。
+    /// 实锚:三平台各自原生形态对同图字节不同 → id 逐跳漂移 → 跨端
+    /// 乒乓循环(29 条同图两 origin 交替)。规范式 = 同像素恒同字节。
+    #[test]
+    fn canonical_dib_cross_form_and_idempotent() {
+        // 同一张 3x2 图:RGB PNG 与 RGBA PNG 两种来源(不同 color type)
+        let (w, h) = (3u32, 2u32);
+        let px = |x: u32, y: u32| image::Rgb([(x * 70) as u8, (y * 90) as u8, 128]);
+        let rgb_img = image::RgbImage::from_fn(w, h, px);
+        let mut rgb_png = Cursor::new(Vec::new());
+        super::DynamicImage::ImageRgb8(rgb_img.clone())
+            .write_to(&mut rgb_png, image::ImageFormat::Png)
+            .unwrap();
+        let mut rgba_png = Cursor::new(Vec::new());
+        let rgba = image::DynamicImage::ImageRgb8(rgb_img.clone()).to_rgba8();
+        super::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut rgba_png, image::ImageFormat::Png)
+            .unwrap();
+        assert_ne!(&rgb_png.get_ref(), &rgba_png.get_ref(), "两源 PNG 字节确不同(前提)");
+        let d_rgb = png_to_dib(&rgb_png.into_inner()).expect("RGB PNG 归一");
+        let d_rgba = png_to_dib(&rgba_png.into_inner()).expect("RGBA PNG 归一");
+        assert_eq!(d_rgb, d_rgba, "跨 color type 同像素 → 同规范式 DIB(循环根修)");
+        // 幂等:规范式的规范式 = 自身
+        assert_eq!(canonical_dib(&d_rgb).unwrap(), d_rgb, "幂等");
+        // 24bpp DIB 路径(Windows 应用形态,BM 头合成可解)也归一同字节
+        let mut bmp24 = Cursor::new(Vec::new());
+        super::DynamicImage::ImageRgb8(rgb_img)
+            .write_to(&mut bmp24, image::ImageFormat::Bmp)
+            .unwrap();
+        let dib24 = &bmp24.into_inner()[14..];
+        assert_eq!(canonical_dib(dib24).unwrap(), d_rgb, "24bpp DIB → 同规范式");
+        // 规范式输出恒可解回 PNG(写回臂继续可用)
+        assert!(dib_to_png(&d_rgb).is_some(), "规范式可解(写回面)");
+        // 畸形:None(不造坏条目)
+        assert!(canonical_dib(&[1u8; 8]).is_none());
+    }
 
     fn names(prefs: &[(TargetKind, &'static str)]) -> Vec<&'static str> {
         prefs.iter().map(|(_, t)| *t).collect()

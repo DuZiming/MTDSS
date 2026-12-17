@@ -125,6 +125,26 @@ impl AutosyncActor {
     }
 }
 
+/// mac 零预下载门判定(纯函数,跨平台单测;R2 实机修,用户钦定重申):
+/// macOS 无延迟渲染(T0 尖刺:文件承诺 Finder 不消费),远端源文件自动
+/// 入板 = 「下载落收件箱后真 URL 入板」的**即时下载**——远端每复制一个
+/// 文件 mac 就默默下载,违反「复制不预下载,粘贴才下载」钦定。门=
+/// RemotePush 面 × 文件条目 × 远端源 → 拒自动写板(用户想粘先点「复制」
+/// = 显式面按需下载+入板,既有 T0 退路语义;MakeNewest 显式置顶不在门
+/// 内)。Linux(FUSE 流式)与 Windows(延迟壳)不受此门。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_gate_blocks(
+    origin: ClipChangeOrigin,
+    is_files: bool,
+    origin_device: &str,
+    self_id: Option<&str>,
+) -> bool {
+    is_files
+        && origin_device != "local"
+        && self_id != Some(origin_device)
+        && matches!(origin, ClipChangeOrigin::RemotePush)
+}
+
 /// store 变更收口(三个 fan-out 点调,各携各的来源):判边沿 → 可写来源
 /// 且开关开 → 沿命令缝写系统剪切板。同步面(无 await):store 读 + 锁 +
 /// try_send,三个调用点(api 异步 / serve 异步 / clipwin 泵线程经运行时
@@ -147,6 +167,20 @@ pub(crate) fn note_store_change(
         // 写装配与确认/copy 面同一 write_cmd_for(防回声闭环见模块注);
         // 无 clipwin 在场时命令缓冲/满弃(best-effort,引擎不自建错误面)。
         if let Some(entry) = newest_entry {
+            // **R2 实机修:mac 零预下载门**(纯函数判定;仅 macos 编入,
+            // Linux/Windows 臂零行为变化)。
+            #[cfg(target_os = "macos")]
+            {
+                if mac_gate_blocks(
+                    origin,
+                    entry.is_files,
+                    &entry.origin_device,
+                    state.self_device_id().as_deref(),
+                ) {
+                    tracing::info!(id = %entry.id, "自动同步:mac 远端源文件不自动入板(零预下载;显式复制才下载)");
+                    return;
+                }
+            }
             // **R4j 撤 R4b 文件跳过(用户钦定:「A 复制,B 直接 Ctrl+V」
             // 必须可用)**:R4b 跳过的理由(延迟渲染壳被剪贴板管理器触碰
             // 即消费,116ms 假渲染实锚)已随 R4f/R4h 空真 HDROP + 键盘
@@ -171,6 +205,30 @@ pub(crate) fn note_store_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R2 实机修钉面:mac 零预下载门矩阵(纯函数;仅 macos 编入生产面,
+    /// 判定语义跨平台钉死)——RemotePush × 远端源文件 = 拒;显式置顶 /
+    /// 本机源 / "local" 字面 / 非文件 / 同源 = 放行。
+    #[test]
+    fn mac_gate_matrix_pins_zero_predownload() {
+        // 主判:RemotePush × 远端源文件 → 拒
+        assert!(
+            mac_gate_blocks(ClipChangeOrigin::RemotePush, true, "dev-b", Some("dev-a")),
+            "远端源文件 RemotePush = 拒自动入板(零预下载)"
+        );
+        // 显式置顶(MakeNewest)放行:用户显式动作,按需下载可接受
+        assert!(
+            !mac_gate_blocks(ClipChangeOrigin::MakeNewest, true, "dev-b", Some("dev-a")),
+            "显式置顶不在门内"
+        );
+        // 本机源(自机 id)与 "local" 字面放行:无下载发生
+        assert!(!mac_gate_blocks(ClipChangeOrigin::RemotePush, true, "dev-a", Some("dev-a")));
+        assert!(!mac_gate_blocks(ClipChangeOrigin::RemotePush, true, "local", Some("dev-a")));
+        // 非文件条目(文字/位图)放行:写板零下载
+        assert!(!mac_gate_blocks(ClipChangeOrigin::RemotePush, false, "dev-b", Some("dev-a")));
+        // 未登录(None 自机 id):origin 非 local → 仍拒(远端面)
+        assert!(mac_gate_blocks(ClipChangeOrigin::RemotePush, true, "dev-b", None));
+    }
 
     /// 决策核矩阵(纯函数;模块注语义逐臂钉死):
     /// 开关关全 no-op;边沿同 newest 不重放;可写来源两臂写;豁免来源

@@ -220,6 +220,12 @@ pub(crate) fn build_image_entry(
     if dib.len() < 40 || dib.len() > IMAGE_DIB_CAP {
         return None;
     }
+    // R2 实机修:先过规范式(恒 RGBA32)——Windows 应用 CF_DIB 任意形态
+    // 与 Linux/mac 归一形态对同图字节不同,id=sha256(DIB) 逐跳漂移成
+    // 跨端乒乓循环(见 clip_parse::canonical_dib 注)。规范式后同图同
+    // 字节同 id,回声抑制(同 id)重新生效;幂等(Linux/mac 已是规范式,
+    // 再过一次不变)。解不开 = None 语义不动。
+    let dib = crate::clipboard::clip_parse::canonical_dib(&dib)?;
     // BMP 合成:BM 头 + 大小 + 保留 0 + 像素偏移 54(40 头 + 14 文件头,
     // 无调色板形——现代 24/32bpp 主流;带调色板的 8bpp DIB 偏移在头内
     // 而文件头不可得,该形态解不开按 None,诚实落空)。
@@ -474,12 +480,16 @@ mod tests {
                 let (r, g, b) = (row * 80, col * 60, 128);
                 dib.extend_from_slice(&[b as u8, g as u8, r as u8]);
             }
-            dib.extend_from_slice(&[0u8; 4 - 3]); // 行尾对齐垫
+            // 4px×3B = 12B 恰 4 对齐,零行垫(旧夹具多写 1 垫字节,与
+            // biSizeImage=24 矛盾,解码器步长歧义,R2 规范式化后显红)
         }
         let e1 = build_image_entry(&store, "dev-a", dib.clone(), 42).expect("合成 DIB 必出条目");
         assert!(e1.is_image && !e1.is_files);
-        assert_eq!(e1.id, crate::clipboard::image_entry_id(&dib), "id=sha256(DIB)");
-        assert_eq!(e1.total_size, dib.len() as u64);
+        // R2 实机修:入库存的是**规范式 DIB**(恒 RGBA32)——id/载荷/total
+        // 都按规范式计(同像素跨平台同字节,回声抑制同 id 生效)。
+        let canon = crate::clipboard::clip_parse::canonical_dib(&dib).expect("合成 DIB 必可规范化");
+        assert_eq!(e1.id, crate::clipboard::image_entry_id(&canon), "id=sha256(规范式 DIB)");
+        assert_eq!(e1.total_size, canon.len() as u64);
         assert_eq!(e1.thumbs.len(), 1, "渲染缩略图恰一张");
         // 终审修:DIB 载荷住 blob(引用形态),写回取面读回同字节
         assert!(
@@ -487,9 +497,38 @@ mod tests {
             "DIB 须引用形态: {:?}",
             e1.image_dib
         );
-        assert_eq!(store.entry_dib_bytes(&e1).unwrap(), dib, "blob 字节保真");
+        assert_eq!(store.entry_dib_bytes(&e1).unwrap(), canon, "blob 字节保真(规范式)");
         let e2 = build_image_entry(&store, "dev-b", dib.clone(), 99).expect("再建");
         assert_eq!(e1.id, e2.id, "同字节幂等同 id");
+        // **R2 跨平台同图同 id 钉面**:同像素经 PNG 路径(Linux/mac 捕获
+        // 形态)与 24bpp DIB 路径(Windows 应用形态)产出**同 id**——
+        // 实机「29 条同图两 origin 交替循环」的根修判据。
+        let mut rgba = image::RgbaImage::new(w, h);
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                // 合成 DIB = 底上行序(正高):文件首行 = 图底行——PNG 侧
+                // 按图像坐标翻转 y 对齐同一张图(否则镜像图,断言假红)。
+                let (r, g, b) = (row * 80, col * 60, 128);
+                rgba.put_pixel(
+                    col as u32,
+                    (h as usize - 1 - row) as u32,
+                    image::Rgba([r as u8, g as u8, b as u8, 255]),
+                );
+            }
+        }
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let png_dib = crate::clipboard::clip_parse::png_to_dib(&png_bytes.into_inner())
+            .expect("PNG 必可归一");
+        let e3 = build_image_entry(&store, "dev-c", png_dib, 7).expect("PNG 路径必出条目");
+        assert_eq!(
+            store.entry_dib_bytes(&e1).unwrap(),
+            store.entry_dib_bytes(&e3).unwrap(),
+            "跨形态同像素必须同规范式字节(循环根修)"
+        );
+        assert_eq!(e1.id, e3.id, "跨形态同像素必须同 id(循环根修)");
         // 超帽:None(不放大为错误)
         let mut big = dib.clone();
         big.resize(IMAGE_DIB_CAP + 1, 0);
